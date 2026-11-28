@@ -4,9 +4,16 @@ All notable changes to o2cloud-cli will be documented in this file.
 
 ## [1.5.1] — 2026-11-28
 
-Fixes from a full review of the code.
+Fixes from a full review of the code, and the Linux login window.
 
 ### Fixed
+- On Linux, `login` crashed as it opened the login window ("GDK has not
+  been initialized"), and on Wayland it couldn't open at all (#66). The
+  window is now a GTK one, which works on X11 and Wayland.
+- On every system, if the login window can't open (no graphical session,
+  a missing or broken WebView, or the window library failing), `login`
+  now says so and how to log in from the terminal with a browser's
+  cookies, instead of crashing.
 - Resuming a file uploaded in parts took the parts already in the cloud
   by their size alone. Every part but the last always has the same size,
   so if the file changed between runs (a virtual disk, a database, or an
@@ -54,6 +61,12 @@ Fixes from a full review of the code.
   the next run.
 - The message of a failed renewal is now redacted like every other
   message.
+
+### Changed
+- The README is reorganised, with the details in sections that open on
+  click, and the Spanish one is up to date again. It lists the Linux
+  packages for Debian/Ubuntu, Arch and Fedora, and projects built on the
+  CLI, starting with [o2cloud-app](https://github.com/dcarnicer/o2cloud-app).
 
 ## [1.5.0] — 2026-11-28
 
