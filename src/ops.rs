@@ -1075,7 +1075,7 @@ fn decide(
     if complete {
         same_size()
     } else if whole.is_empty()
-        && check_existing_parts(name, &pieces, folder, existing, true).is_ok()
+        && check_existing_parts(name, &pieces, folder, existing, true, Some(local_ms)).is_ok()
     {
         Decision::Resume
     } else {
@@ -1090,6 +1090,8 @@ fn decide(
 struct ExistingFiles {
     files: HashMap<(u64, String), Vec<(u64, u64)>>,
     parts: HashMap<(u64, String), std::collections::BTreeSet<usize>>,
+    /// Each file's `modificationdate` (Unix ms), where O2 gave it.
+    dates: HashMap<u64, u64>,
 }
 
 /// What the server calls a second upload of `name`: `a (1).txt`.
@@ -1153,6 +1155,17 @@ impl ExistingFiles {
         }
     }
 
+    /// Whether the cloud file `id` can be a piece of the local file
+    /// modified at `local_ms`: its date is the local one (pieces are
+    /// uploaded with it), within `MODIFY_WINDOW_MS`. Without either date
+    /// it can't be told apart, and counts.
+    fn same_date(&self, id: u64, local_ms: Option<u64>) -> bool {
+        match (local_ms, self.dates.get(&id)) {
+            (Some(local), Some(&cloud)) => local.abs_diff(cloud) <= MODIFY_WINDOW_MS,
+            _ => true,
+        }
+    }
+
     /// The parts of `name` in `folder`, by part number.
     fn parts_of(&self, folder: u64, name: &str) -> Vec<(usize, &Vec<(u64, u64)>)> {
         let name = &*o2_name(name);
@@ -1175,6 +1188,9 @@ fn existing_files(media: &[crate::api::MediaItem]) -> ExistingFiles {
     for m in media {
         if let (Some(folder), Some(name)) = (m.folderid, m.name.clone()) {
             existing.add(folder, name, m.size.unwrap_or(0), m.id);
+            if let Some(date) = m.modificationdate {
+                existing.dates.insert(m.id, date);
+            }
         }
     }
     existing
@@ -1250,6 +1266,7 @@ fn check_existing_parts(
     folder_id: u64,
     existing: &ExistingFiles,
     skip_existing: bool,
+    local_ms: Option<u64>,
 ) -> Result<(), O2Error> {
     let there = existing.parts_of(folder_id, name);
     if there.is_empty() {
@@ -1264,9 +1281,12 @@ fn check_existing_parts(
         )));
     }
     for (n, found) in there {
+        // Of the same size and date: every part but the last has the
+        // same size whatever the file holds, so a part of an earlier
+        // version would otherwise be taken and joined with the new ones.
         let fits = matches!(
             (pieces.get(n - 1), found.as_slice()),
-            (Some((_, _, len)), [(size, _)]) if size == len
+            (Some((_, _, len)), [(size, id)]) if size == len && existing.same_date(*id, local_ms)
         );
         if !fits {
             return Err(O2Error::Conflict(format!(
@@ -1340,7 +1360,15 @@ async fn upload_local_file(
         );
     }
     if split {
-        check_existing_parts(name, &pieces, folder_id, existing, opts.skip_existing)?;
+        let local_ms = modified.map(mtime_ms);
+        check_existing_parts(
+            name,
+            &pieces,
+            folder_id,
+            existing,
+            opts.skip_existing,
+            local_ms,
+        )?;
         crate::detail!(
             "  {} is larger than {}: uploading it in {} parts ({}.001 …)",
             name,
@@ -1370,7 +1398,11 @@ async fn upload_local_file(
             .skip_existing
             .then(|| existing.get(&(folder_id, piece_name.clone())))
             .flatten()
-            .and_then(|found| found.iter().find(|(s, _)| s == len));
+            .and_then(|found| {
+                found.iter().find(|(s, id)| {
+                    s == len && (!split || existing.same_date(*id, modified.map(mtime_ms)))
+                })
+            });
         if let Some((_, id)) = already {
             crate::detail!("  = {} is already there (id: {}), skipped", piece_name, id);
             uploaded.ids.push(*id);
@@ -4296,14 +4328,20 @@ fn add_dir_to_zip(
 
 /// Reduce a server-supplied media name to a bare file name that is safe to
 /// create in the current directory: any directory components (`../`,
-/// absolute paths, either slash style) are stripped. Returns `None` if
-/// nothing usable remains.
-fn safe_local_file_name(name: &str) -> Option<String> {
+/// absolute paths, either slash style) are stripped, and the rest made
+/// safe as `download-dir` does (`local_name`: control characters, and on
+/// Windows `<>:"|?*`, trailing dots and spaces, and device names such as
+/// `CON`, which would otherwise write into a stream of another file, onto
+/// another drive or into a device). Returns `None` if nothing usable
+/// remains.
+fn safe_local_file_name(name: &str, windows: bool) -> Option<String> {
     let last = name.rsplit(['/', '\\']).next()?;
-    match last {
-        "" | "." | ".." => None,
-        n => Some(n.to_string()),
+    if matches!(last, "" | "." | "..") {
+        return None;
     }
+    let safe = download_dir::local_name(last, 0, false, windows);
+    // `local_name` falls back to `<id>.bin` when nothing is left.
+    (safe != "0.bin" || last == "0.bin").then_some(safe)
 }
 
 /// Download a file from O2 Cloud. `target` is a media ID, a file path
@@ -4354,7 +4392,10 @@ pub async fn download_file(
 
     let output_path = match output {
         Some(p) => p,
-        None => match name.as_deref().and_then(safe_local_file_name) {
+        None => match name
+            .as_deref()
+            .and_then(|n| safe_local_file_name(n, cfg!(windows)))
+        {
             Some(name) => PathBuf::from(name),
             None => PathBuf::from(format!("{}.bin", ids[0])),
         },
@@ -6124,24 +6165,46 @@ mod tests {
     #[test]
     fn test_safe_local_file_name() {
         assert_eq!(
-            safe_local_file_name("photo.jpg").as_deref(),
+            safe_local_file_name("photo.jpg", false).as_deref(),
             Some("photo.jpg")
         );
         assert_eq!(
-            safe_local_file_name("../../.bashrc").as_deref(),
+            safe_local_file_name("../../.bashrc", false).as_deref(),
             Some(".bashrc")
         );
         assert_eq!(
-            safe_local_file_name("/etc/passwd").as_deref(),
+            safe_local_file_name("/etc/passwd", false).as_deref(),
             Some("passwd")
         );
         assert_eq!(
-            safe_local_file_name("..\\evil.exe").as_deref(),
+            safe_local_file_name("..\\evil.exe", false).as_deref(),
             Some("evil.exe")
         );
-        assert_eq!(safe_local_file_name(""), None);
-        assert_eq!(safe_local_file_name(".."), None);
-        assert_eq!(safe_local_file_name("dir/"), None);
+        assert_eq!(safe_local_file_name("", false), None);
+        assert_eq!(safe_local_file_name("..", false), None);
+        assert_eq!(safe_local_file_name("dir/", false), None);
+        // Names Windows can't hold, whatever the system the test runs on:
+        // a `:` would write into a stream of another file, `D:x` onto
+        // another drive, `CON` into the console.
+        let win = |n| safe_local_file_name(n, true);
+        assert_eq!(win("foto:1.jpg").as_deref(), Some("foto_1.jpg"));
+        assert_eq!(win("D:x.bin").as_deref(), Some("D_x.bin"));
+        assert_eq!(win("CON.txt").as_deref(), Some("_CON.txt"));
+        assert_eq!(win("nul").as_deref(), Some("_nul"));
+        assert_eq!(win("a?b*c\"<d>|.txt").as_deref(), Some("a_b_c__d__.txt"));
+        assert_eq!(win("informe. ").as_deref(), Some("informe"));
+        assert_eq!(win("...").as_deref(), None);
+        assert_eq!(win("0.bin").as_deref(), Some("0.bin"));
+        assert_eq!(win("Viaje 😀.jpg").as_deref(), Some("Viaje 😀.jpg"));
+        // Elsewhere those are ordinary characters; control ones never are.
+        assert_eq!(
+            safe_local_file_name("foto:1.jpg", false).as_deref(),
+            Some("foto:1.jpg")
+        );
+        assert_eq!(
+            safe_local_file_name("a\tb.txt", false).as_deref(),
+            Some("a_b.txt")
+        );
     }
 
     #[test]
@@ -6659,19 +6722,28 @@ mod tests {
         let pieces = upload_pieces("f", 25, 10).unwrap(); // 10, 10, 5
         let mut existing = ExistingFiles::new();
         // Nothing there: fine either way.
-        assert!(check_existing_parts("f", &pieces, 1, &existing, false).is_ok());
+        assert!(check_existing_parts("f", &pieces, 1, &existing, false, None).is_ok());
         existing.insert((1, "f.001".into()), vec![(10, 100)]);
         existing.insert((2, "f.002".into()), vec![(10, 200)]); // other folder
                                                                // A part there without --skip-existing: refused.
-        assert!(check_existing_parts("f", &pieces, 1, &existing, false).is_err());
+        assert!(check_existing_parts("f", &pieces, 1, &existing, false, None).is_err());
         // Resuming the same file: fine.
-        assert!(check_existing_parts("f", &pieces, 1, &existing, true).is_ok());
+        assert!(check_existing_parts("f", &pieces, 1, &existing, true, None).is_ok());
         // A part this file wouldn't upload, or of another size: refused.
         existing.insert((1, "f.004".into()), vec![(1, 400)]);
-        assert!(check_existing_parts("f", &pieces, 1, &existing, true).is_err());
+        assert!(check_existing_parts("f", &pieces, 1, &existing, true, None).is_err());
         existing.remove(&(1, "f.004".into()));
         existing.insert((1, "f.003".into()), vec![(7, 300)]);
-        assert!(check_existing_parts("f", &pieces, 1, &existing, true).is_err());
+        assert!(check_existing_parts("f", &pieces, 1, &existing, true, None).is_err());
+        existing.remove(&(1, "f.003".into()));
+        // Of the right size but another date: a part of an earlier
+        // version, never joined with this one's.
+        let t = 1_700_000_000_000;
+        existing.dates.insert(100, t);
+        assert!(check_existing_parts("f", &pieces, 1, &existing, true, Some(t)).is_ok());
+        assert!(check_existing_parts("f", &pieces, 1, &existing, true, Some(t + 1500)).is_ok());
+        assert!(check_existing_parts("f", &pieces, 1, &existing, true, Some(t + 60_000)).is_err());
+        assert!(check_existing_parts("f", &pieces, 1, &existing, true, Some(t - 60_000)).is_err());
     }
 
     #[test]
@@ -6867,6 +6939,52 @@ mod tests {
         assert_eq!(body.used, 12970640066);
         assert_eq!(body.softdeleted, 5011);
         assert!(!body.nolimit);
+    }
+
+    #[test]
+    fn test_resume_needs_the_same_version() {
+        let opts = |update| UploadOptions {
+            skip_existing: true,
+            jobs: 1,
+            part_size: 100,
+            update,
+            dry_run: false,
+            on_conflict: OnConflict::Skip,
+        };
+        let t = 1_600_000_000_000u64;
+        let mut existing = ExistingFiles::new();
+        existing.insert((1, "half.001".into()), vec![(100, 51)]);
+        existing.dates.insert(51, t);
+        let mdates: HashMap<u64, u64> = [(51, t)].into_iter().collect();
+        let none = HashSet::new();
+        let d = |local, update| {
+            decide(
+                "half",
+                250,
+                local,
+                Some(1),
+                &existing,
+                &mdates,
+                &none,
+                &opts(update),
+            )
+        };
+        // Part 1 of this very file (its date): the rest is uploaded.
+        assert_eq!(d(t, true), Decision::Resume);
+        assert_eq!(d(t + 1000, false), Decision::Resume);
+        // The file changed since part 1 went up: not resumed, since the
+        // old part 1 would be joined with the new parts 2 and 3.
+        assert_eq!(d(t + 60_000, true), Decision::Changed { old: vec![51] });
+        assert_eq!(
+            d(t + 60_000, false),
+            Decision::Differs {
+                cloud: vec![51],
+                parts: true,
+                size: 100
+            }
+        );
+        // Older locally than the part: left alone with --update.
+        assert_eq!(d(t - 60_000, true), Decision::Older { cloud: vec![51] });
     }
 
     #[test]

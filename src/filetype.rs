@@ -188,8 +188,13 @@ pub fn detect(head: &[u8]) -> Option<Kind> {
             _ => None,
         };
     }
-    if head.starts_with(b"BM") && head.len() >= 14 {
-        return Some(Kind::Bmp);
+    // BMP: `BM`, reserved bytes at zero and a known header size (two
+    // letters alone start plenty of other files).
+    if head.starts_with(b"BM") && head.len() >= 18 {
+        let dib = u32::from_le_bytes([head[14], head[15], head[16], head[17]]);
+        if head[6..10] == [0, 0, 0, 0] && matches!(dib, 12 | 16 | 40 | 52 | 56 | 64 | 108 | 124) {
+            return Some(Kind::Bmp);
+        }
     }
     if head.starts_with(b"II*\0") || head.starts_with(b"MM\0*") {
         return Some(Kind::Tiff);
@@ -228,6 +233,23 @@ pub fn detect(head: &[u8]) -> Option<Kind> {
         let mut brands = vec![major];
         brands.extend(compatible.iter().map(|c| &c[..]));
         let has = |b: &[u8]| brands.contains(&b);
+        // A video or audio major brand says what it is: an MP4 may list
+        // `hevc` (its codec) among its brands without being a HEIC photo.
+        let av = match major {
+            b"qt  " => Some(Kind::Mov),
+            b"M4A " | b"M4B " => Some(Kind::M4a),
+            m if m.starts_with(b"3gp") || m.starts_with(b"3g2") => Some(Kind::ThreeGp),
+            m if generic_mp4(m) => Some(if has(b"M4A ") || has(b"M4B ") {
+                Kind::M4a
+            } else {
+                Kind::Mp4
+            }),
+            b"M4V " | b"MSNV" | b"f4v " => Some(Kind::Mp4),
+            _ => None,
+        };
+        if av.is_some() {
+            return av;
+        }
         if has(b"avif") || has(b"avis") {
             return Some(Kind::Avif);
         }
@@ -237,16 +259,24 @@ pub fn detect(head: &[u8]) -> Option<Kind> {
         if heif.iter().any(|b| has(b)) {
             return Some(Kind::Heic);
         }
-        return match major {
-            b"qt  " => Some(Kind::Mov),
-            b"M4A " | b"M4B " => Some(Kind::M4a),
-            m if m.starts_with(b"3gp") || m.starts_with(b"3g2") => Some(Kind::ThreeGp),
-            b"isom" | b"iso2" | b"iso4" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"avc1"
-            | b"M4V " | b"MSNV" | b"dash" | b"f4v " => Some(Kind::Mp4),
-            _ => None,
-        };
+        return None;
     }
     None
+}
+
+/// MP4's generic major brands: the same for a video and for a song (an
+/// M4A from an Android recorder or a download is `mp42`, `isom`, `dash`…).
+fn generic_mp4(major: &[u8]) -> bool {
+    matches!(
+        major,
+        b"isom" | b"iso2" | b"iso4" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"avc1" | b"dash"
+    )
+}
+
+/// Whether `head` is an MPEG-4 file with a generic major brand, which
+/// can't tell a song from a video by its first bytes.
+fn generic_iso(head: &[u8]) -> bool {
+    head.len() >= 12 && head.get(4..8) == Some(b"ftyp") && generic_mp4(&head[8..12])
 }
 
 /// A file whose extension doesn't match what it is: what it says it is,
@@ -278,7 +308,20 @@ pub fn mismatch(path: &Path) -> std::io::Result<Option<Mismatch>> {
 
 fn mismatch_of(path: &Path, named_as: Kind, head: &[u8]) -> Option<Mismatch> {
     let is = detect(head)?;
-    (is != named_as).then(|| Mismatch {
+    let audio = |k: Kind| k.what() == "audio file";
+    let plausible = match (named_as, is) {
+        // A song in a generic MP4 container: its brand doesn't say audio,
+        // but nothing says video either.
+        (Kind::M4a, Kind::Mp4) => generic_iso(head),
+        // An ID3 tag goes in front of FLAC, WAV and other audio too, and
+        // what follows it is beyond the bytes looked at.
+        (named, Kind::Mp3) if audio(named) && head.starts_with(b"ID3") => true,
+        // 3GP is MP4's family, and `.mp4` plays everywhere; `.3gp` would
+        // make O2 Cloud keep it as a plain file.
+        (Kind::Mp4 | Kind::M4a, Kind::ThreeGp) => true,
+        _ => false,
+    };
+    (is != named_as && !plausible).then(|| Mismatch {
         named_as,
         is,
         rename_to: path.with_extension(is.extension()),
@@ -322,7 +365,11 @@ mod tests {
         );
         assert_eq!(detect(&ftyp(b"mif1", &[b"avif"])), Some(Kind::Avif));
         assert_eq!(detect(b"II*\0\x08\0\0\0"), Some(Kind::Tiff));
-        assert_eq!(detect(b"BM\0\0\0\0\0\0\0\0\0\0\0\0"), Some(Kind::Bmp));
+        let bmp = b"BM\x36\0\x0c\0\0\0\0\0\x36\0\0\0\x28\0\0\0";
+        assert_eq!(detect(bmp), Some(Kind::Bmp));
+        // `BM` and no BMP header after it: not taken for one.
+        assert_eq!(detect(b"BM\0\0\0\0\0\0\0\0\0\0\0\0"), None);
+        assert_eq!(detect(b"BMW report 2024, page 1 of 7......"), None);
         assert_eq!(detect(b""), None);
         assert_eq!(detect(&[0; 32]), None);
     }
@@ -374,7 +421,7 @@ mod tests {
         let m = mismatch_of(
             Path::new("a.jpg"),
             Kind::Jpeg,
-            b"BM\0\0\0\0\0\0\0\0\0\0\0\0",
+            b"BM\x36\0\x0c\0\0\0\0\0\x36\0\0\0\x28\0\0\0",
         )
         .unwrap();
         assert_eq!(m.rename_to, PathBuf::from("a.bmp"));
@@ -405,6 +452,64 @@ mod tests {
         assert_eq!(mismatch_of(Path::new("a.mp4"), Kind::Mp4, &[0; 20]), None);
         assert_eq!(Kind::of_extension("JPEG"), Some(Kind::Jpeg));
         assert_eq!(Kind::of_extension("docx"), None);
+    }
+
+    #[test]
+    fn test_real_files_keep_their_names() {
+        // Songs an Android recorder or a downloader saves: generic brands,
+        // `M4A ` only among the compatible ones, or not at all.
+        for head in [
+            ftyp(b"mp42", &[b"isom", b"mp42", b"M4A "]),
+            ftyp(b"dash", &[b"iso6", b"mp41"]),
+            ftyp(b"isom", &[b"isom", b"iso2", b"mp41"]),
+        ] {
+            assert_eq!(mismatch_of(Path::new("rec.m4a"), Kind::M4a, &head), None);
+        }
+        assert_eq!(detect(&ftyp(b"mp42", &[b"isom", b"M4A "])), Some(Kind::M4a));
+        // A FLAC or WAV with an ID3 tag in front.
+        let id3 = b"ID3\x03\0\0\0\0\x10\0TIT2\0\0\0\x05\0\0\0abcd";
+        assert_eq!(mismatch_of(Path::new("s.flac"), Kind::Flac, id3), None);
+        assert_eq!(mismatch_of(Path::new("s.wav"), Kind::Wav, id3), None);
+        // …but an MP3 named .jpg is still an MP3.
+        assert_eq!(
+            mismatch_of(Path::new("s.jpg"), Kind::Jpeg, id3).unwrap().is,
+            Kind::Mp3
+        );
+        // A 3GP-branded MP4 keeps `.mp4`.
+        let tgp = ftyp(b"3gp4", &[b"isom", b"3gp4"]);
+        assert_eq!(mismatch_of(Path::new("v.mp4"), Kind::Mp4, &tgp), None);
+        // An HEVC video lists `hevc`: still a video, not a HEIC photo.
+        let hevc = ftyp(b"isom", &[b"isom", b"hevc", b"mp41"]);
+        assert_eq!(detect(&hevc), Some(Kind::Mp4));
+        assert_eq!(mismatch_of(Path::new("v.mp4"), Kind::Mp4, &hevc), None);
+        let mov = ftyp(b"qt  ", &[b"qt  ", b"hevc"]);
+        assert_eq!(detect(&mov), Some(Kind::Mov));
+        // A file of its own kind starting with `BM`.
+        assert_eq!(
+            mismatch_of(Path::new("a.pdf"), Kind::Pdf, b"BM\0\0\0\0\0\0\0\0\0\0\0\0"),
+            None
+        );
+        // What the command is for still works: an M4A named .mp3, a
+        // video in an M4A's name, a HEIC photo named .jpg.
+        let m4a = ftyp(b"M4A ", &[b"M4A ", b"mp42"]);
+        assert_eq!(
+            mismatch_of(Path::new("s.mp3"), Kind::Mp3, &m4a).unwrap().is,
+            Kind::M4a
+        );
+        let video = ftyp(b"qt  ", &[b"qt  "]);
+        assert_eq!(
+            mismatch_of(Path::new("s.m4a"), Kind::M4a, &video)
+                .unwrap()
+                .is,
+            Kind::Mov
+        );
+        let heic = ftyp(b"heic", &[b"mif1", b"heic"]);
+        assert_eq!(
+            mismatch_of(Path::new("p.jpg"), Kind::Jpeg, &heic)
+                .unwrap()
+                .is,
+            Kind::Heic
+        );
     }
 
     #[test]
