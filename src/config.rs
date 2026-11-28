@@ -233,7 +233,9 @@ pub fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Re
         .unwrap_or_default();
     let tmp = path.with_file_name(format!(".{}.{}.tmp", name, std::process::id()));
     let written = write_private(&tmp, bytes)
-        .and_then(|()| fs::File::open(&tmp)?.sync_all())
+        // Opened for writing: on Windows, flushing a file to disk needs
+        // write access (read-only gives "Access is denied").
+        .and_then(|()| fs::OpenOptions::new().write(true).open(&tmp)?.sync_all())
         .and_then(|()| fs::rename(&tmp, path));
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
