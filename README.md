@@ -105,6 +105,7 @@ $ o2cloud upload-dir ./holidays --folder 12345678
 | ✏️ `rename <file or folder> <name>` | Rename a file or folder |
 | 🩹 `fix <file or folder>` | Find photos, videos, audio and PDFs whose extension doesn't match what they are (a WebP or HEIC photo named `.jpg`, a MOV named `.mp4`, an M4A named `.mp3`) and JPEGs whose colour profile O2 Cloud can't read (`MED-1000`); `--apply` renames the first and repairs the second, without touching their contents (`fix-jpeg` still works) |
 | 🗂️ `media <kind>` | List the account's `photos`, `videos`, `music` or `documents`, wherever they are, as O2 Cloud's website groups them |
+| 🖼️ `thumbnails <id>...` | Show the thumbnails of these files (photos, videos, PDFs): for apps showing a folder a page at a time |
 | 🏷️ `labels [label]` | List the moments, places, people and albums O2 Cloud groups photos into (`--kind moments\|places\|people\|albums`), or one label's photos; `download-dir --label <id or name>` downloads them |
 | 📊 `quota` | Show storage used, free and in the trash |
 
@@ -157,8 +158,9 @@ $ o2cloud mkdir -p /Backups --json 2>/dev/null
 - `download`: `id` (or `parts`, for a file uploaded in parts), `ids`, `name`, `path` (where it was saved, absolute), `size` and `"action": "downloaded"`.
 - `download-dir`: an array with one object per file: `id` (or `parts`), `name`, `cloud` (its path in the cloud), `local` (its path inside the output folder, with `/`), `path` (where it was saved), `folderid`, `size`, `action` (`downloaded`, `skipped` or `failed`), `error` if it failed, and `renamed: true` if its local name differs from the cloud one. `path` is relative if `-o` was. With `--dry-run`, the entries have `"dry_run": true` and `action` is what it would do with what's on disk: `download`, `resume` (a cut download it would carry on), `skipped` (already there) or `failed` (a local file of that name it won't overwrite).
 - `labels`: an array of labels: `id`, `name`, `kind` (`moment`, `place`, `person`, `album`), `origin` (O2 Cloud's: `flashback`, `event`, `geolocalized`, `face`, `omh`, `shared_label`), `count`, `date`, `cover` (the ID of its cover photo), `thumbnail` (its cover's, or its first photo's), `location` (`{"lat", "lon"}`, where that photo was taken, if it has GPS data; otherwise `null`) and `items` (the IDs of its photos and videos). `labels <label> --json` is one label with `files` (`id`, `name`, `size`, `date`, `path` — `/name` for files with no folder, such as the phone app's photos, and `null` only for one not listed yet —, `type` — `picture` or `video` —, `location`, `thumbnail` of about 320 px and `preview` of about 1440 px).
-- `media <kind>`: an array of files with `id`, `name`, `size`, `date`, `path`, `type` (`picture`, `video`, `audio`, `file`), `location`, `thumbnail`, `preview`, `url` (opens or streams the file; signed like the thumbnails) and, for music, `duration` in seconds.
-- Thumbnail and file URLs (`thumbnail`, `preview`, `url`) are signed: they open without the session for a while. Treat them like the photos themselves.
+- `media <kind>`: an array of files with `id`, `name`, `size`, `date`, `path`, `type` (`picture`, `video`, `audio`, `file`), `location`, `thumbnail`, `preview`, `url` (opens or streams the file; signed like the thumbnails) and, for music, `duration` in seconds and the song's tags: `title`, `artist`, `album`, `track` (a number) and `genre` (`null` where the file has none).
+- `thumbnails`: an array with one entry per ID that exists, in the order given: `id`, `type` (`picture`, `video`, `audio`, `file`), `thumbnail` (about 320 px) and `preview` (about 1440 px), `null` for files without them (audio, documents other than PDFs, and files O2 keeps as plain files, such as `.bmp` or `.3gp`). A file uploaded seconds ago may be left out while O2 processes it (a document for some 5–10 s); ask again later.
+- Thumbnail and file URLs (`thumbnail`, `preview`, `url`) are signed: they open without the session for a while (a request with no `User-Agent` gets a 403; browsers always send one). Treat them like the photos themselves.
 - `fix-jpeg`: an array with one object per image with a problem: `path`, `problem` (`extension`, `mislabelled` or `damaged`), `fixed`, and `error` if renaming or repairing it failed. An `extension` entry has `named_as` and `is` (`JPEG`, `PNG`, `GIF`, `WebP`, `HEIC`, `AVIF`, `BMP`, `TIFF`) and `rename_to`; the others have `chunks`.
 - `mkdir`: `id`, `path`, and `created` (`false` when `-p` found it already there).
 - `cp`: `id` of the copy, `name`, `folderid`, `path`, and `source` (the original's ID); for a file in parts, `parts` and `source_parts` instead of `id` and `source`.
@@ -234,6 +236,7 @@ o2cloud download-dir / -o ~/o2-account           # the whole account (e.g. befor
 o2cloud download-dir / -o ~/o2-account                   # again: resumes after a cut
 o2cloud labels --kind moments                    # O2 Cloud's moments ("A day like today…")
 o2cloud media music                              # every song, wherever it is
+o2cloud thumbnails 1234567890 1234567891 --json  # thumbnails of these files
 o2cloud download-dir --label 78778466 -o ~/Moments   # a moment's photos, by ID or name
 ```
 

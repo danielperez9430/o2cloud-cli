@@ -1693,6 +1693,26 @@ impl O2Client {
         media_ids: &[u64],
         auth: &AuthConfig,
     ) -> Result<Vec<(MediaItem, MediaDetails)>, O2Error> {
+        self.media_details_by_ids(media_ids, auth, true).await
+    }
+
+    /// `get_media_details_by_ids` without waiting for a file still being
+    /// validated (MED-1017): an error at once instead, for callers that
+    /// would rather ask again later (`thumbnails`).
+    pub async fn get_media_details_by_ids_now(
+        &self,
+        media_ids: &[u64],
+        auth: &AuthConfig,
+    ) -> Result<Vec<(MediaItem, MediaDetails)>, O2Error> {
+        self.media_details_by_ids(media_ids, auth, false).await
+    }
+
+    async fn media_details_by_ids(
+        &self,
+        media_ids: &[u64],
+        auth: &AuthConfig,
+        retry: bool,
+    ) -> Result<Vec<(MediaItem, MediaDetails)>, O2Error> {
         let ids: Vec<String> = media_ids.iter().map(|id| id.to_string()).collect();
         // `mediatype` comes without asking (asking for it is rejected).
         let body = serde_json::json!({
@@ -1702,7 +1722,7 @@ impl O2Client {
                            "modificationdate", "exif", "thumbnails"]
             }
         });
-        let raw = retry_while_validating(|| async {
+        let request = || async {
             let url = format!("{}/sapi/media", BASE_URL);
             let req = self
                 .client
@@ -1728,8 +1748,12 @@ impl O2Client {
                 return Err(O2Error::Api(format!("Get media failed: {}", err)));
             }
             Ok(raw)
-        })
-        .await?;
+        };
+        let raw = if retry {
+            retry_while_validating(request).await?
+        } else {
+            request().await?
+        };
         let data: RawResponse<serde_json::Value> = parse_json(&raw, "media")?;
         detailed_items(data.data.get("media"))
     }
@@ -2891,14 +2915,17 @@ pub struct MediaDetails {
     pub exif: HashMap<String, serde_json::Value>,
     #[serde(default, deserialize_with = "lenient_thumbnails")]
     pub thumbnails: Vec<Thumbnail>,
-    /// For music, a JSON string with its `duration` (milliseconds) among
-    /// others.
+    /// For music, a JSON string with its `duration` (milliseconds), its
+    /// format and, from the file's tags, `title`, `artist`, `album`,
+    /// `track_number` (`7` or `7/12`) and `genre`. Only O2's lists by kind
+    /// have it: asking for it by ID is rejected (COM-1021).
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
 }
 
 /// A thumbnail of a photo or video. Its URL is signed: it opens without
-/// the session, for a while.
+/// the session, for a while, though O2 answers 403 to a request with no
+/// `User-Agent` (a browser always sends one).
 #[derive(Debug, Clone)]
 pub struct Thumbnail {
     pub w: u32,
@@ -2972,14 +2999,40 @@ impl MediaDetails {
         )
     }
 
+    /// `metadata` as JSON (O2 sends it as a JSON string).
+    fn metadata_json(&self) -> Option<serde_json::Value> {
+        match &self.metadata {
+            Some(serde_json::Value::String(text)) => serde_json::from_str(text).ok(),
+            Some(value) => Some(value.clone()),
+            None => None,
+        }
+    }
+
+    /// One of a song's tags, as text; `None` if it's missing or blank.
+    pub fn tag(&self, key: &str) -> Option<String> {
+        let metadata = self.metadata_json()?;
+        let text = match metadata.get(key)? {
+            serde_json::Value::String(s) => s.trim().to_string(),
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => return None,
+        };
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// A song's track number: `7` from `7` or `7/12`.
+    pub fn track(&self) -> Option<u32> {
+        let tag = self.tag("track_number")?;
+        tag.split('/')
+            .next()?
+            .trim()
+            .parse()
+            .ok()
+            .filter(|&n| n > 0)
+    }
+
     /// A song's length in seconds (O2 gives milliseconds).
     pub fn duration(&self) -> Option<f64> {
-        let metadata = match &self.metadata {
-            // O2 sends it as a JSON string.
-            Some(serde_json::Value::String(text)) => serde_json::from_str(text).ok()?,
-            Some(value) => value.clone(),
-            None => return None,
-        };
+        let metadata = self.metadata_json()?;
         let duration = metadata.get("duration")?;
         let ms = duration
             .as_f64()
@@ -3312,6 +3365,19 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(song.duration(), Some(185.0));
+        assert_eq!(song.tag("artist"), None);
+        assert_eq!(song.track(), None);
+        // Its tags, as O2 sends them for a tagged MP3.
+        let tagged: MediaDetails = serde_json::from_value(serde_json::json!({
+            "mediatype": "audio",
+            "metadata": "{\"duration\":\"3000\",\"artist\":\"Artista Prueba\",\"album\":\"Álbum Prueba\",\"genre\":\"Rock\",\"codecname\":\"mp3\",\"track_number\":\"7/12\",\"formatname\":\"mp3\",\"bitrate\":\"128000\",\"title\":\"  \"}"
+        }))
+        .unwrap();
+        assert_eq!(tagged.tag("album").as_deref(), Some("Álbum Prueba"));
+        assert_eq!(tagged.tag("artist").as_deref(), Some("Artista Prueba"));
+        assert_eq!(tagged.tag("title"), None);
+        assert_eq!(tagged.track(), Some(7));
+        assert_eq!(tagged.duration(), Some(3.0));
         // Odd fields don't blank the rest: a number in the EXIF data, sizes
         // as strings, a thumbnail without a URL.
         let odd = serde_json::json!({

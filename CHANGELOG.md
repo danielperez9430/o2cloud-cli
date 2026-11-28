@@ -2,6 +2,19 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.5.0] — 2026-11-28
+
+### Added
+- `thumbnails <id>... --json`: the thumbnail (about 320 px) and preview
+  (about 1440 px) of the files with these IDs, as `ls --json` gives them,
+  for apps that show a folder a page at a time (#64). Photos, videos and
+  PDFs have them; other files come with `null`. One request per 1,000
+  IDs; IDs that don't exist are left out, and so is a file O2 Cloud is
+  still processing (a document for some 5–10 s after its upload), without
+  waiting for it.
+- `media music --json` has each song's tags, as O2 Cloud reads them from
+  the file: `title`, `artist`, `album`, `track` and `genre` (#64).
+
 ## [1.4.3] — 2026-11-28
 
 ### Fixed

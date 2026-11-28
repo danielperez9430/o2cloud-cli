@@ -96,6 +96,9 @@ pub async fn list_media_kind(
                     "url": m.url.as_deref().map(crate::api::absolute_url),
                 });
                 merge(&mut file, details_json(details));
+                if kind == MediaKind::Music {
+                    merge(&mut file, song_json(details));
+                }
                 file
             })
             .collect();
@@ -127,6 +130,82 @@ pub async fn list_media_kind(
     Ok(())
 }
 
+/// A song's tags for `--json`, `null` where its file has none.
+fn song_json(details: &crate::api::MediaDetails) -> serde_json::Value {
+    serde_json::json!({
+        "title": details.tag("title"),
+        "artist": details.tag("artist"),
+        "album": details.tag("album"),
+        "track": details.track(),
+        "genre": details.tag("genre"),
+    })
+}
+
+/// How many IDs `thumbnails` asks O2 for in one request.
+const THUMBNAIL_BATCH: usize = 1000;
+
+/// The thumbnails of the files with these IDs, in the order given (each
+/// once), for an app's folder view: one request per 1,000. Photos, videos
+/// and PDFs have them. IDs that don't exist are left out, and so is a file
+/// O2 is still processing (a document for some 5–10 s after its upload; a
+/// photo or video is there at once): ask again later. Nothing is waited
+/// for: if O2 refuses the request for such a file, the error comes at once.
+pub async fn show_thumbnails(
+    client: &O2Client,
+    auth: &AuthConfig,
+    ids: &[u64],
+    json: bool,
+) -> Result<(), O2Error> {
+    let mut wanted: Vec<u64> = Vec::with_capacity(ids.len());
+    let mut seen = std::collections::HashSet::new();
+    wanted.extend(ids.iter().copied().filter(|id| seen.insert(*id)));
+    let mut found = std::collections::HashMap::new();
+    for chunk in wanted.chunks(THUMBNAIL_BATCH) {
+        for (media, details) in client.get_media_details_by_ids_now(chunk, auth).await? {
+            found.insert(media.id, (media, details));
+        }
+    }
+    let entries: Vec<_> = wanted.iter().filter_map(|id| found.get(id)).collect();
+    if json {
+        let list: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(media, details)| thumbnail_json(media.id, details))
+            .collect();
+        print_json(&serde_json::Value::Array(list));
+        return Ok(());
+    }
+    for (media, details) in &entries {
+        let (thumbnail, preview) = details.thumbnail_and_preview();
+        println!(
+            "  {:<12} {:<8} {}",
+            media.id,
+            details.mediatype.as_deref().unwrap_or("?"),
+            media.name.as_deref().unwrap_or("")
+        );
+        for (label, t) in [("thumbnail", thumbnail), ("preview", preview)] {
+            if let Some(t) = t {
+                println!("      {:<9} {}x{}  {}", label, t.w, t.h, t.absolute_url());
+            }
+        }
+    }
+    let missing = wanted.len() - entries.len();
+    if missing > 0 {
+        eprintln!("  {} ID(s) not found", missing);
+    }
+    Ok(())
+}
+
+/// One file's entry in `thumbnails --json`.
+fn thumbnail_json(id: u64, details: &crate::api::MediaDetails) -> serde_json::Value {
+    let (thumbnail, preview) = details.thumbnail_and_preview();
+    serde_json::json!({
+        "id": id,
+        "type": details.mediatype,
+        "thumbnail": thumbnail.map(|t| t.absolute_url()),
+        "preview": preview.map(|t| t.absolute_url()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +217,34 @@ mod tests {
         assert!(!MediaKind::Documents.matches("photo.jpg"));
         assert!(MediaKind::Photos.matches("photo.JPG"));
         assert!(MediaKind::Videos.matches("clip.mp4"));
+    }
+
+    #[test]
+    fn test_song_and_thumbnail_json() {
+        let song: crate::api::MediaDetails = serde_json::from_value(serde_json::json!({
+            "mediatype": "audio",
+            "metadata": "{\"duration\":\"3000\",\"artist\":\"A\",\"album\":\"B\",\"track_number\":\"3\",\"title\":\"C\"}"
+        }))
+        .unwrap();
+        assert_eq!(
+            song_json(&song),
+            serde_json::json!({"title": "C", "artist": "A", "album": "B", "track": 3, "genre": null})
+        );
+        assert_eq!(
+            thumbnail_json(5, &song),
+            serde_json::json!({"id": 5, "type": "audio", "thumbnail": null, "preview": null})
+        );
+        let photo: crate::api::MediaDetails = serde_json::from_value(serde_json::json!({
+            "mediatype": "picture",
+            "thumbnails": [
+                {"w": "1440", "h": "1080", "url": "/sapi/download/picture?action=get&k=big"},
+                {"w": 320, "h": 240, "url": "/sapi/download/picture?action=get&k=small"}
+            ]
+        }))
+        .unwrap();
+        let entry = thumbnail_json(6, &photo);
+        assert_eq!(entry["type"], "picture");
+        assert!(entry["thumbnail"].as_str().unwrap().ends_with("k=small"));
+        assert!(entry["preview"].as_str().unwrap().ends_with("k=big"));
     }
 }
