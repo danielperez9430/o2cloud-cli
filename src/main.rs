@@ -586,6 +586,18 @@ async fn require_client_and_auth() -> Result<(api::O2Client, config::AuthConfig)
     );
 
     if auth.sapi_auth_header().is_some() {
+        // Several runs started together renew it once: the others wait
+        // here, then use the session the first one saved.
+        let _lock = config::AuthLock::acquire();
+        if let Ok(latest) = config::load_auth() {
+            if latest.jsessionid != auth.jsessionid {
+                let client = api::O2Client::new(&latest.device_id)?;
+                if client.check_session(&latest).await? {
+                    log::info("auth", "renewed by another run", serde_json::Value::Null);
+                    return Ok((client, latest));
+                }
+            }
+        }
         eprintln!("→ Session expired, trying silent re-login...");
         match client.silent_login(&auth).await {
             Ok(login_resp) => {
@@ -625,12 +637,20 @@ async fn require_client_and_auth() -> Result<(api::O2Client, config::AuthConfig)
                 return Ok((client, new_auth));
             }
             Err(e) => {
-                eprintln!("→ Silent re-login failed ({e})");
+                eprintln!(
+                    "→ Silent re-login failed ({})",
+                    redact::text(&e.to_string())
+                );
                 log::warn(
                     "auth",
                     "silent renewal failed",
                     serde_json::json!({ "error": e.to_string() }),
                 );
+                // The network or the server failed, not the token: the
+                // session can still be renewed later, so no new login.
+                if e.retryable() {
+                    return Err(e);
+                }
             }
         }
     } else {

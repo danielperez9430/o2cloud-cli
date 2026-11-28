@@ -210,7 +210,7 @@ pub fn save_auth(config: &AuthConfig) -> Result<(), O2Error> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).ok();
     }
-    write_private(&path, json.as_bytes()).map_err(|e| {
+    write_private_atomic(&path, json.as_bytes()).map_err(|e| {
         O2Error::Config(format!(
             "Failed to write auth file {}: {}",
             path.display(),
@@ -219,6 +219,94 @@ pub fn save_auth(config: &AuthConfig) -> Result<(), O2Error> {
     })?;
 
     Ok(())
+}
+
+/// `write_private`, all or nothing: written next to `path` under a name of
+/// this process's, flushed to disk, then renamed over it. A crash, a full
+/// disk or another process reading meanwhile sees the old file or the new
+/// one, never a half-written one (for `auth.json`, that would lose the
+/// session and its renewal token).
+pub fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{}.{}.tmp", name, std::process::id()));
+    let written = write_private(&tmp, bytes)
+        .and_then(|()| fs::File::open(&tmp)?.sync_all())
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// A lock on renewing the session, so that several runs started together
+/// once it expired (an app listing, counting and showing thumbnails at
+/// once) renew it once, and the others use the session it got. Released
+/// when dropped.
+pub struct AuthLock {
+    path: PathBuf,
+}
+
+impl AuthLock {
+    /// The lock next to `auth.json`.
+    pub fn acquire() -> Option<AuthLock> {
+        let path = config_dir().ok()?.join("auth.lock");
+        Self::acquire_at(
+            path,
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(90),
+        )
+    }
+
+    /// Take the lock file at `path`, waiting up to `wait` for another run
+    /// to let it go; one older than `stale` was left by a run that died,
+    /// and is taken over. `None` if it couldn't be had: renew anyway.
+    pub fn acquire_at(
+        path: PathBuf,
+        wait: std::time::Duration,
+        stale: std::time::Duration,
+    ) -> Option<AuthLock> {
+        let start = std::time::Instant::now();
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let _ = std::io::Write::write_all(
+                        &mut file,
+                        std::process::id().to_string().as_bytes(),
+                    );
+                    return Some(AuthLock { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let old = fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > stale);
+                    if old {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    if start.elapsed() >= wait {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for AuthLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// Write `bytes` to `path`, readable only by the user on macOS and Linux
@@ -298,6 +386,66 @@ pub fn clear_auth() -> Result<(), O2Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_write_private_atomic() {
+        let dir = std::env::temp_dir().join(format!("o2cli-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("auth.json");
+        super::write_private_atomic(&path, b"{\"old\":1}").unwrap();
+        super::write_private_atomic(&path, b"{\"new\":2}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\":2}");
+        // Nothing left behind, and only the user can read it.
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("auth.json")]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A write that fails leaves the old file as it was.
+        let missing = dir.join("no-such-dir").join("auth.json");
+        assert!(super::write_private_atomic(&missing, b"x").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\":2}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_auth_lock() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("o2cli-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("auth.lock");
+        let ms = Duration::from_millis;
+        let first =
+            super::AuthLock::acquire_at(path.clone(), ms(0), Duration::from_secs(60)).unwrap();
+        // Held: another run waits, and gives up after its wait.
+        assert!(
+            super::AuthLock::acquire_at(path.clone(), ms(300), Duration::from_secs(60)).is_none()
+        );
+        // Let go while another waits: it gets it.
+        let waiter = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                super::AuthLock::acquire_at(path, Duration::from_secs(5), Duration::from_secs(60))
+                    .is_some()
+            })
+        };
+        std::thread::sleep(ms(200));
+        drop(first);
+        assert!(waiter.join().unwrap());
+        assert!(!path.exists(), "released on drop");
+        // Left by a run that died: taken over once stale.
+        std::fs::write(&path, b"99999").unwrap();
+        std::thread::sleep(ms(50));
+        assert!(super::AuthLock::acquire_at(path.clone(), ms(0), ms(10)).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
 
     fn config_with_access_token(token: &str) -> AuthConfig {

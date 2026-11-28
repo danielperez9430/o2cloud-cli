@@ -192,8 +192,125 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// Retries for a call on a file SAPI is still validating, which it does
 /// for a few seconds (~4–10 s) after an upload and reports as `MED-1017`.
+/// How long a transfer may go without a byte moving before it is given
+/// up: the connection is dead (a laptop asleep, a Wi-Fi change) though
+/// never closed, and would otherwise wait for ever.
+const STALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long to wait for the server's answer once a whole upload is sent
+/// (it may check a large file first).
+const UPLOAD_ANSWER_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The error for a transfer that stopped moving for `after`.
+fn stalled(what: &str, after: Duration) -> O2Error {
+    O2Error::Stalled(format!(
+        "The {} stalled: nothing arrived or left for {} s (the connection seems \
+         dead); run the command again to carry on",
+        what,
+        after.as_secs()
+    ))
+}
+
+/// `fut`, or a stalled error if it takes longer than `limit`.
+async fn within<T>(
+    limit: Duration,
+    what: &str,
+    fut: impl std::future::Future<Output = Result<T, O2Error>>,
+) -> Result<T, O2Error> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .unwrap_or_else(|_| Err(stalled(what, limit)))
+}
+
+/// When a transfer last moved a byte, and whether all of it has been
+/// sent, for `watched`.
+#[derive(Clone)]
+struct Progress {
+    start: std::time::Instant,
+    /// Milliseconds since `start` of the last move.
+    last: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    sent_all: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            last: Default::default(),
+            sent_all: Default::default(),
+        }
+    }
+
+    /// Something moved now.
+    fn touch(&self) {
+        let ms = self.start.elapsed().as_millis() as u64;
+        self.last.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// All of it has been sent: from now on, waiting for the answer.
+    fn finish(&self) {
+        self.touch();
+        self.sent_all
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn idle(&self) -> Duration {
+        let last = self.last.load(std::sync::atomic::Ordering::Relaxed);
+        self.start
+            .elapsed()
+            .saturating_sub(Duration::from_millis(last))
+    }
+}
+
+/// Run `fut` (a transfer whose bytes `progress` follows), giving it up if
+/// nothing moves for `stall` while it's being sent, or if no answer comes
+/// within `answer` once all of it was sent.
+async fn watched<T>(
+    fut: impl std::future::Future<Output = Result<T, O2Error>>,
+    what: &str,
+    progress: &Progress,
+    stall: Duration,
+    answer: Duration,
+) -> Result<T, O2Error> {
+    tokio::pin!(fut);
+    let tick = (stall / 4).min(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            result = &mut fut => return result,
+            _ = tokio::time::sleep(tick) => {
+                let sent_all = progress.sent_all.load(std::sync::atomic::Ordering::Relaxed);
+                let limit = if sent_all { answer } else { stall };
+                if progress.idle() > limit {
+                    return Err(stalled(what, limit));
+                }
+            }
+        }
+    }
+}
+
 const VALIDATION_RETRIES: u32 = 8;
 const VALIDATION_RETRY_DELAY: Duration = Duration::from_millis(1500);
+
+/// The error for a login or renewal that brought no session. The server
+/// failing (5xx, 429) is a server error, worth trying again later (exit
+/// 7); anything else is the login being refused (exit 4).
+fn no_session_error(
+    status: u16,
+    content_type: &str,
+    location: &str,
+    set_cookie_names: &[String],
+    raw_body: &str,
+) -> O2Error {
+    let what = sapi_error(raw_body).unwrap_or_else(|| truncate_utf8(raw_body, 300).into());
+    if status >= 500 || status == 429 {
+        return O2Error::Api(format!("SAPI login failed (status {}): {}", status, what));
+    }
+    O2Error::Auth(format!(
+        "SAPI login returned no session (status {}, content-type {:?}, \
+         location {:?}, set-cookie {:?}): {}",
+        status, content_type, location, set_cookie_names, what
+    ))
+}
 
 /// Whether `err` is SAPI's "media not validated yet" (`MED-1017`).
 pub(crate) fn is_validating(err: &O2Error) -> bool {
@@ -1146,16 +1263,13 @@ impl O2Client {
                 });
             }
         }
-        // No usable session: surface what the server actually returned.
-        Err(O2Error::Auth(format!(
-            "SAPI login returned no session (status {}, content-type {:?}, \
-             location {:?}, set-cookie {:?}): {}",
-            status,
-            content_type,
-            location,
-            set_cookie_names,
-            sapi_error(&raw_body).unwrap_or_else(|| truncate_utf8(&raw_body, 300).into())
-        )))
+        Err(no_session_error(
+            status.as_u16(),
+            &content_type,
+            &location,
+            &set_cookie_names,
+            &raw_body,
+        ))
     }
 
     /// The account's phone number as 9 national digits, from the profile.
@@ -2283,6 +2397,11 @@ impl O2Client {
         // SHA-256) as it's read to be sent. The HTTP client reads it in a
         // task of its own, so the file being tracked is taken along.
         let tracked = crate::events::current();
+        // Followed to give the upload up if the connection dies.
+        let progress = Progress::new();
+        let moved = progress.clone();
+        let size = meta.size;
+        let mut read = 0u64;
         let stream = futures_util::StreamExt::inspect(
             tokio_util::io::ReaderStream::new(file.take(meta.size)),
             move |chunk| {
@@ -2290,6 +2409,12 @@ impl O2Client {
                     crate::ui::count_bytes(bytes.len() as u64);
                     if let Some(file) = &tracked {
                         file.sent(bytes);
+                    }
+                    read += bytes.len() as u64;
+                    if read >= size {
+                        moved.finish();
+                    } else {
+                        moved.touch();
                     }
                 }
             },
@@ -2308,7 +2433,17 @@ impl O2Client {
             .query(&[("action", "save"), ("validationkey", &auth.validationkey)])
             .header("referer", "https://cloud.o2online.es/")
             .multipart(form);
-        self.send_sapi(req, auth).await
+        if size == 0 {
+            progress.finish();
+        }
+        watched(
+            self.send_sapi(req, auth),
+            "upload",
+            &progress,
+            STALL_TIMEOUT,
+            UPLOAD_ANSWER_TIMEOUT,
+        )
+        .await
     }
 
     // ------------------------------------------------------------------
@@ -2541,11 +2676,16 @@ impl O2Client {
         path: &std::path::Path,
         expected_size: Option<u64>,
     ) -> Result<u64, O2Error> {
-        let resp = self.client.get(download_url).send_traced().await?;
+        let resp = within(STALL_TIMEOUT, "download", async {
+            Ok(self.client.get(download_url).send_traced().await?)
+        })
+        .await?;
 
         let status = resp.status();
         if !status.is_success() {
-            let raw_body = resp.text().await.unwrap_or_default();
+            let raw_body = within(STALL_TIMEOUT, "download", async { Ok(resp.text().await?) })
+                .await
+                .unwrap_or_default();
             return Err(O2Error::Api(format!(
                 "Download failed (status {}): {}",
                 status,
@@ -2568,7 +2708,9 @@ impl O2Client {
             .or(expected_size)
             .is_none_or(|n| n <= 1 << 20);
         let total = if is_json && small {
-            let bytes = resp.bytes().await?.to_vec();
+            let bytes = within(STALL_TIMEOUT, "download", async { Ok(resp.bytes().await?) })
+                .await?
+                .to_vec();
             if expected_size != Some(bytes.len() as u64) {
                 if let Some(err) = std::str::from_utf8(&bytes).ok().and_then(sapi_error) {
                     return Err(O2Error::Api(format!("Download failed: {}", err)));
@@ -2614,12 +2756,15 @@ impl O2Client {
                 .download_into(download_url, file, path, expected_size)
                 .await;
         }
-        let resp = self
-            .client
-            .get(download_url)
-            .header(header::RANGE, format!("bytes={}-", offset))
-            .send_traced()
-            .await?;
+        let resp = within(STALL_TIMEOUT, "download", async {
+            Ok(self
+                .client
+                .get(download_url)
+                .header(header::RANGE, format!("bytes={}-", offset))
+                .send_traced()
+                .await?)
+        })
+        .await?;
         let status = resp.status();
         let total = if status == reqwest::StatusCode::PARTIAL_CONTENT {
             file.seek(std::io::SeekFrom::Start(base + offset)).await?;
@@ -2632,7 +2777,9 @@ impl O2Client {
                 .download_into(download_url, file, path, expected_size)
                 .await;
         } else {
-            let raw_body = resp.text().await.unwrap_or_default();
+            let raw_body = within(STALL_TIMEOUT, "download", async { Ok(resp.text().await?) })
+                .await
+                .unwrap_or_default();
             return Err(O2Error::Api(format!(
                 "Download failed (status {}): {}",
                 status,
@@ -2676,14 +2823,35 @@ impl O2Client {
         file: &mut tokio::fs::File,
         path: &std::path::Path,
     ) -> Result<u64, O2Error> {
+        Self::stream_to_file(resp.bytes_stream(), file, path, STALL_TIMEOUT).await
+    }
+
+    /// Write `stream` into `file`, giving it up if no chunk arrives for
+    /// `stall`.
+    async fn stream_to_file<S, B, E>(
+        stream: S,
+        file: &mut tokio::fs::File,
+        path: &std::path::Path,
+        stall: Duration,
+    ) -> Result<u64, O2Error>
+    where
+        S: futures_util::Stream<Item = Result<B, E>>,
+        B: AsRef<[u8]>,
+        O2Error: From<E>,
+    {
         use futures_util::StreamExt;
         use tokio::io::AsyncWriteExt;
 
-        let mut stream = resp.bytes_stream();
+        let mut stream = std::pin::pin!(stream);
         let mut total: u64 = 0;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            file.write_all(&chunk).await.map_err(|e| {
+        loop {
+            let chunk = match tokio::time::timeout(stall, stream.next()).await {
+                Err(_) => return Err(stalled("download", stall)),
+                Ok(None) => break,
+                Ok(Some(chunk)) => chunk?,
+            };
+            let chunk = chunk.as_ref();
+            file.write_all(chunk).await.map_err(|e| {
                 O2Error::Io(std::io::Error::new(
                     e.kind(),
                     format!("Cannot write to {}: {}", path.display(), e),
@@ -3407,6 +3575,119 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn test_no_session_error() {
+        // The server failing: try again later, not "log in again".
+        for status in [500, 502, 503, 429] {
+            let e = no_session_error(status, "text/html", "", &[], "<html>busy</html>");
+            assert_eq!(e.exit_code(), 7, "{status}");
+            assert!(e.retryable());
+        }
+        // Refused: the stored token no longer works.
+        let e = no_session_error(401, "application/json", "", &[], "{}");
+        assert!(matches!(e, O2Error::Auth(_)));
+        assert_eq!(e.exit_code(), 4);
+        // A 200 without the session's keys is refused too.
+        assert_eq!(no_session_error(200, "", "", &[], "{}").exit_code(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_watched_gives_up_a_dead_transfer() {
+        let ms = Duration::from_millis;
+        // Nothing moves: given up after the stall time, as a network
+        // error worth retrying.
+        let progress = Progress::new();
+        let t = std::time::Instant::now();
+        let err = watched(
+            std::future::pending::<Result<(), O2Error>>(),
+            "upload",
+            &progress,
+            ms(100),
+            ms(10_000),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, O2Error::Stalled(_)));
+        assert_eq!((err.exit_code(), err.code()), (7, "network"));
+        assert!(err.retryable());
+        assert!(t.elapsed() < ms(2_000), "{:?}", t.elapsed());
+
+        // Slow but moving: never given up, however long it takes.
+        let progress = Progress::new();
+        let moving = progress.clone();
+        let ticker = tokio::spawn(async move {
+            for _ in 0..20 {
+                tokio::time::sleep(ms(25)).await;
+                moving.touch();
+            }
+        });
+        let slow = async {
+            tokio::time::sleep(ms(400)).await;
+            Ok::<_, O2Error>(7)
+        };
+        assert_eq!(
+            watched(slow, "upload", &progress, ms(100), ms(100))
+                .await
+                .unwrap(),
+            7
+        );
+        ticker.await.unwrap();
+
+        // All sent: the server gets the (longer) answer time to reply.
+        let progress = Progress::new();
+        progress.finish();
+        let answer = async {
+            tokio::time::sleep(ms(300)).await;
+            Ok::<_, O2Error>(())
+        };
+        assert!(watched(answer, "upload", &progress, ms(50), ms(2_000))
+            .await
+            .is_ok());
+        let progress = Progress::new();
+        progress.finish();
+        let never = std::future::pending::<Result<(), O2Error>>();
+        assert!(watched(never, "upload", &progress, ms(50), ms(200))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_stream_to_file_gives_up_a_dead_download() {
+        use futures_util::StreamExt;
+        let dir = std::env::temp_dir().join(format!("o2cli-stall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.bin");
+        let chunks = || {
+            futures_util::stream::iter(vec![Ok::<_, O2Error>(b"abc".to_vec()), Ok(b"def".to_vec())])
+        };
+        // A whole download.
+        let mut file = tokio::fs::File::create(&path).await.unwrap();
+        let n = O2Client::stream_to_file(chunks(), &mut file, &path, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!((n, std::fs::read(&path).unwrap()), (6, b"abcdef".to_vec()));
+        // Two chunks, then the connection goes silent: given up, with
+        // what arrived kept on disk to resume from.
+        let mut file = tokio::fs::File::create(&path).await.unwrap();
+        let dead = chunks().chain(futures_util::stream::pending());
+        let err = O2Client::stream_to_file(dead, &mut file, &path, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, O2Error::Stalled(_)), "{err}");
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdef");
+        // `within`: a request that never answers.
+        let err = within(
+            Duration::from_millis(50),
+            "download",
+            std::future::pending::<Result<(), O2Error>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("download stalled"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn test_generate_device_id_matches_web_format() {

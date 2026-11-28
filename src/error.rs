@@ -66,6 +66,11 @@ pub enum O2Error {
     /// A server response could not be parsed into the expected shape.
     #[error("Invalid response: {0}")]
     Parse(String),
+
+    /// A transfer stopped moving (the connection went dead without being
+    /// closed: a laptop asleep, a Wi-Fi change) and was given up.
+    #[error("{0}")]
+    Stalled(String),
 }
 
 /// A request error loses its URL: reqwest prints it, and it carries the
@@ -81,7 +86,7 @@ impl O2Error {
     /// A stable name for the kind of error, for `--json` and scripts.
     pub fn code(&self) -> &'static str {
         match self {
-            O2Error::Http(_) => "network",
+            O2Error::Http(_) | O2Error::Stalled(_) => "network",
             O2Error::Auth(_) => "auth_failed",
             O2Error::Config(_) => "config",
             O2Error::WebView(_) => "login_window",
@@ -112,7 +117,7 @@ impl O2Error {
             O2Error::SessionExpired | O2Error::NotLoggedIn | O2Error::Auth(_) => 4,
             O2Error::Conflict(_) => 5,
             O2Error::Partial(_) => 6,
-            O2Error::Http(_) | O2Error::Parse(_) => 7,
+            O2Error::Http(_) | O2Error::Parse(_) | O2Error::Stalled(_) => 7,
             O2Error::Api(_) if self.server_side() => 7,
             _ => 1,
         }

@@ -2,6 +2,59 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.5.1] — 2026-11-28
+
+Fixes from a full review of the code.
+
+### Fixed
+- Resuming a file uploaded in parts took the parts already in the cloud
+  by their size alone. Every part but the last always has the same size,
+  so if the file changed between runs (a virtual disk, a database, or an
+  `upload-zip`, whose zip is made again each time), part 1 of the old
+  version was joined with parts 2… of the new one: a corrupt file,
+  reported as uploaded. Parts are now resumed only if they have the
+  file's date; otherwise the parts are another version (`--update`
+  replaces them, and without it they're left alone, as for any file).
+- Uploads and downloads had no time limit once connected: a connection
+  that went dead without being closed (a laptop asleep, a Wi-Fi change)
+  left the command waiting for ever. A transfer that moves no data for
+  2 minutes is now given up with a network error (exit 7, `network`,
+  retryable), and running the command again carries on.
+- `fix --apply` renamed some real audio and video files wrongly:
+  - An M4A with a generic MP4 brand (Android recorders, downloads) was
+    renamed `.mp4`.
+  - A FLAC or WAV with an ID3 tag in front was renamed `.mp3`.
+  - A 3GP-branded `.mp4` was renamed `.3gp`, which O2 Cloud keeps as a
+    plain file.
+  - An HEVC `.mp4` was renamed `.heic`.
+  - Any file starting with `BM` was renamed `.bmp`.
+- On Windows, `download` saved cloud names as they were. A name with `:`
+  was written into a hidden stream of another file, `D:x` onto another
+  drive, and `CON.txt` into a device. Names are now made safe as
+  `download-dir` makes them.
+- `download-dir` into a folder uploaded from there put a subfolder that
+  was new in the cloud, under a folder with emoji in its name, into a
+  second folder under the cloud's name (`Viaje /2025` next to
+  `Viaje 🌍`). It then downloaded that folder's files again on every run.
+- `download-dir` gave two cloud files whose names differ only in how their
+  accents are encoded (`canción` typed on Windows and on a Mac) the same
+  local name, which macOS takes for one file: one of them was never
+  saved. They now get different names, as names that differ only in case
+  already did.
+- The session file (`auth.json`) is now written all at once. A crash, a
+  full disk or another run reading it at the wrong moment could leave it
+  empty, losing the session and its renewal token, and needed a new SMS
+  login.
+- Several runs started together once the session expired (an app asking
+  for several things at once) each renewed it. Now one renews it and the
+  others use the session it got.
+- A network or server failure while renewing the session was reported as
+  an expired session (exit 4, log in again). It is now reported as the
+  failure it is (exit 7), and the stored session can still be renewed on
+  the next run.
+- The message of a failed renewal is now redacted like every other
+  message.
+
 ## [1.5.0] — 2026-11-28
 
 ### Added

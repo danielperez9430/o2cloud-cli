@@ -588,9 +588,14 @@ fn wanted(name: &str, extensions: &[String]) -> bool {
 
 /// The local names of the files and folders in one folder (`(id, cloud
 /// name, _)`), in the same order: each made safe (see `local_name`), and
-/// unique ignoring case, so a download made on one system can be copied
-/// to another. The lowest ID keeps a name; the others get ` (<id>)`.
+/// unique ignoring case and Unicode normalisation (macOS takes `ó` and
+/// `o` + a combining accent for the same name; O2 Cloud keeps both), so
+/// no two files land on one and a download made on one system can be
+/// copied to another. The lowest ID keeps a name; the others get
+/// ` (<id>)` (and again, in the rare case that name is taken too).
 fn local_names(entries: &[(u64, String, Entry<'_>)], windows: bool) -> Vec<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let key = |name: &str| name.nfc().collect::<String>().to_lowercase();
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&k| entries[k].0);
     let mut used: HashSet<String> = HashSet::new();
@@ -599,9 +604,8 @@ fn local_names(entries: &[(u64, String, Entry<'_>)], windows: bool) -> Vec<Strin
         let (id, name, entry) = &entries[k];
         let is_dir = matches!(entry, Entry::Folder(_));
         let mut local = local_name(name, *id, is_dir, windows);
-        if !used.insert(local.to_lowercase()) {
+        while !used.insert(key(&local)) {
             local = with_id(&local, *id, is_dir);
-            used.insert(local.to_lowercase());
         }
         names[k] = local;
     }
@@ -623,7 +627,7 @@ fn with_id(name: &str, id: u64, is_dir: bool) -> String {
 /// changing them would miss the file already there), and on Windows none of
 /// `<>:"|?*`, no trailing dots or spaces, and no reserved device names
 /// (`CON`, `NUL`, `COM1`…). Falls back to the ID if nothing is left.
-fn local_name(name: &str, id: u64, is_dir: bool, windows: bool) -> String {
+pub(crate) fn local_name(name: &str, id: u64, is_dir: bool, windows: bool) -> String {
     // `\` separates folders only on Windows, where it can't be in a name;
     // elsewhere it's an ordinary character (`back\slash.txt`).
     let last = name.rsplit('/').next().unwrap_or("");
@@ -697,11 +701,14 @@ enum Local {
 struct Aliases(std::cell::RefCell<HashMap<PathBuf, Vec<(String, String)>>>);
 
 impl Aliases {
-    /// `rel` under `root` as it is on disk, if it is: a component that
-    /// isn't there is looked for among the names that would come back as
-    /// it (as O2 Cloud stores them, made safe as `local_name` does), when
-    /// exactly one would. So a folder uploaded from here isn't
-    /// downloaded again under the cloud's name, next to the original.
+    /// `rel` under `root` as it is on disk: a component that isn't there
+    /// is looked for among the names that would come back as it (as O2
+    /// Cloud stores them, made safe as `local_name` does), when exactly
+    /// one would. So a folder uploaded from here isn't downloaded again
+    /// under the cloud's name, next to the original. A component that
+    /// isn't there under any name is kept as it is, and so is the rest
+    /// after it: a subfolder new in the cloud goes inside the folder that
+    /// is there (`Viaje 🌍/2025`), not into a new `Viaje /2025`.
     fn existing(&self, root: &Path, rel: &Path) -> Option<PathBuf> {
         let mut cur = root.to_path_buf();
         for comp in rel.components() {
@@ -728,11 +735,12 @@ impl Aliases {
                     .unwrap_or_default()
             });
             let mut hits = names.iter().filter(|(stored, _)| *stored == name);
-            let (_, real) = hits.next()?;
-            if hits.next().is_some() {
-                return None;
-            }
-            cur = cur.join(real);
+            cur = match (hits.next(), hits.next()) {
+                (Some((_, real)), None) => cur.join(real),
+                // Not there, or several local names would come back as
+                // it (no telling which): as it is.
+                _ => cur.join(comp),
+            };
         }
         Some(cur)
     }
@@ -1057,6 +1065,26 @@ mod tests {
             local_names(&entries, false),
             ["Photo (30).JPG", "photo.jpg", "photo.jpg (20)", "x"]
         );
+        // The same name composed (NFC, from Windows or a phone) and
+        // decomposed (NFD, from a Mac): one file on macOS, so two names.
+        let nfc = "canci\u{f3}n.jpg";
+        let nfd = "cancio\u{301}n.jpg";
+        let names = local_names(&[e(5, nfd, false), e(3, nfc, false)], false);
+        assert_eq!(names, ["cancio\u{301}n (5).jpg".to_string(), nfc.to_string()]);
+        // A name with the ID added that another file already has.
+        let names = local_names(
+            &[
+                e(5, "a (12).jpg", false),
+                e(10, "a.jpg", false),
+                e(12, "A.jpg", false),
+            ],
+            false,
+        );
+        assert_eq!(names, ["a (12).jpg", "a.jpg", "A (12) (12).jpg"]);
+        let mut keys: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 3);
     }
 
     #[test]
@@ -1123,6 +1151,23 @@ mod tests {
             assert_eq!(state("tab_here.txt"), Local::Same);
         }
         assert_eq!(state(&format!("{viaje}/b.txt")), Local::Missing);
+        // A subfolder new in the cloud, under that folder: it goes inside
+        // the folder that is there, not into a second one under the
+        // cloud's name.
+        let new_sub = PathBuf::from(&viaje).join("2025").join("n.txt");
+        assert_eq!(
+            aliases.existing(&dir, &new_sub),
+            Some(dir.join("Viaje 🌍").join("2025").join("n.txt"))
+        );
+        assert_eq!(state(&new_sub.to_string_lossy()), Local::Missing);
+        std::fs::create_dir_all(dir.join("Viaje 🌍/2025")).unwrap();
+        std::fs::write(dir.join("Viaje 🌍/2025/n.txt"), b"abc").unwrap();
+        assert_eq!(state(&new_sub.to_string_lossy()), Local::Same);
+        // Nothing of it there: the path as it is.
+        assert_eq!(
+            aliases.existing(&dir, Path::new("Nueva/x.txt")),
+            Some(dir.join("Nueva").join("x.txt"))
+        );
         assert_eq!(state("b.txt"), Local::Missing);
         assert_eq!(state("otra.txt"), Local::Missing);
         std::fs::remove_dir_all(&dir).unwrap();
