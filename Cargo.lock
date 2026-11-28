@@ -2000,6 +2000,7 @@ dependencies = [
  "clap",
  "dirs",
  "futures-util",
+ "gtk",
  "libc",
  "reqwest",
  "serde",

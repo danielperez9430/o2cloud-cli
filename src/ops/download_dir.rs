@@ -1070,7 +1070,10 @@ mod tests {
         let nfc = "canci\u{f3}n.jpg";
         let nfd = "cancio\u{301}n.jpg";
         let names = local_names(&[e(5, nfd, false), e(3, nfc, false)], false);
-        assert_eq!(names, ["cancio\u{301}n (5).jpg".to_string(), nfc.to_string()]);
+        assert_eq!(
+            names,
+            ["cancio\u{301}n (5).jpg".to_string(), nfc.to_string()]
+        );
         // A name with the ID added that another file already has.
         let names = local_names(
             &[

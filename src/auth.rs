@@ -62,8 +62,8 @@ pub async fn login() -> Result<AuthConfig, O2Error> {
 }
 
 /// Log in with the `JSESSIONID` and `validationkey` cookies of a browser
-/// session, for machines where the login window can't open (headless,
-/// some Wayland setups). The cookies are checked against O2 Cloud before
+/// session, for machines where the login window can't open (a server or
+/// an SSH session with no graphical display). The cookies are checked against O2 Cloud before
 /// they are saved.
 pub async fn login_manual(jsessionid: &str, validationkey: &str) -> Result<AuthConfig, O2Error> {
     let jsessionid = clean_cookie_value("--jsessionid", jsessionid)?;

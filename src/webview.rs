@@ -2,6 +2,7 @@ use std::str::FromStr;
 use std::sync::mpsc;
 
 use url::Url;
+#[cfg(not(target_os = "linux"))]
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
@@ -21,6 +22,7 @@ const NATIVE_REDIRECT_URL: &str = "https://cloud.o2online.es/ui/html/clientoauth
 /// Where O2 Cloud sends the browser when the OAuth flow fails.
 const LOGIN_ERROR_URL: &str = "https://cloud.o2online.es/ui/html/oauth.html";
 
+#[cfg(not(target_os = "linux"))]
 /// Custom event sent from the navigation handler back to the event loop.
 #[derive(Debug)]
 enum AppEvent {
@@ -28,6 +30,7 @@ enum AppEvent {
     Redirect(Result<(String, String), String>),
 }
 
+#[cfg(not(target_os = "linux"))]
 /// State for the temporary WebView window.
 struct WebViewState {
     auth_url: String,
@@ -40,6 +43,7 @@ struct WebViewState {
     webview: Option<wry::WebView>,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl WebViewState {
     /// Report a setup failure (e.g. no display available) to the caller
     /// and stop the event loop, instead of panicking.
@@ -51,6 +55,7 @@ impl WebViewState {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl ApplicationHandler<AppEvent> for WebViewState {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let proxy = self
@@ -125,17 +130,14 @@ impl ApplicationHandler<AppEvent> for WebViewState {
 /// live on the main thread.  It blocks until the user completes (or
 /// cancels) authentication.
 /// `title` is the window's title.
-pub fn intercept_oauth_code_sync(auth_url: &str, title: &str) -> Result<(String, String), O2Error> {
+#[cfg(not(target_os = "linux"))]
+fn open_login_window(auth_url: &str, title: &str) -> Result<(String, String), O2Error> {
     let (tx, rx) = mpsc::channel::<Result<(String, String), O2Error>>();
     let auth_url = auth_url.to_string();
 
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
-        .map_err(|e| {
-            O2Error::WebView(format!(
-                "cannot open the login window ({e}); a graphical session is required"
-            ))
-        })?;
+        .map_err(|e| O2Error::WebView(format!("{e}; a graphical session is required")))?;
     let proxy = event_loop.create_proxy();
 
     let mut state = WebViewState {
@@ -152,6 +154,132 @@ pub fn intercept_oauth_code_sync(auth_url: &str, title: &str) -> Result<(String,
 
     rx.recv()
         .map_err(|_| O2Error::WebView("WebView closed unexpectedly".into()))?
+}
+
+/// Linux: the same window, made with GTK, which the WebView (WebKitGTK)
+/// needs initialised and running, and which works on Wayland as well as
+/// X11. (Through `winit`, GTK was never initialised and the login crashed
+/// with "GDK has not been initialized", and only X11 could work.) Blocks
+/// until the user completes or cancels the login, or closes the window.
+#[cfg(target_os = "linux")]
+fn open_login_window(auth_url: &str, title: &str) -> Result<(String, String), O2Error> {
+    use gtk::prelude::*;
+    use wry::WebViewBuilderExtUnix;
+
+    gtk::init().map_err(|e| O2Error::WebView(format!("{e}; a graphical session is required")))?;
+    let (tx, rx) = mpsc::channel::<Result<(String, String), O2Error>>();
+
+    let window = gtk::Window::new(gtk::WindowType::Toplevel);
+    window.set_title(title);
+    window.set_default_size(480, 700);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    window.add(&content);
+
+    // Stops the login's main loop, once (a redirect and the window being
+    // closed can both come).
+    let quit = || {
+        if gtk::main_level() > 0 {
+            gtk::main_quit();
+        }
+    };
+    let on_redirect = tx.clone();
+    let webview = WebViewBuilder::new()
+        .with_url(auth_url)
+        .with_navigation_handler(move |url| match classify_redirect(&url) {
+            Some(result) => {
+                let _ = on_redirect.send(result.map_err(O2Error::Auth));
+                quit();
+                // Blocked: the CLI hands the code to O2 Cloud itself.
+                false
+            }
+            None => true,
+        })
+        .build_gtk(&content);
+    let webview = match webview {
+        Ok(webview) => webview,
+        Err(e) => {
+            // SAFETY: the window is ours and not used after this.
+            unsafe { window.destroy() };
+            return Err(O2Error::WebView(format!("failed to build webview: {e}")));
+        }
+    };
+
+    window.connect_delete_event(move |_, _| {
+        let _ = tx.send(Err(O2Error::Auth("Login cancelled by user".into())));
+        quit();
+        gtk::glib::Propagation::Proceed
+    });
+    window.show_all();
+    gtk::main();
+
+    // Take the window off the screen, and free it, before going on.
+    drop(webview);
+    // SAFETY: the window is ours and not used after this.
+    unsafe { window.destroy() };
+    while gtk::events_pending() {
+        gtk::main_iteration_do(false);
+    }
+    rx.try_recv()
+        .map_err(|_| O2Error::WebView("WebView closed unexpectedly".into()))?
+}
+
+/// What to do where the login window can't open.
+const NO_WINDOW_HINT: &str = "Log in from the terminal instead, with a browser's \
+     cookies: `o2cloud login --jsessionid ... --validationkey ...` (see \"Logging in \
+     without a login window\" in the README)";
+
+/// Open the login window at `auth_url` and wait for the redirect that
+/// ends the login: `(code, state)`. Blocks until the user completes or
+/// cancels it; must run on the main thread.
+///
+/// If the window can't open on this system (no graphical session, a
+/// missing or broken WebView, or the window library failing, even by
+/// panicking), the error says so and how to log in from the terminal,
+/// rather than the CLI crashing.
+pub fn intercept_oauth_code_sync(auth_url: &str, title: &str) -> Result<(String, String), O2Error> {
+    guarded(|| open_login_window(auth_url, title))
+}
+
+/// `open` (opening the login window), with its failures, panics included,
+/// turned into a `WebView` error that says what to do instead.
+fn guarded<T>(open: impl FnOnce() -> Result<T, O2Error>) -> Result<T, O2Error> {
+    // A panic is logged, not reported as a crash: it is handled here.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| {
+        crate::log::error(
+            "login",
+            "the login window failed",
+            serde_json::json!({ "panic": info.to_string() }),
+        );
+    }));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open));
+    std::panic::set_hook(previous);
+    let cannot_open = |why: &str| {
+        let extra = if cfg!(target_os = "linux") {
+            " If the window opens but stays blank (NVIDIA), try \
+             `WEBKIT_DISABLE_DMABUF_RENDERER=1 o2cloud login`."
+        } else {
+            ""
+        };
+        O2Error::WebView(format!(
+            "the login window can't open on this system ({}). {}.{}",
+            why.trim_end_matches('.'),
+            NO_WINDOW_HINT,
+            extra
+        ))
+    };
+    match result {
+        Ok(Err(O2Error::WebView(why))) => Err(cannot_open(&why)),
+        Ok(other) => other,
+        Err(panic) => {
+            let why = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "it failed".into());
+            Err(cannot_open(&why))
+        }
+    }
 }
 
 /// Decide what to do with a navigation: `None` lets it through; `Some`
@@ -201,6 +329,43 @@ fn extract_oauth_params(url_str: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_guarded_login_window() {
+        // The window library panicking (as GTK did, uninitialised): an
+        // error saying to log in from the terminal, not a crash.
+        let e = guarded::<()>(|| panic!("GDK has not been initialized")).unwrap_err();
+        let msg = e.to_string();
+        assert!(matches!(e, O2Error::WebView(_)));
+        assert!(
+            msg.contains("can't open on this system (GDK has not been initialized)"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("o2cloud login --jsessionid ... --validationkey ..."),
+            "{msg}"
+        );
+        // Its own errors: the same advice.
+        let e = guarded::<()>(|| {
+            Err(O2Error::WebView(
+                "no display; a graphical session is required".into(),
+            ))
+        })
+        .unwrap_err();
+        assert!(e
+            .to_string()
+            .contains("(no display; a graphical session is required)"));
+        assert!(e.to_string().contains("--jsessionid"));
+        // A cancelled or refused login isn't the window failing: as is.
+        let e = guarded::<()>(|| Err(O2Error::Auth("Login cancelled by user".into()))).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "Authentication failed: Login cancelled by user"
+        );
+        assert_eq!(guarded(|| Ok(7)).unwrap(), 7);
+        // The usual panic hook is back afterwards.
+        assert!(std::panic::catch_unwind(|| panic!("after")).is_err());
+    }
 
     #[test]
     fn test_extract_valid() {
