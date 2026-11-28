@@ -478,6 +478,22 @@ enum Commands {
         json: bool,
     },
 
+    /// Show the thumbnails of the files with these IDs (as `ls --json`
+    /// gives them): a small one for lists and a large one to look at,
+    /// for photos, videos and PDFs. For apps showing a folder a page at a
+    /// time
+    Thumbnails {
+        /// File IDs (up to thousands; IDs that don't exist are left out)
+        #[arg(required = true, num_args = 1..)]
+        ids: Vec<u64>,
+
+        /// Print JSON instead of a list (`id`, `type`, `thumbnail`,
+        /// `preview`: signed URLs that open without the session for a
+        /// while; keep the output private)
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Show storage used, free and in the trash
     Quota {
         /// Print JSON instead of messages
@@ -1159,6 +1175,11 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             ops::list_media_kind(&client, &auth, kind, json).await?;
         }
 
+        Commands::Thumbnails { ids, json } => {
+            let (client, auth) = require_client_and_auth().await?;
+            ops::show_thumbnails(&client, &auth, &ids, json).await?;
+        }
+
         Commands::Quota { json } => {
             let (client, auth) = require_client_and_auth().await?;
             ops::show_quota(&client, &auth, json).await?;
@@ -1198,6 +1219,7 @@ async fn main() {
             | Commands::Shares { .. }
             | Commands::Labels { .. }
             | Commands::Media { .. }
+            | Commands::Thumbnails { .. }
             | Commands::DebugReport { .. }
     );
     log::init(cli.debug, !only_looks);
