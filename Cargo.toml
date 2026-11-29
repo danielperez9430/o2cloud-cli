@@ -1,6 +1,6 @@
 [package]
 name = "o2cloud-cli"
-version = "1.5.1"
+version = "1.6.0"
 edition = "2021"
 description = "CLI for O2 Cloud (Telefónica Spain) — manage your cloud storage from the terminal"
 license = "MIT"
@@ -46,3 +46,7 @@ winit = "0.30"
 lto = "thin"
 strip = true
 codegen-units = 1
+
+[dev-dependencies]
+# A paused clock for the --bwlimit tests.
+tokio = { version = "1", features = ["test-util"] }

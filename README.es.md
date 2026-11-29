@@ -284,6 +284,8 @@ o2cloud fix ./fotos --apply     # los renombra y repara los JPEG, conservando su
 - **No se sobrescribe nada**: `download` nunca reemplaza un archivo local, y `mkdir`, `mv`, `cp` y `rename` no crean un segundo elemento con el mismo nombre en el mismo sitio.
 - **Repetir una transferencia sigue donde se quedó**: las subidas se saltan lo que ya está, y las descargas se reanudan.
 - **Lo recién subido tarda hasta un minuto en aparecer** en los listados. Sus IDs funcionan al momento.
+- **Muchas fotos van más rápido con `-j`**: O2 Cloud procesa cada foto antes de responder (cerca de un segundo cada una), así que con `upload-dir` van una detrás de otra salvo que envíes varias a la vez. En nuestra prueba, 24 fotos de unos 9 MB tardaron 38 s con `-j 1` y 8,5 s con `-j 8` (los archivos que O2 Cloud no procesa pasaron de 18 s a 5 s).
+- **`--bwlimit 10M`** limita la velocidad de subida o descarga, como el de rsync (en bytes por segundo: `10M` son unos 84 Mbit/s; con `-j`, las transferencias se lo reparten).
 - **Aún no se puede:** dejar de compartir un archivo ni copiar carpetas. Para eso, usa la web.
 
 <details>
@@ -308,6 +310,8 @@ o2cloud fix ./fotos --apply     # los renombra y repara los JPEG, conservando su
 Cuando terminan las subidas, lo que tiene la carpeta de la nube y ya no tiene el directorio (archivos y carpetas enteras, como copias llamadas `nombre (1)`, una carpeta movida o borrada en local, o archivos subidos desde la web) va a la papelera de O2 Cloud, desde donde aún se puede recuperar. Solo dentro de la carpeta a la que se sube el directorio, nunca por encima. Los nombres se comparan como los guarda O2 Cloud.
 
 **Nunca se borra** (y se avisa, salvo lo primero): archivos y carpetas ocultos y del sistema (`.git`, `Thumbs.db`…, que `upload-dir` tampoco sube), ni una carpeta que tenga alguno; las partes de un archivo subido en partes; la copia temporal de un reemplazo (`*.o2-replacing-*`), ni una carpeta que la tenga; nada que tenga ese nombre en el disco local (un enlace, otras mayúsculas, un nombre que supera los límites de O2 Cloud); un nombre que solo se diferencia de uno local en mayúsculas, espacios o emoji; y lo que tenga en la nube una carpeta local sin ningún archivo dentro (si no, un disco sin montar la vaciaría).
+
+**Un disco o una carpeta compartida de red** (`D:\`, `\\NAS\carpeta`) no tiene nombre propio, así que su contenido va directamente a la `--folder` indicada, y `--delete` hace el espejo sobre esa misma carpeta. Esa carpeta no puede ser la raíz de la cuenta; la ejecución lo avisa antes de empezar, la regla de la mitad se aplica tenga los archivos que tenga, y si nada de la carpeta tiene un nombre que tenga la carpeta compartida, se para (añade `--delete-max` si es la carpeta correcta).
 
 **Salvaguardas:**
 - Lo que se borraría se calcula con el listado del propio servidor (no con la caché) antes de subir nada, y otra vez justo antes de borrar, leyendo de nuevo el directorio: solo se borra aquello en lo que coinciden los dos, así que nada que haya cambiado entretanto se borra con un plan viejo.
@@ -335,14 +339,14 @@ Cuando terminan las subidas, lo que tiene la carpeta de la nube y ya no tiene el
 
 4 GB es lo máximo que O2 Cloud acepta en una subida, así que los archivos más grandes se suben en partes llamadas `nombre.001`, `nombre.002`, … `download nombre` las une, y también `cat nombre.0* > nombre` (o 7-Zip) si las has descargado de otra forma. `download` no las une si falta una parte o alguna no corresponde a las demás.
 
-`rm`, `mv`, `rename`, `cp` y `share` también aceptan el archivo por su propio nombre y actúan sobre todas sus partes; indicar una de sus partes sola (`nombre.002`) se rechaza, porque rompería el archivo (su ID sigue funcionando). Subir un archivo en partes donde ya hay partes de uno con el mismo nombre lo reanuda si son partes de este mismo archivo (mismo tamaño y fecha), y si no es otra versión: un conflicto, o se reemplaza con `--update`. Un archivo que ha crecido por encima del tamaño de parte (o ha bajado de él) reemplaza sus partes antiguas (o el archivo entero) con `--update`. Un `nombre.001` que es un archivo local junto a `nombre` nunca se toma por una parte suya.
+`rm`, `mv`, `rename`, `cp` y `share` también aceptan el archivo por su propio nombre y actúan sobre todas sus partes; indicar una de sus partes sola (`nombre.002`) se rechaza, porque rompería el archivo (su ID sigue funcionando). Subir un archivo en partes donde ya hay partes de uno con el mismo nombre lo reanuda si son partes de este mismo archivo (mismo tamaño y fecha), y si no es otra versión: un conflicto, o se reemplaza con `--update`. Una parte que está dos veces (una ejecución cortada entre enviarla y que O2 Cloud la liste la vuelve a enviar) se reanuda con su copia más antigua y, cuando O2 Cloud lista las dos, la copia sobrante va a la papelera (`duplicates_trashed` en `--json`); mientras tanto, `download` usa la copia más antigua. Un archivo que ha crecido por encima del tamaño de parte (o ha bajado de él) reemplaza sus partes antiguas (o el archivo entero) con `--update`. Un `nombre.001` que es un archivo local junto a `nombre` nunca se toma por una parte suya.
 
 </details>
 
 <details>
 <summary><b>🔤 Nombres, emoji y límites de O2 Cloud</b></summary>
 
-- **Emoji en los nombres:** O2 Cloud quita los emoji y otros caracteres fuera del plano básico de Unicode de los nombres de archivos y carpetas (`foto 😀.jpg` se guarda como `foto .jpg`). Las subidas lo avisan, y comparan los nombres como los guarda O2 Cloud, así que esos archivos no se vuelven a subir. Un nombre sin nada más antes de la extensión (`😀.jpg`) no se puede subir: renómbralo antes.
+- **Emoji en los nombres:** O2 Cloud quita los emoji y otros caracteres fuera del plano básico de Unicode de los nombres de archivos y carpetas (`foto 😀.jpg` se guarda como `foto .jpg`). Las subidas lo avisan, y comparan los nombres como los guarda O2 Cloud, así que esos archivos no se vuelven a subir. Un nombre sin nada más antes de la extensión (`😀.jpg`), o una carpeta llamada solo con emoji, no se puede subir: renómbralo antes (O2 Cloud guardaría esa carpeta sin ningún nombre; el CLI ya funciona con una creada desde otro sitio).
 - **Límites:** el nombre de un archivo puede tener hasta 255 bytes en UTF-8 (255 letras normales, pero solo 129 `ñ` u 87 `日`), el de una carpeta hasta 255 caracteres, y las carpetas pueden bajar 20 niveles desde la raíz. No hay límite para la ruta completa, porque O2 Cloud guarda nombres, no rutas. `upload-dir` deja fuera (y avisa de) lo que no cabe en vez de pararse a medias, y `mkdir`, `rename` y `upload` dicen qué límite se ha superado.
 - **Rutas largas en Windows:** las rutas locales de más de 260 caracteres funcionan sin activar `LongPathsEnabled`.
 

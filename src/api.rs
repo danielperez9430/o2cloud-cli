@@ -90,6 +90,15 @@ pub fn file_name_problem(name: &str) -> Option<String> {
 
 /// Why O2 Cloud won't take `name` as a folder name, if it won't.
 pub fn folder_name_problem(name: &str) -> Option<String> {
+    // Of nothing but emoji and the like: O2 Cloud would keep a folder
+    // with no name at all (checked live).
+    if crate::util::o2_name(name).trim().is_empty() && !name.trim().is_empty() {
+        return Some(
+            "O2 Cloud drops emoji and similar characters from names, and this one has \
+             nothing else: rename it first"
+                .to_string(),
+        );
+    }
     let chars = name.chars().count();
     (chars > MAX_FOLDER_NAME_CHARS).then(|| {
         format!(
@@ -2402,23 +2411,34 @@ impl O2Client {
         let moved = progress.clone();
         let size = meta.size;
         let mut read = 0u64;
-        let stream = futures_util::StreamExt::inspect(
-            tokio_util::io::ReaderStream::new(file.take(meta.size)),
-            move |chunk| {
-                if let Ok(bytes) = chunk {
-                    crate::ui::count_bytes(bytes.len() as u64);
-                    if let Some(file) = &tracked {
-                        file.sent(bytes);
-                    }
-                    read += bytes.len() as u64;
-                    if read >= size {
-                        moved.finish();
-                    } else {
-                        moved.touch();
-                    }
+        // With --bwlimit, each chunk waits for its turn before it's counted
+        // (progress, hash and the stall watchdog all see the limited rate).
+        let chunk_size = if crate::throttle::limited() {
+            crate::throttle::CHUNK
+        } else {
+            4096
+        };
+        let reader = tokio_util::io::ReaderStream::with_capacity(file.take(meta.size), chunk_size);
+        let limited = futures_util::StreamExt::then(reader, |chunk| async move {
+            if let Ok(bytes) = &chunk {
+                crate::throttle::take(bytes.len()).await;
+            }
+            chunk
+        });
+        let stream = futures_util::StreamExt::inspect(limited, move |chunk| {
+            if let Ok(bytes) = chunk {
+                crate::ui::count_bytes(bytes.len() as u64);
+                if let Some(file) = &tracked {
+                    file.sent(bytes);
                 }
-            },
-        );
+                read += bytes.len() as u64;
+                if read >= size {
+                    moved.finish();
+                } else {
+                    moved.touch();
+                }
+            }
+        });
         let body = reqwest::Body::wrap_stream(stream);
         let file_part = reqwest::multipart::Part::stream_with_length(body, meta.size)
             .file_name(meta.name.clone())
@@ -2716,6 +2736,7 @@ impl O2Client {
                     return Err(O2Error::Api(format!("Download failed: {}", err)));
                 }
             }
+            crate::throttle::take(bytes.len()).await;
             Self::write_bytes_to_file(&bytes, file, path).await?
         } else {
             Self::stream_response_to_file(resp, file, path).await?
@@ -2851,6 +2872,9 @@ impl O2Client {
                 Ok(Some(chunk)) => chunk?,
             };
             let chunk = chunk.as_ref();
+            // --bwlimit: waited here, outside the stall timeout above, so
+            // a slow limit is never taken for a dead connection.
+            crate::throttle::take(chunk.len()).await;
             file.write_all(chunk).await.map_err(|e| {
                 O2Error::Io(std::io::Error::new(
                     e.kind(),
@@ -3028,6 +3052,10 @@ struct SapiSession {
 pub struct FolderEntry {
     #[serde(deserialize_with = "deserialize_id")]
     pub id: u64,
+    /// Empty for a folder O2 Cloud keeps with no name: one created with a
+    /// name of only emoji, which it drops. O2 sends no `name` for it, and
+    /// failing on it would leave the whole account unusable.
+    #[serde(default)]
     pub name: String,
     #[serde(default, deserialize_with = "deserialize_id")]
     pub parentid: u64,
@@ -3577,6 +3605,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_folder_without_name() {
+        // As O2 Cloud lists a folder created as `😀`: no `name` at all.
+        let body = r#"{"data":{"folders":[
+            {"name":"/","id":1,"status":"N"},
+            {"id":7,"status":"N","parentid":1},
+            {"name":"Fotos","id":8,"parentid":1}
+        ]}}"#;
+        let folders = parse_folders(reqwest::StatusCode::OK, body).unwrap();
+        assert_eq!(folders.len(), 3);
+        assert_eq!((folders[1].id, folders[1].name.as_str()), (7, ""));
+        // Such a name is refused before it is made.
+        assert!(folder_name_problem("😀").is_some());
+        assert!(folder_name_problem("😀🎉 ").is_some());
+        assert_eq!(folder_name_problem("Viaje 😀"), None);
+        assert_eq!(folder_name_problem("☃"), None);
+    }
+
+    #[test]
     fn test_no_session_error() {
         // The server failing: try again later, not "log in again".
         for status in [500, 502, 503, 429] {
@@ -3590,6 +3636,17 @@ mod tests {
         assert_eq!(e.exit_code(), 4);
         // A 200 without the session's keys is refused too.
         assert_eq!(no_session_error(200, "", "", &[], "{}").exit_code(), 4);
+    }
+
+    #[test]
+    fn test_bwlimit_never_looks_stalled() {
+        // The slowest --bwlimit, shared by the most parallel transfers
+        // (-j 8), still moves each one's chunk well within the stall time.
+        let per_chunk = 8.0 * crate::throttle::CHUNK as f64 / crate::throttle::MIN_RATE as f64;
+        assert!(
+            per_chunk * 2.0 < STALL_TIMEOUT.as_secs_f64(),
+            "{per_chunk} s a chunk"
+        );
     }
 
     #[tokio::test]

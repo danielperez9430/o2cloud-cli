@@ -10,6 +10,7 @@ mod log;
 mod ops;
 mod redact;
 mod report;
+mod throttle;
 mod ui;
 mod util;
 mod webview;
@@ -51,6 +52,13 @@ struct Cli {
     /// download and download-dir
     #[arg(long, global = true)]
     json_lines: bool,
+
+    /// Limit how fast uploads and downloads go, all of the run together
+    /// (with -j, its transfers share it), as rsync does: in KiB a second,
+    /// or with K, M or G (500K, 10M, 1.5M). Bytes, not bits: 10M is about
+    /// 84 Mbit/s. At least 16K; 0 for no limit
+    #[arg(long, global = true, value_name = "RATE", value_parser = throttle::parse_rate)]
+    bwlimit: Option<u64>,
 }
 
 /// Options shared by the upload commands.
@@ -1244,6 +1252,9 @@ async fn main() {
     );
     log::init(cli.debug, !only_looks);
     ui::set_level(cli.quiet, cli.verbose);
+    if let Some(rate) = cli.bwlimit {
+        throttle::set(rate);
+    }
     if cli.json_lines {
         events::enable();
     }

@@ -2,6 +2,44 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.6.0] — 2026-11-29
+
+### Added
+- `--bwlimit <rate>` caps how fast a run uploads or downloads, as
+  rsync's does: KiB a second, or with K, M or G (`500K`, `10M`, `1.5M`;
+  `KB`, `MB`, `GB` are 1000-based). With `-j`, the transfers share it.
+  At least `16K` (slower could pass for a dead connection); `0` is no
+  limit (#68).
+- The README says why many small photos upload slowly (O2 Cloud
+  processes each before it answers) and how much `-j` helps, measured
+  (#68).
+
+### Fixed
+- One folder O2 Cloud keeps with no name (one created with a name of
+  only emoji, which it drops) made every command fail on that account
+  ("missing field `name`"). Such a folder is now listed with an empty
+  name, and `upload-dir` and `mkdir` refuse to make one.
+- `upload-dir --update --delete` refused a drive or a network share
+  (`\\NAS\share`, `D:\`), which has no name of its own ("needs a named
+  directory"). It now mirrors it into the `--folder` given, where its
+  contents already go, never into the account's root, with the half
+  limit applying however few files there are, and stopping if nothing
+  in that folder has a name the share has (#71).
+- A file in parts with a part in the folder twice (a run cut between
+  sending a part and O2 Cloud listing it sent it again) could no longer
+  be resumed, and `--update` replaced all its parts; `download` refused
+  it as ambiguous. Copies of a part with the same size and date are now
+  taken as one: the upload resumes with the oldest, the extra copies go
+  to the trash once a fresh listing shows them (`duplicates_trashed`),
+  and `download` takes the oldest. Copies that differ get a message
+  naming the part and their IDs (#69).
+- `upload` of a file whose parts are all in the cloud, with another date
+  locally and without `--update`, failed as if its parts didn't match;
+  it is now already uploaded, as a whole file of the same size is.
+- The warning that O2 Cloud drops emoji from a name was shown again for
+  files already in the cloud, which read as if they were uploaded again.
+  It's now shown only when a file is sent (#70).
+
 ## [1.5.1] — 2026-11-28
 
 Fixes from a full review of the code, and the Linux login window.
