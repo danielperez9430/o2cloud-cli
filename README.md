@@ -284,6 +284,8 @@ o2cloud fix ./photos --apply    # rename them and repair the JPEGs, keeping thei
 - **Nothing is overwritten**: `download` never replaces a local file, and `mkdir`, `mv`, `cp` and `rename` refuse to make a second item with the same name in the same place.
 - **Running a transfer again carries on**: uploads skip what's already there, and downloads resume where they stopped.
 - **New uploads take up to a minute to show up** in listings. Their IDs work right away.
+- **Many photos go faster with `-j`**: O2 Cloud processes each photo before it answers (about a second each), so with `upload-dir` they go one after another unless you send several at once. In our test, 24 photos of about 9 MB took 38 s with `-j 1` and 8.5 s with `-j 8` (files O2 Cloud doesn't process went from 18 s to 5 s).
+- **`--bwlimit 10M`** caps how fast a run uploads or downloads, as rsync's does (in bytes a second: `10M` is about 84 Mbit/s; with `-j`, the transfers share it).
 - **Not supported yet:** unsharing a file, and copying folders. Use the website for those.
 
 <details>
@@ -308,6 +310,8 @@ o2cloud fix ./photos --apply    # rename them and repair the JPEGs, keeping thei
 Once the uploads are done, what the cloud folder has and the directory no longer has (files and whole folders, such as copies named `name (1)`, a folder moved or deleted locally, or files uploaded from the web) goes to O2 Cloud's trash, from where it can still be restored. Only inside the folder the directory is uploaded to, never above it. Names are compared as O2 Cloud keeps them.
 
 **Never deleted** (and said, except the first): hidden and system files and folders (`.git`, `Thumbs.db`…, which `upload-dir` doesn't upload either), and a folder holding any; the parts of a file uploaded in parts; a replacement's temporary copy (`*.o2-replacing-*`), and a folder holding one; anything of that name on the local disk (a link, another case, a name beyond O2 Cloud's limits); a name that only differs from a local one in case, spaces or emoji; and what a local folder with no file anywhere in it holds in the cloud (a disk not mounted there would otherwise empty it).
+
+**A drive or a network share** (`D:\`, `\\NAS\share`) has no name of its own, so its contents go straight into the `--folder` given, and `--delete` mirrors it into that folder itself. That folder can't be the account's root; the run says so before it starts, the half limit applies however few files there are, and if nothing in the folder has a name the share has, it stops (add `--delete-max` if it is the right folder).
 
 **Safeguards:**
 - What would be deleted is worked out from the server's own listing (not the cache) before anything is uploaded, and again just before deleting, with the directory read again: only what both agree on goes, so nothing changed meanwhile is deleted on an old plan.
@@ -335,14 +339,14 @@ Once the uploads are done, what the cloud folder has and the directory no longer
 
 4 GB is the most O2 Cloud takes in one upload, so bigger files go up in parts named `name.001`, `name.002`, … `download name` joins them, and so does `cat name.0* > name` (or 7-Zip) after downloading the parts some other way. `download` refuses to join them if a part is missing or doesn't belong with the others.
 
-`rm`, `mv`, `rename`, `cp` and `share` also take the file by its own name and act on all its parts; naming one of its parts on its own (`name.002`) is refused, since it would break the file (its ID still works). Uploading a file in parts where parts of one with the same name already are resumes it if they are parts of this same file (same size and date), and is otherwise another version: a conflict, or replaced with `--update`. A file that grew past the part size (or shrank below it) replaces its old parts (or whole file) with `--update`. A `name.001` that is itself a local file next to `name` is never taken for a part of it.
+`rm`, `mv`, `rename`, `cp` and `share` also take the file by its own name and act on all its parts; naming one of its parts on its own (`name.002`) is refused, since it would break the file (its ID still works). Uploading a file in parts where parts of one with the same name already are resumes it if they are parts of this same file (same size and date), and is otherwise another version: a conflict, or replaced with `--update`. A part there twice (a run cut between sending it and O2 Cloud listing it sends it again) is resumed with its oldest copy, and once O2 Cloud lists both, the extra copy goes to the trash (`duplicates_trashed` in `--json`); `download` takes the oldest copy meanwhile. A file that grew past the part size (or shrank below it) replaces its old parts (or whole file) with `--update`. A `name.001` that is itself a local file next to `name` is never taken for a part of it.
 
 </details>
 
 <details>
 <summary><b>🔤 Names, emoji and O2 Cloud's limits</b></summary>
 
-- **Emoji in names:** O2 Cloud drops emoji and other characters outside Unicode's Basic Multilingual Plane from file and folder names (`foto 😀.jpg` is kept as `foto .jpg`). Uploads say so, and compare names as O2 Cloud keeps them, so such files aren't uploaded again. A name with nothing else before its extension (`😀.jpg`) can't be uploaded: rename it first.
+- **Emoji in names:** O2 Cloud drops emoji and other characters outside Unicode's Basic Multilingual Plane from file and folder names (`foto 😀.jpg` is kept as `foto .jpg`). Uploads say so, and compare names as O2 Cloud keeps them, so such files aren't uploaded again. A name with nothing else before its extension (`😀.jpg`), or a folder named only with emoji, can't be uploaded: rename it first (O2 Cloud would keep such a folder with no name at all; the CLI now copes with one made elsewhere).
 - **Limits:** a file name can be up to 255 bytes in UTF-8 (255 plain letters, but only 129 `ñ` or 87 `日`), a folder name up to 255 characters, and folders can go 20 levels below the root. There is no limit on the whole path, since O2 Cloud stores names, not paths. `upload-dir` leaves out (and reports) what doesn't fit instead of stopping halfway, and `mkdir`, `rename` and `upload` say which limit was hit.
 - **Long paths on Windows:** local paths over 260 characters work without turning on `LongPathsEnabled`.
 

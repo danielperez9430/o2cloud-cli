@@ -988,8 +988,7 @@ fn decide(
     } else {
         parts
             .first()
-            .and_then(|(_, f)| f.first())
-            .map(|(_, id)| *id)
+            .and_then(|(_, f)| f.iter().map(|(_, id)| *id).min())
     }
     .or_else(|| whole.iter().map(|(_, id)| *id).min())
     .or_else(|| {
@@ -1067,10 +1066,13 @@ fn decide(
             other_version()
         };
     }
+    // All there with their size; a part there more than once counts if
+    // every copy is of its size and they all have one date (#69).
     let complete = whole.is_empty()
-        && parts.len() == pieces.len()
-        && parts.iter().all(|(n, f)| {
-            matches!((pieces.get(n - 1), f.as_slice()), (Some((_, _, len)), [(s, _)]) if s == len)
+        && parts_complete(name, &pieces, folder, existing)
+        && parts.iter().all(|(_, f)| {
+            let first = f.first().and_then(|(_, id)| mdates.get(id));
+            f.iter().all(|(_, id)| mdates.get(id) == first)
         });
     if complete {
         same_size()
@@ -1284,20 +1286,219 @@ fn check_existing_parts(
         // Of the same size and date: every part but the last has the
         // same size whatever the file holds, so a part of an earlier
         // version would otherwise be taken and joined with the new ones.
-        let fits = matches!(
-            (pieces.get(n - 1), found.as_slice()),
-            (Some((_, _, len)), [(size, id)]) if size == len && existing.same_date(*id, local_ms)
-        );
+        // A part there more than once (a run cut between sending it and
+        // O2 Cloud listing it sends it again) fits if every copy does:
+        // they are copies of the same part (#69).
+        let fits = pieces.get(n - 1).is_some_and(|(_, _, len)| {
+            !found.is_empty()
+                && found
+                    .iter()
+                    .all(|(size, id)| size == len && existing.same_date(*id, local_ms))
+        });
         if !fits {
-            return Err(O2Error::Conflict(format!(
-                "the parts of {} already in this folder don't match this file \
-                 ({} differs); delete them first",
-                name,
-                part_name(name, n)
-            )));
+            let part = part_name(name, n);
+            return Err(O2Error::Conflict(if found.len() > 1 {
+                let ids: Vec<String> = found.iter().map(|(_, id)| id.to_string()).collect();
+                format!(
+                    "{} is in this folder {} times (IDs {}), and not all of them match \
+                     this file; move the ones that don't to the trash (`o2cloud rm <id>`)",
+                    part,
+                    found.len(),
+                    ids.join(", ")
+                )
+            } else {
+                format!(
+                    "the parts of {} already in this folder don't match this file \
+                     ({} differs); delete them first",
+                    name, part
+                )
+            }));
         }
     }
     Ok(())
+}
+
+/// Whether every part `pieces` would upload is in `folder_id` with its
+/// size (each copy of it, if it is there more than once): the file is up.
+fn parts_complete(
+    name: &str,
+    pieces: &[(String, u64, u64)],
+    folder_id: u64,
+    existing: &ExistingFiles,
+) -> bool {
+    let there = existing.parts_of(folder_id, name);
+    there.len() == pieces.len()
+        && there.iter().all(|(n, found)| {
+            pieces.get(n - 1).is_some_and(|(_, _, len)| {
+                !found.is_empty() && found.iter().all(|(size, _)| size == len)
+            })
+        })
+}
+
+/// The extra copies of the parts of `name` in `folder_id` that are there
+/// more than once with the right size: all but the oldest of each.
+fn extra_part_copies(
+    name: &str,
+    pieces: &[(String, u64, u64)],
+    folder_id: u64,
+    existing: &ExistingFiles,
+) -> Vec<u64> {
+    let mut extra = Vec::new();
+    for (n, found) in existing.parts_of(folder_id, name) {
+        let Some((_, _, len)) = pieces.get(n - 1) else {
+            continue;
+        };
+        if found.len() > 1 && found.iter().all(|(size, _)| size == len) {
+            let keep = found.iter().map(|(_, id)| *id).min();
+            extra.extend(
+                found
+                    .iter()
+                    .map(|(_, id)| *id)
+                    .filter(|id| Some(*id) != keep),
+            );
+        }
+    }
+    extra.sort_unstable();
+    extra
+}
+
+/// Move to the trash the extra copies (`extra`) of the parts of `name`,
+/// once a fresh listing of the folder (not the cache: a copy may already
+/// be gone) shows each of them next to the copy kept, with its size and
+/// date. Returns the IDs trashed; a failure is only said, as the upload
+/// itself went well.
+async fn trash_extra_part_copies(
+    client: &O2Client,
+    auth: &AuthConfig,
+    folder_id: u64,
+    name: &str,
+    pieces: &[(String, u64, u64)],
+    extra: &[u64],
+) -> Vec<u64> {
+    let media = match client.get_folder_media(folder_id, auth).await {
+        Ok(media) => media,
+        Err(e) => {
+            crate::warn!(
+                "  ⚠ {}: couldn't check its parts that are there twice ({}); left as they are",
+                name,
+                e
+            );
+            return Vec::new();
+        }
+    };
+    let fresh = existing_files(&media);
+    crate::log::debug(
+        "parts",
+        "extra copies of parts: checking them",
+        serde_json::json!({
+            "name": name, "extra": extra,
+            "listed": extra_part_copies(name, pieces, folder_id, &fresh),
+            "dates": media.iter().filter(|m| extra.contains(&m.id) || m.name.as_deref().is_some_and(|n| n.starts_with(name)))
+                .map(|m| (m.id, m.modificationdate)).collect::<Vec<_>>(),
+        }),
+    );
+    let confirmed: Vec<u64> = extra_part_copies(name, pieces, folder_id, &fresh)
+        .into_iter()
+        .filter(|id| extra.contains(id))
+        .filter(|id| {
+            // Each copy with the date of the one kept: the same part.
+            let date = |id: &u64| {
+                media
+                    .iter()
+                    .find(|m| m.id == *id)
+                    .and_then(|m| m.modificationdate)
+            };
+            let kept = existing_kept_copy(name, folder_id, &fresh, *id);
+            kept.is_some_and(|k| date(&k).is_some() && date(&k) == date(id))
+        })
+        .collect();
+    if confirmed.is_empty() {
+        // Not listed yet (O2 Cloud's folder listing lags behind uploads):
+        // nothing is trashed on a guess.
+        crate::warn!(
+            "  ⚠ {}: some of its parts are in the folder twice (ids: {}), but O2 Cloud \
+             doesn't list them yet to check: left as they are. Running the command again \
+             later moves the extra copies to the trash",
+            name,
+            extra
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return Vec::new();
+    }
+    match delete_files_skipping_trashed_or_one(client, auth, &confirmed).await {
+        Ok(()) => {
+            crate::warn!(
+                "  ⚠ {}: some of its parts were in the folder twice (a run cut short sent \
+                 them again); the extra copies went to the trash (ids: {})",
+                name,
+                confirmed
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            confirmed
+        }
+        Err(e) => {
+            crate::warn!(
+                "  ⚠ {}: some of its parts are in the folder twice (ids: {}); moving the extra \
+                 copies to the trash failed ({}), so do it with `o2cloud rm <id>`",
+                name,
+                confirmed
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                e
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// The copy kept of the part that `extra` is a copy of: the oldest one.
+fn existing_kept_copy(
+    name: &str,
+    folder_id: u64,
+    existing: &ExistingFiles,
+    extra: u64,
+) -> Option<u64> {
+    existing
+        .parts_of(folder_id, name)
+        .into_iter()
+        .map(|(_, found)| found)
+        .find(|found| found.iter().any(|(_, id)| *id == extra))
+        .and_then(|found| found.iter().map(|(_, id)| *id).min())
+        .filter(|kept| *kept != extra)
+}
+
+/// Move `ids` to the trash, skipping any already there.
+async fn delete_files_skipping_trashed_or_one(
+    client: &O2Client,
+    auth: &AuthConfig,
+    ids: &[u64],
+) -> Result<(), O2Error> {
+    match client.delete_files(ids, auth).await {
+        Err(e) if is_sapi_code(&e, "MED-1022") => {
+            delete_files_skipping_trashed(client, auth, ids).await
+        }
+        other => other,
+    }
+}
+
+/// The warning for a file O2 Cloud will store under another name (it
+/// drops emoji and similar characters), if it will.
+fn stored_name_warning(name: &str) -> Option<String> {
+    let stored = o2_name(name);
+    (stored != name).then(|| {
+        format!(
+            "  ⚠ {}: O2 Cloud drops emoji and similar characters from names; it is kept as {}",
+            name, stored
+        )
+    })
 }
 
 /// The result of uploading one local file.
@@ -1315,6 +1516,8 @@ struct Uploaded {
     /// The pieces sent this time, as sent: listings show them before the
     /// server does (see `cache::note_uploaded`).
     sent: Vec<crate::cache::CachedItem>,
+    /// Extra copies of its parts (a part there twice) moved to the trash.
+    trashed: Vec<u64>,
 }
 
 /// Image types O2 Cloud rejects when the file is empty (`MED-1050`, or
@@ -1351,16 +1554,18 @@ async fn upload_local_file(
 ) -> Result<Uploaded, O2Error> {
     let pieces = upload_pieces(name, size, opts.part_size)?;
     let split = pieces.len() > 1;
-    let stored = o2_name(name);
-    if stored != name {
-        crate::warn!(
-            "  ⚠ {}: O2 Cloud drops emoji and similar characters from names; it is kept as {}",
-            name,
-            stored
-        );
-    }
+    // Said once, when something is sent: a file already there isn't
+    // uploaded, and saying it then reads as if it were (#70).
+    let mut rename_said = false;
+    // All its parts already there with their size: up already, whatever
+    // their date (as a whole file of the same size is). Only a partial set
+    // must be of this very file to be resumed.
+    let complete =
+        split && opts.skip_existing && parts_complete(name, &pieces, folder_id, existing);
+    let part_date =
+        |m: Option<std::time::SystemTime>| if complete { None } else { m.map(mtime_ms) };
     if split {
-        let local_ms = modified.map(mtime_ms);
+        let local_ms = part_date(modified);
         check_existing_parts(
             name,
             &pieces,
@@ -1385,6 +1590,7 @@ async fn upload_local_file(
         skipped: 0,
         empty: false,
         sent: Vec::new(),
+        trashed: Vec::new(),
     };
     let to_ms = |t: std::time::SystemTime| {
         t.duration_since(std::time::UNIX_EPOCH)
@@ -1399,9 +1605,13 @@ async fn upload_local_file(
             .then(|| existing.get(&(folder_id, piece_name.clone())))
             .flatten()
             .and_then(|found| {
-                found.iter().find(|(s, id)| {
-                    s == len && (!split || existing.same_date(*id, modified.map(mtime_ms)))
-                })
+                // The oldest, if a piece is there more than once (#69).
+                found
+                    .iter()
+                    .filter(|(s, id)| {
+                        s == len && (!split || existing.same_date(*id, part_date(modified)))
+                    })
+                    .min_by_key(|(_, id)| *id)
             });
         if let Some((_, id)) = already {
             crate::detail!("  = {} is already there (id: {}), skipped", piece_name, id);
@@ -1409,6 +1619,12 @@ async fn upload_local_file(
             uploaded.skipped += 1;
             crate::events::hash_gap();
             continue;
+        }
+        if !rename_said {
+            rename_said = true;
+            if let Some(warning) = stored_name_warning(name) {
+                crate::warn!("{}", warning);
+            }
         }
         if split {
             crate::detail!(
@@ -1471,6 +1687,18 @@ async fn upload_local_file(
                 return Err(O2Error::Api(format!("{} — {}", e, where_it_got)));
             }
             Err(e) => return Err(explain_rejection(e, path)),
+        }
+    }
+    if split && opts.skip_existing {
+        let extra = extra_part_copies(name, &pieces, folder_id, existing);
+        crate::log::debug(
+            "parts",
+            "extra copies of parts",
+            serde_json::json!({ "name": name, "extra": extra }),
+        );
+        if !extra.is_empty() {
+            uploaded.trashed =
+                trash_extra_part_copies(client, auth, folder_id, name, &pieces, &extra).await;
         }
     }
     Ok(uploaded)
@@ -2420,6 +2648,9 @@ pub async fn upload_file(
         } else {
             out["id"] = uploaded.ids[0].into();
         }
+        if !uploaded.trashed.is_empty() {
+            out["duplicates_trashed"] = uploaded.trashed.clone().into();
+        }
         if let Some(old) = replaced {
             out["action"] = "updated".into();
             out["replaced"] = old.into();
@@ -2547,8 +2778,13 @@ pub async fn upload_dir(
     }
     // The uploaded directory becomes a folder of the same name inside the
     // target (like `cp -r`); `canonicalize` gives `.`/`..` their real name.
-    let top_name = local_dir
-        .canonicalize()
+    // A directory with no name of its own is a root: `/`, a drive (`D:\`)
+    // or a network share (`\\NAS\share`); its contents go straight into
+    // the target. (One whose path can't be resolved has none either, but
+    // isn't known to be a root.)
+    let canonical = local_dir.canonicalize();
+    let is_root = canonical.as_ref().is_ok_and(|p| p.file_name().is_none());
+    let top_name = canonical
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
     // O2 Cloud's limits on names and depth: what doesn't fit is reported
@@ -2595,12 +2831,85 @@ pub async fn upload_dir(
     // Why --delete won't delete this time, if found before uploading
     // (uploads still go: a backup keeps working).
     let mut mirror_withheld: Option<String> = None;
+    // A root is mirrored into the target folder itself (where its
+    // contents go): the half limit then applies however few files.
+    let into_target = match (mirror, &top_name) {
+        (Some(_), None) => {
+            mirror_into_target(
+                local_dir,
+                is_root,
+                is_root_folder(root_parent, &existing_folders),
+            )
+            .map_err(O2Error::Invalid)?;
+            true
+        }
+        _ => false,
+    };
+    let limit_floor = if into_target { 0 } else { 20 };
     let plan: mirror::Plan = match (mirror, &top_name) {
         (None, _) => mirror::Plan::default(),
-        (Some(_), None) => {
-            return Err(O2Error::Invalid(
-                "--delete needs a named directory to mirror (not /)".into(),
-            ))
+        (Some(_), None) if file_count == 0 => {
+            return Err(O2Error::Invalid(format!(
+                "{} has no files to upload: with --delete that would empty the cloud folder. \
+                 Is it the right directory (a disk or share not mounted)?",
+                local_dir.display()
+            )))
+        }
+        (Some((_, explicit)), None) => {
+            // Mirroring into a folder of the user's choosing, not one named
+            // after the directory: one that holds nothing the directory
+            // holds is most likely the wrong one.
+            let local_top: HashSet<String> = entries
+                .iter()
+                .filter(|(p, _)| p.parent() == Some(local_dir))
+                .filter_map(|(p, _)| p.file_name())
+                .map(|n| o2_name(&n.to_string_lossy()).to_lowercase())
+                .collect();
+            let cloud_top: Vec<String> = existing_folders
+                .iter()
+                .filter(|f| f.parentid == root_parent && f.id != root_parent)
+                .map(|f| f.name.to_lowercase())
+                .chain(
+                    cloud_files
+                        .iter()
+                        .filter(|f| f.folder == root_parent)
+                        .map(|f| f.name.to_lowercase()),
+                )
+                .collect();
+            if !explicit
+                && !cloud_top.is_empty()
+                && !cloud_top.iter().any(|n| local_top.contains(n))
+            {
+                return Err(O2Error::Invalid(format!(
+                    "--delete: {} has no name of its own, so it is mirrored into the --folder \
+                     given, and nothing in that folder has a name it has: is it the right \
+                     folder? If it is, run again with --delete-max to confirm",
+                    local_dir.display()
+                )));
+            }
+            crate::warn!(
+                "  ⚠ --delete: {} has no name of its own (a drive or a network share), so it is \
+                 mirrored into the --folder given: what that folder has and it doesn't goes to \
+                 the trash",
+                local_dir.display()
+            );
+            mirror_top = Some(root_parent);
+            let left_out: Vec<(PathBuf, bool)> =
+                rejected.iter().map(|(p, d, _)| (p.clone(), *d)).collect();
+            match mirror::plan(
+                local_dir,
+                &entries,
+                &left_out,
+                root_parent,
+                &existing_folders,
+                &cloud_files,
+            ) {
+                Ok(plan) => plan,
+                Err(why) => {
+                    mirror_withheld = Some(format!("nothing moved to the trash: {}", why));
+                    mirror::Plan::default()
+                }
+            }
         }
         (Some(_), Some(name)) if crate::util::o2_name(name) != name.as_str() => {
             return Err(O2Error::Invalid(format!(
@@ -2653,7 +2962,7 @@ pub async fn upload_dir(
     let to_delete: usize = plan.deletions.iter().map(|d| d.files).sum();
     let folders_to_delete: usize = plan.deletions.iter().map(|d| d.folders).sum();
     if let Some((max, explicit)) = mirror {
-        if let Some(message) = mirror_limit(&plan, max, explicit) {
+        if let Some(message) = mirror_limit(&plan, max, explicit, limit_floor) {
             if !opts.dry_run {
                 return Err(O2Error::Invalid(message));
             }
@@ -2697,7 +3006,8 @@ pub async fn upload_dir(
         Some(name) => {
             Some(ensure_folder(client, auth, &existing_folders, &name, root_parent).await?)
         }
-        // Only `/` has no name: upload its contents into the target.
+        // A root (`/`, a drive, a network share) has no name: its
+        // contents go straight into the target.
         None => Some(root_parent),
     };
     folder_map.insert(local_dir.to_path_buf(), top_id);
@@ -2867,6 +3177,7 @@ pub async fn upload_dir(
                             skipped: 0,
                             empty: true,
                             sent: Vec::new(),
+                            trashed: Vec::new(),
                         };
                         return (i, result, Ok(FileOutcome::Uploaded(empty)));
                     }
@@ -2929,6 +3240,20 @@ pub async fn upload_dir(
                         }
                         result["action"] = decision.label().into();
                         result["dry_run"] = true.into();
+                        // A resumed file's parts that are there twice:
+                        // the extra copies the real run moves to the trash.
+                        if let (Decision::Resume, Some(folder)) = (decision, parent_o2) {
+                            if let Ok(pieces) = upload_pieces(&name, size, opts.part_size) {
+                                let extra = extra_part_copies(&name, &pieces, folder, existing);
+                                if !extra.is_empty() {
+                                    crate::detail!(
+                                        "    (parts there twice: would trash the extra copies {:?})",
+                                        extra
+                                    );
+                                    result["duplicates"] = extra.into();
+                                }
+                            }
+                        }
                         match decision {
                             Decision::Changed { old } => result["replaces"] = old.clone().into(),
                             // The cloud's copy, as in the real run.
@@ -3290,7 +3615,7 @@ pub async fn upload_dir(
                             }
                         }
                     }
-                    if let Some(message) = mirror_limit(&fresh, max, explicit) {
+                    if let Some(message) = mirror_limit(&fresh, max, explicit, limit_floor) {
                         withheld.push(format!("{}; nothing moved to the trash", message));
                     } else if !session_lost {
                         // Folders first, as `rm -r` does (their files, then
@@ -3529,7 +3854,7 @@ fn cloud_files_of(
 /// Why `plan` is beyond what `--delete` may do: more than `max` files and
 /// folders, or, unless `--delete-max` was given (`explicit`), more than
 /// half the cloud folder's files.
-fn mirror_limit(plan: &mirror::Plan, max: usize, explicit: bool) -> Option<String> {
+fn mirror_limit(plan: &mirror::Plan, max: usize, explicit: bool, floor: usize) -> Option<String> {
     let items = plan.items();
     let files: usize = plan.deletions.iter().map(|d| d.files).sum();
     if items > max {
@@ -3540,7 +3865,7 @@ fn mirror_limit(plan: &mirror::Plan, max: usize, explicit: bool) -> Option<Strin
             items, max, items
         ));
     }
-    if !explicit && items > 20 && files * 2 > plan.cloud_files {
+    if !explicit && items > floor && files * 2 > plan.cloud_files {
         return Some(format!(
             "--delete would move {} of the cloud folder's {} files to the trash, more than \
              half: check the list with --dry-run -v, and if it is right run again with \
@@ -3549,6 +3874,32 @@ fn mirror_limit(plan: &mirror::Plan, max: usize, explicit: bool) -> Option<Strin
         ));
     }
     None
+}
+
+/// Whether `--delete` can mirror a directory with no name of its own into
+/// the target folder itself: only a root (`/`, a drive, a network share;
+/// not one whose path couldn't be resolved), and never into the account's
+/// root, which it would empty of everything else (#71).
+fn mirror_into_target(
+    local_dir: &Path,
+    is_root: bool,
+    target_is_account_root: bool,
+) -> Result<(), String> {
+    if !is_root {
+        return Err(format!(
+            "--delete: couldn't tell the name of {}, to mirror it; check that the path exists",
+            local_dir.display()
+        ));
+    }
+    if target_is_account_root {
+        return Err(format!(
+            "--delete: {} has no name of its own (a drive or a network share's root), so its \
+             contents go straight into the --folder given, which can't be the account's root \
+             with --delete: give the folder to mirror it into, e.g. --folder /Backup",
+            local_dir.display()
+        ));
+    }
+    Ok(())
 }
 
 /// `mirror::plan` again, on the directory as it is now and the account
@@ -3642,6 +3993,9 @@ fn describe(result: &mut serde_json::Value, outcome: &Result<FileOutcome, O2Erro
             result["skipped"] = all_skipped.into();
             result["action"] = if all_skipped { "skipped" } else { "uploaded" }.into();
             set_ids(result, &up.ids, up.parts > 0);
+            if !up.trashed.is_empty() {
+                result["duplicates_trashed"] = up.trashed.clone().into();
+            }
         }
         Ok(FileOutcome::Updated(up, old)) => {
             result["skipped"] = false.into();
@@ -4380,10 +4734,22 @@ pub async fn download_file(
                 let first = match find_file(&part_name(target, 1), &folders, &folder_name, &media) {
                     Ok(first) => first,
                     Err(O2Error::NotFound(_)) => return Err(O2Error::NotFound(msg)),
+                    // Part 1 there twice (a run cut short sent it again):
+                    // by its path, the copies are in one folder; the set
+                    // is checked below.
+                    Err(e @ O2Error::Ambiguous(_)) => {
+                        match first_part_copies(target, &folders, &folder_name, &media) {
+                            Some(first) => first,
+                            None => return Err(e),
+                        }
+                    }
                     Err(e) => return Err(e),
                 };
                 let base = target.rsplit('/').next().unwrap_or(target);
-                (Some(base.to_string()), file_parts(first, base, &media)?)
+                (
+                    Some(base.to_string()),
+                    file_parts_to_read(first, base, &media)?,
+                )
             }
             Err(e) => return Err(e),
         },
@@ -4541,6 +4907,27 @@ fn file_parts<'a>(
     base: &str,
     media: impl IntoIterator<Item = &'a crate::api::MediaItem>,
 ) -> Result<Vec<&'a crate::api::MediaItem>, O2Error> {
+    parts_of_file(first, base, media, false)
+}
+
+/// `file_parts`, for reading the file: a part that is in the folder more
+/// than once as copies of the same size and date (a run cut between
+/// sending it and O2 Cloud listing it sent it again) is taken once, the
+/// oldest copy (#69).
+fn file_parts_to_read<'a>(
+    first: &'a crate::api::MediaItem,
+    base: &str,
+    media: impl IntoIterator<Item = &'a crate::api::MediaItem>,
+) -> Result<Vec<&'a crate::api::MediaItem>, O2Error> {
+    parts_of_file(first, base, media, true)
+}
+
+fn parts_of_file<'a>(
+    first: &'a crate::api::MediaItem,
+    base: &str,
+    media: impl IntoIterator<Item = &'a crate::api::MediaItem>,
+    copies_ok: bool,
+) -> Result<Vec<&'a crate::api::MediaItem>, O2Error> {
     let mut by_number: HashMap<usize, Vec<&crate::api::MediaItem>> = HashMap::new();
     for m in media.into_iter().filter(|m| m.folderid == first.folderid) {
         if let Some(n) = m.name.as_deref().and_then(|n| part_number(base, n)) {
@@ -4558,10 +4945,24 @@ fn file_parts<'a>(
     let parts = (1..=last)
         .map(|n| match by_number.get(&n).map(Vec::as_slice) {
             Some([part]) => Ok(*part),
+            Some(found)
+                if copies_ok
+                    && found.iter().all(|m| {
+                        (m.size, m.modificationdate) == (found[0].size, found[0].modificationdate)
+                    }) =>
+            {
+                Ok(*found.iter().min_by_key(|m| m.id).expect("not empty"))
+            }
             Some(found) => Err(O2Error::Ambiguous(format!(
-                "{} files are named '{}' in that folder; download the parts by ID",
+                "{} files are named '{}' in that folder (IDs {}); move all but one to the \
+                 trash (`o2cloud rm <id>`), or download the parts by ID",
                 found.len(),
-                part_name(base, n)
+                part_name(base, n),
+                found
+                    .iter()
+                    .map(|m| m.id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))),
             None => Err(incomplete(format!("{} is missing", part_name(base, n)))),
         })
@@ -4583,6 +4984,24 @@ fn file_parts<'a>(
         )));
     }
     Ok(parts)
+}
+
+/// The oldest copy of part 1 of the file at the path `target`, when it is
+/// there more than once in that one folder (by path, not a bare name).
+fn first_part_copies<'a>(
+    target: &str,
+    folders: &[crate::api::FolderEntry],
+    folder_name: &HashMap<u64, String>,
+    media: &'a [crate::api::MediaItem],
+) -> Option<&'a crate::api::MediaItem> {
+    let (dir, base) = target.rsplit_once('/')?;
+    let dir = if dir.is_empty() { "/" } else { dir };
+    let folder = resolve_target(Some(dir.to_string()), folders, folder_name).ok()?;
+    let first = part_name(base, 1);
+    media
+        .iter()
+        .filter(|m| m.folderid == Some(folder) && m.name.as_deref() == Some(first.as_str()))
+        .min_by_key(|m| m.id)
 }
 
 /// How much smaller than the part size a part can be: `upload_pieces`
@@ -6810,6 +7229,40 @@ mod tests {
             ]"#,
         );
         assert!(matches!(ids(&media), Err(O2Error::Ambiguous(_))));
+        let e = ids(&media).unwrap_err().to_string();
+        assert!(e.contains("(IDs 2, 4)") && e.contains("o2cloud rm"), "{e}");
+        // Reading the file: copies of one part with the same size and
+        // date are taken once, the oldest; of another date, still refused.
+        let read = |json: &str| -> Result<Vec<u64>, O2Error> {
+            let media = parse(json);
+            let first = media
+                .iter()
+                .find(|m| m.name.as_deref() == Some("big.iso.001"))
+                .unwrap();
+            Ok(file_parts_to_read(first, "big.iso", &media)?
+                .iter()
+                .map(|m| m.id)
+                .collect())
+        };
+        assert_eq!(
+            read(r#"[
+                {"id": 1, "name": "big.iso.001", "folderid": 2, "size": 10, "modificationdate": 5000},
+                {"id": 6, "name": "big.iso.001", "folderid": 2, "size": 10, "modificationdate": 5000},
+                {"id": 2, "name": "big.iso.002", "folderid": 2, "size": 5, "modificationdate": 5000}
+            ]"#)
+            .unwrap(),
+            vec![1, 2]
+        );
+        assert!(matches!(
+            read(
+                r#"[
+                {"id": 1, "name": "big.iso.001", "folderid": 2, "size": 10, "modificationdate": 5000},
+                {"id": 6, "name": "big.iso.001", "folderid": 2, "size": 10, "modificationdate": 9000},
+                {"id": 2, "name": "big.iso.002", "folderid": 2, "size": 5, "modificationdate": 5000}
+            ]"#
+            ),
+            Err(O2Error::Ambiguous(_))
+        ));
     }
 
     fn list_opts() -> ListOptions {
@@ -6939,6 +7392,140 @@ mod tests {
         assert_eq!(body.used, 12970640066);
         assert_eq!(body.softdeleted, 5011);
         assert!(!body.nolimit);
+    }
+
+    #[test]
+    fn test_mirror_into_target() {
+        let d = Path::new("/mnt/share");
+        // A root (drive, network share) into a named folder: allowed.
+        assert!(mirror_into_target(d, true, false).is_ok());
+        // Never into the account's root, however it was given.
+        let e = mirror_into_target(d, true, true).unwrap_err();
+        assert!(e.contains("can't be the account's root"), "{e}");
+        // A path that couldn't be resolved isn't taken for a root.
+        let e = mirror_into_target(d, false, false).unwrap_err();
+        assert!(e.contains("couldn't tell the name"), "{e}");
+        // Which paths have no name of their own: the roots.
+        assert_eq!(Path::new("/").file_name(), None);
+        #[cfg(windows)]
+        {
+            assert_eq!(Path::new(r"\\?\UNC\Synology\Duplicati").file_name(), None);
+            assert_eq!(Path::new(r"\\Synology\Duplicati\").file_name(), None);
+            assert_eq!(Path::new(r"D:\").file_name(), None);
+            assert!(Path::new(r"\\Synology\Duplicati\sub").file_name().is_some());
+        }
+    }
+
+    #[test]
+    fn test_mirror_limit_floor() {
+        let file = |id| mirror::Deletion {
+            path: format!("f{id}"),
+            id,
+            is_folder: false,
+            files: 1,
+            folders: 0,
+        };
+        // 3 of 4 files: under the 20-item floor of a named folder, but
+        // over half of the folder a root is mirrored into.
+        let plan = mirror::Plan {
+            deletions: (1..=3).map(file).collect(),
+            kept: Vec::new(),
+            cloud_files: 4,
+        };
+        assert_eq!(mirror_limit(&plan, 1000, false, 20), None);
+        assert!(mirror_limit(&plan, 1000, false, 0).is_some());
+        // --delete-max lifts the half rule, not the count.
+        assert_eq!(mirror_limit(&plan, 1000, true, 0), None);
+        assert!(mirror_limit(&plan, 2, true, 0).is_some());
+    }
+
+    #[test]
+    fn test_parts_there_twice() {
+        let opts = |update| UploadOptions {
+            skip_existing: true,
+            jobs: 1,
+            part_size: 100,
+            update,
+            dry_run: false,
+            on_conflict: OnConflict::Skip,
+        };
+        let t = 1_600_000_000_000u64;
+        let pieces = upload_pieces("big", 250, 100).unwrap(); // 100, 100, 50
+        let none = HashSet::new();
+        // Part 1 twice (same size and date), part 2 there: resumed with
+        // the oldest copy; the other is extra.
+        let mut existing = ExistingFiles::new();
+        existing.insert((1, "big.001".into()), vec![(100, 12), (100, 11)]);
+        existing.insert((1, "big.002".into()), vec![(100, 21)]);
+        for id in [11, 12, 21] {
+            existing.dates.insert(id, t);
+        }
+        let mdates: HashMap<u64, u64> = [(11, t), (12, t), (21, t)].into_iter().collect();
+        let d = |existing: &ExistingFiles, update| {
+            decide(
+                "big",
+                250,
+                t,
+                Some(1),
+                existing,
+                &mdates,
+                &none,
+                &opts(update),
+            )
+        };
+        assert!(check_existing_parts("big", &pieces, 1, &existing, true, Some(t)).is_ok());
+        assert_eq!(d(&existing, false), Decision::Resume);
+        // With --update too: before, every part was trashed and the
+        // whole file sent again.
+        assert_eq!(d(&existing, true), Decision::Resume);
+        assert_eq!(extra_part_copies("big", &pieces, 1, &existing), vec![12]);
+        assert!(!parts_complete("big", &pieces, 1, &existing));
+        // Complete, with part 1 twice: up already, also with --update.
+        existing.insert((1, "big.003".into()), vec![(50, 31)]);
+        existing.dates.insert(31, t);
+        let mdates_all: HashMap<u64, u64> =
+            [(11, t), (12, t), (21, t), (31, t)].into_iter().collect();
+        assert!(parts_complete("big", &pieces, 1, &existing));
+        for update in [false, true] {
+            assert_eq!(
+                decide(
+                    "big",
+                    250,
+                    t,
+                    Some(1),
+                    &existing,
+                    &mdates_all,
+                    &none,
+                    &opts(update)
+                ),
+                Decision::Unchanged
+            );
+        }
+        // A copy of another date: not the same part. The error names it
+        // and the IDs.
+        existing.insert((1, "big.003".into()), vec![]);
+        existing.remove(&(1, "big.003".into()));
+        existing.dates.insert(12, t + 60_000);
+        let e = check_existing_parts("big", &pieces, 1, &existing, true, Some(t)).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("big.001 is in this folder 2 times (IDs 12, 11)"),
+            "{e}"
+        );
+        assert_eq!(e.exit_code(), 5);
+        // …and one of another size too.
+        existing.dates.insert(12, t);
+        existing.insert((1, "big.001".into()), vec![(100, 11), (90, 12)]);
+        assert!(check_existing_parts("big", &pieces, 1, &existing, true, Some(t)).is_err());
+        assert!(extra_part_copies("big", &pieces, 1, &existing).is_empty());
+    }
+
+    #[test]
+    fn test_stored_name_warning() {
+        assert_eq!(stored_name_warning("normal.txt"), None);
+        assert_eq!(stored_name_warning("☃ nieve.txt"), None);
+        let w = stored_name_warning("foto 😀.jpg").unwrap();
+        assert!(w.contains("it is kept as foto .jpg"), "{w}");
     }
 
     #[test]
