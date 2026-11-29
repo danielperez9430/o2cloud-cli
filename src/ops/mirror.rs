@@ -312,6 +312,23 @@ impl Tree<'_> {
             None
         };
         for sub in subfolders {
+            // A folder O2 Cloud keeps with no name (made with a name of
+            // only emoji): no local one can match it, and its name can't
+            // say what it is. Kept, and said by its ID.
+            if sub.name.is_empty() {
+                plan.kept.push(format!(
+                    "{}(a folder with no name, id {}): kept; O2 Cloud made it from a name of \
+                     only emoji. Rename or delete it on the website, or `o2cloud rm -r {}`",
+                    if rel.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}/", rel)
+                    },
+                    sub.id,
+                    sub.id
+                ));
+                continue;
+            }
             let path = join(&sub.name);
             if here.dirs.contains_key(&sub.name) {
                 self.visit(sub.id, &path, plan);
@@ -530,6 +547,31 @@ mod tests {
         assert!(plan.deletions.is_empty());
         assert!(
             plan.kept[0].starts_with("2019/: no files in it locally"),
+            "{:?}",
+            plan.kept
+        );
+    }
+
+    #[test]
+    fn test_nameless_cloud_folder_is_kept_by_id() {
+        // O2 Cloud keeps a folder made as `😀` with no name: kept, and
+        // said by its ID (not as an empty path), with what's in it.
+        let (local, entries) = local_tree("nameless", &["a.jpg"], &[]);
+        let folders = vec![
+            folder(10, "ALBUM", 1),
+            folder(11, "", 10),
+            folder(12, "old", 10),
+        ];
+        let files = vec![
+            file(1, 10, "a.jpg"),
+            file(2, 11, "x.jpg"),
+            file(3, 12, "y.jpg"),
+        ];
+        let plan = plan(&local, &entries, &[], 10, &folders, &files).unwrap();
+        assert_eq!(paths(&plan), vec![("old", 1, 1)]);
+        assert_eq!(plan.kept.len(), 1, "{:?}", plan.kept);
+        assert!(
+            plan.kept[0].starts_with("(a folder with no name, id 11): kept"),
             "{:?}",
             plan.kept
         );

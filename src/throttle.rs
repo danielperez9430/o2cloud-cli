@@ -76,7 +76,10 @@ impl Bucket {
     fn charge(&self, bytes: usize, now: Instant) -> Duration {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let elapsed = now.saturating_duration_since(state.last).as_secs_f64();
-        state.last = now;
+        // Two takers can read the clock in one order and lock in the
+        // other: the clock never goes back, or tokens would be counted
+        // twice.
+        state.last = state.last.max(now);
         state.tokens = (state.tokens + elapsed * self.rate).min(self.burst);
         state.tokens -= bytes as f64;
         if state.tokens >= 0.0 {
@@ -182,6 +185,11 @@ mod tests {
         let later = start + Duration::from_secs(10);
         assert_eq!(bucket.charge(100_000, later), Duration::ZERO);
         assert!(bucket.charge(1, later) > Duration::ZERO);
+        // A taker that read the clock earlier but locks later doesn't
+        // turn the clock back (which would count its time twice).
+        let debt = bucket.charge(0, later);
+        let _ = bucket.charge(0, later - Duration::from_secs(5));
+        assert_eq!(bucket.charge(0, later), debt);
     }
 
     #[tokio::test(start_paused = true)]
