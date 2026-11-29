@@ -1318,6 +1318,30 @@ fn check_existing_parts(
     Ok(())
 }
 
+/// When the parts of `name` there can't be resumed because one of them is
+/// there more than once and its copies aren't all of this file: the
+/// message naming that part and the copies' IDs, so the user can trash the
+/// wrong ones, rather than "another size", whose `overwrite` would replace
+/// every part (#69).
+fn repeated_parts_problem(
+    name: &str,
+    size: u64,
+    local_ms: u64,
+    folder_id: u64,
+    existing: &ExistingFiles,
+    opts: &UploadOptions,
+) -> Option<String> {
+    let pieces = upload_pieces(name, size, opts.part_size).ok()?;
+    let there = existing.parts_of(folder_id, name);
+    if pieces.len() < 2 || !there.iter().any(|(_, found)| found.len() > 1) {
+        return None;
+    }
+    check_existing_parts(name, &pieces, folder_id, existing, true, Some(local_ms))
+        .err()
+        .map(|e| e.to_string())
+        .filter(|message| message.contains(" times (IDs "))
+}
+
 /// Whether every part `pieces` would upload is in `folder_id` with its
 /// size (each copy of it, if it is there more than once): the file is up.
 fn parts_complete(
@@ -1386,32 +1410,28 @@ async fn trash_extra_part_copies(
             return Vec::new();
         }
     };
-    let fresh = existing_files(&media);
+    let (confirmed, listed) = confirm_extra_copies(name, pieces, folder_id, extra, &media);
     crate::log::debug(
         "parts",
-        "extra copies of parts: checking them",
-        serde_json::json!({
-            "name": name, "extra": extra,
-            "listed": extra_part_copies(name, pieces, folder_id, &fresh),
-            "dates": media.iter().filter(|m| extra.contains(&m.id) || m.name.as_deref().is_some_and(|n| n.starts_with(name)))
-                .map(|m| (m.id, m.modificationdate)).collect::<Vec<_>>(),
-        }),
+        "extra copies of parts: checked",
+        serde_json::json!({ "name": name, "extra": extra, "confirmed": confirmed, "listed": listed }),
     );
-    let confirmed: Vec<u64> = extra_part_copies(name, pieces, folder_id, &fresh)
-        .into_iter()
-        .filter(|id| extra.contains(id))
-        .filter(|id| {
-            // Each copy with the date of the one kept: the same part.
-            let date = |id: &u64| {
-                media
-                    .iter()
-                    .find(|m| m.id == *id)
-                    .and_then(|m| m.modificationdate)
-            };
-            let kept = existing_kept_copy(name, folder_id, &fresh, *id);
-            kept.is_some_and(|k| date(&k).is_some() && date(&k) == date(id))
-        })
-        .collect();
+    if confirmed.is_empty() && !listed.is_empty() {
+        // Listed, but not with the date of the copy kept: maybe not copies
+        // of one part. Left for the user, as running again won't change it.
+        crate::warn!(
+            "  ⚠ {}: some of its parts are in the folder twice (ids: {}) with other dates \
+             than the copy kept, so they may not be the same part: left as they are; check \
+             them and move the wrong one to the trash with `o2cloud rm <id>`",
+            name,
+            listed
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return Vec::new();
+    }
     if confirmed.is_empty() {
         // Not listed yet (O2 Cloud's folder listing lags behind uploads):
         // nothing is trashed on a guess.
@@ -1457,6 +1477,40 @@ async fn trash_extra_part_copies(
             Vec::new()
         }
     }
+}
+
+/// Of `extra` (copies of parts of `name` the cache had there twice), those
+/// a fresh listing of the folder (`media`) shows next to the copy kept,
+/// with its size and date, so they can go to the trash; and those it
+/// lists at all.
+fn confirm_extra_copies(
+    name: &str,
+    pieces: &[(String, u64, u64)],
+    folder_id: u64,
+    extra: &[u64],
+    media: &[crate::api::MediaItem],
+) -> (Vec<u64>, Vec<u64>) {
+    let fresh = existing_files(media);
+    let date = |id: &u64| {
+        media
+            .iter()
+            .find(|m| m.id == *id)
+            .and_then(|m| m.modificationdate)
+    };
+    let confirmed = extra_part_copies(name, pieces, folder_id, &fresh)
+        .into_iter()
+        .filter(|id| extra.contains(id))
+        .filter(|id| {
+            existing_kept_copy(name, folder_id, &fresh, *id)
+                .is_some_and(|kept| date(&kept).is_some() && date(&kept) == date(id))
+        })
+        .collect();
+    let listed = extra
+        .iter()
+        .copied()
+        .filter(|id| media.iter().any(|m| m.id == *id))
+        .collect();
+    (confirmed, listed)
 }
 
 /// The copy kept of the part that `extra` is a copy of: the oldest one.
@@ -2498,6 +2552,26 @@ pub async fn upload_file(
         )
     };
     let mut decision = decide_with(opts);
+    // A part there more than once, not all of this file: said as such.
+    if matches!(decision, Decision::Differs { .. }) && opts.on_conflict != OnConflict::Skip {
+        if let Some(message) =
+            repeated_parts_problem(&name, size, local_ms, folder_id, &existing, opts)
+        {
+            output_entry(
+                entries,
+                serde_json::json!({
+                    "local": local_path.display().to_string(),
+                    "name": name,
+                    "folderid": folder_id,
+                    "size": size,
+                    "skipped": true,
+                    "action": "conflict",
+                    "error": message,
+                }),
+            );
+            return Err(O2Error::Conflict(message));
+        }
+    }
     // The folder has it with another size: as `--on-conflict` says.
     if let Decision::Differs {
         cloud,
@@ -2859,31 +2933,20 @@ pub async fn upload_dir(
             // Mirroring into a folder of the user's choosing, not one named
             // after the directory: one that holds nothing the directory
             // holds is most likely the wrong one.
-            let local_top: HashSet<String> = entries
-                .iter()
-                .filter(|(p, _)| p.parent() == Some(local_dir))
-                .filter_map(|(p, _)| p.file_name())
-                .map(|n| o2_name(&n.to_string_lossy()).to_lowercase())
-                .collect();
-            let cloud_top: Vec<String> = existing_folders
-                .iter()
-                .filter(|f| f.parentid == root_parent && f.id != root_parent)
-                .map(|f| f.name.to_lowercase())
-                .chain(
-                    cloud_files
-                        .iter()
-                        .filter(|f| f.folder == root_parent)
-                        .map(|f| f.name.to_lowercase()),
-                )
-                .collect();
-            if !explicit
-                && !cloud_top.is_empty()
-                && !cloud_top.iter().any(|n| local_top.contains(n))
-            {
+            // Not lifted by --delete-max: a script that always passes it
+            // would otherwise empty a wrong folder up to its limit.
+            let _ = explicit;
+            if !target_holds_its_copy(
+                local_dir,
+                &entries,
+                root_parent,
+                &existing_folders,
+                &cloud_files,
+            ) {
                 return Err(O2Error::Invalid(format!(
                     "--delete: {} has no name of its own, so it is mirrored into the --folder \
                      given, and nothing in that folder has a name it has: is it the right \
-                     folder? If it is, run again with --delete-max to confirm",
+                     folder? Give the folder its copy is in, or an empty one",
                     local_dir.display()
                 )));
             }
@@ -3242,7 +3305,9 @@ pub async fn upload_dir(
                         result["dry_run"] = true.into();
                         // A resumed file's parts that are there twice:
                         // the extra copies the real run moves to the trash.
-                        if let (Decision::Resume, Some(folder)) = (decision, parent_o2) {
+                        if let (Decision::Resume | Decision::Unchanged, Some(folder)) =
+                            (decision, parent_o2)
+                        {
                             if let Ok(pieces) = upload_pieces(&name, size, opts.part_size) {
                                 let extra = extra_part_copies(&name, &pieces, folder, existing);
                                 if !extra.is_empty() {
@@ -3280,7 +3345,18 @@ pub async fn upload_dir(
                         return (i, result, Ok(FileOutcome::Planned(label)));
                     }
                     let folder = parent_o2.unwrap_or(root_parent);
+                    // A part there more than once, not all of this file:
+                    // said as such, with the copies' IDs.
+                    let repeated = match (&decision, parent_o2) {
+                        (Some(Decision::Differs { .. }), Some(f)) if policy != OnConflict::Skip => {
+                            repeated_parts_problem(&name, size, local_ms, f, existing, opts)
+                        }
+                        _ => None,
+                    };
                     let uploaded = match decision {
+                        _ if repeated.is_some() => {
+                            Err(O2Error::Conflict(repeated.clone().unwrap_or_default()))
+                        }
                         Some(Decision::Changed { old }) => {
                             crate::detail!(
                                 "  ↻ {} changed locally: replacing the cloud's copy",
@@ -3874,6 +3950,36 @@ fn mirror_limit(plan: &mirror::Plan, max: usize, explicit: bool, floor: usize) -
         ));
     }
     None
+}
+
+/// Whether the folder a drive or share is mirrored into (`target`) is
+/// empty or holds something with the name of something at the top of the
+/// directory: otherwise it is most likely the wrong folder.
+fn target_holds_its_copy(
+    local_dir: &Path,
+    entries: &[(PathBuf, bool)],
+    target: u64,
+    folders: &[crate::api::FolderEntry],
+    files: &[mirror::CloudFile],
+) -> bool {
+    let local_top: HashSet<String> = entries
+        .iter()
+        .filter(|(p, _)| p.parent() == Some(local_dir))
+        .filter_map(|(p, _)| p.file_name())
+        .map(|n| o2_name(&n.to_string_lossy()).to_lowercase())
+        .collect();
+    let mut cloud_top = folders
+        .iter()
+        .filter(|f| f.parentid == target && f.id != target)
+        .map(|f| f.name.to_lowercase())
+        .chain(
+            files
+                .iter()
+                .filter(|f| f.folder == target)
+                .map(|f| f.name.to_lowercase()),
+        )
+        .peekable();
+    cloud_top.peek().is_none() || cloud_top.any(|n| local_top.contains(&n))
 }
 
 /// Whether `--delete` can mirror a directory with no name of its own into
@@ -4986,22 +5092,39 @@ fn parts_of_file<'a>(
     Ok(parts)
 }
 
-/// The oldest copy of part 1 of the file at the path `target`, when it is
-/// there more than once in that one folder (by path, not a bare name).
+/// The oldest copy of part 1 of the file `target` (a path, or a bare name
+/// searched in the whole account), when it is there more than once in
+/// one folder as copies of the same size and date: copies of one part. A
+/// name in several folders, or copies that differ, stay ambiguous.
 fn first_part_copies<'a>(
     target: &str,
     folders: &[crate::api::FolderEntry],
     folder_name: &HashMap<u64, String>,
     media: &'a [crate::api::MediaItem],
 ) -> Option<&'a crate::api::MediaItem> {
-    let (dir, base) = target.rsplit_once('/')?;
-    let dir = if dir.is_empty() { "/" } else { dir };
-    let folder = resolve_target(Some(dir.to_string()), folders, folder_name).ok()?;
+    let (folder, base) = match target.rsplit_once('/') {
+        Some((dir, base)) => {
+            let dir = if dir.is_empty() { "/" } else { dir };
+            let folder = resolve_target(Some(dir.to_string()), folders, folder_name).ok()?;
+            (Some(folder), base)
+        }
+        None => (None, target),
+    };
     let first = part_name(base, 1);
-    media
+    let copies: Vec<&crate::api::MediaItem> = media
         .iter()
-        .filter(|m| m.folderid == Some(folder) && m.name.as_deref() == Some(first.as_str()))
-        .min_by_key(|m| m.id)
+        .filter(|m| m.name.as_deref() == Some(first.as_str()))
+        .filter(|m| folder.is_none_or(|f| m.folderid == Some(f)))
+        .collect();
+    let one = copies.first()?;
+    copies
+        .iter()
+        .all(|m| {
+            (m.folderid, m.size, m.modificationdate)
+                == (one.folderid, one.size, one.modificationdate)
+        })
+        .then(|| copies.iter().min_by_key(|m| m.id).copied())
+        .flatten()
 }
 
 /// How much smaller than the part size a part can be: `upload_pieces`
@@ -7518,6 +7641,204 @@ mod tests {
         existing.insert((1, "big.001".into()), vec![(100, 11), (90, 12)]);
         assert!(check_existing_parts("big", &pieces, 1, &existing, true, Some(t)).is_err());
         assert!(extra_part_copies("big", &pieces, 1, &existing).is_empty());
+    }
+
+    #[test]
+    fn test_repeated_part_says_its_ids() {
+        // `.001` twice, the copies a minute apart: not resumable, and said
+        // with the part and the IDs, not as "another size" (#69).
+        let opts = UploadOptions {
+            skip_existing: true,
+            jobs: 1,
+            part_size: 100,
+            update: false,
+            dry_run: false,
+            on_conflict: OnConflict::Fail,
+        };
+        let t = 1_600_000_000_000u64;
+        let mut existing = ExistingFiles::new();
+        existing.insert((1, "big.001".into()), vec![(100, 11), (100, 12)]);
+        existing.insert((1, "big.002".into()), vec![(100, 21)]);
+        for (id, d) in [(11, t), (12, t + 60_000), (21, t)] {
+            existing.dates.insert(id, d);
+        }
+        let mdates: HashMap<u64, u64> = [(11, t), (12, t + 60_000), (21, t)].into_iter().collect();
+        let decision = decide(
+            "big",
+            250,
+            t,
+            Some(1),
+            &existing,
+            &mdates,
+            &HashSet::new(),
+            &opts,
+        );
+        assert!(matches!(decision, Decision::Differs { .. }), "{decision:?}");
+        let m = repeated_parts_problem("big", 250, t, 1, &existing, &opts).unwrap();
+        assert!(
+            m.contains("big.001 is in this folder 2 times (IDs 11, 12)"),
+            "{m}"
+        );
+        // Copies that agree: resumable, nothing to say.
+        existing.dates.insert(12, t);
+        assert_eq!(
+            repeated_parts_problem("big", 250, t, 1, &existing, &opts),
+            None
+        );
+        // A plain other version (no part twice): the usual conflict.
+        let mut plain = ExistingFiles::new();
+        plain.insert((1, "big.001".into()), vec![(90, 11)]);
+        assert_eq!(
+            repeated_parts_problem("big", 250, t, 1, &plain, &opts),
+            None
+        );
+    }
+
+    #[test]
+    fn test_confirm_extra_copies() {
+        let pieces = upload_pieces("big", 250, 100).unwrap();
+        let parse =
+            |json: &str| -> Vec<crate::api::MediaItem> { serde_json::from_str(json).unwrap() };
+        // Both listed, same size and date: the extra one goes.
+        let both = parse(
+            r#"[
+            {"id": 11, "name": "big.001", "folderid": 1, "size": 100, "modificationdate": 5000},
+            {"id": 12, "name": "big.001", "folderid": 1, "size": 100, "modificationdate": 5000},
+            {"id": 21, "name": "big.002", "folderid": 1, "size": 100, "modificationdate": 5000}
+        ]"#,
+        );
+        assert_eq!(
+            confirm_extra_copies("big", &pieces, 1, &[12], &both),
+            (vec![12], vec![12])
+        );
+        // Listed with another date: not confirmed, but listed (said apart).
+        let dated = parse(
+            r#"[
+            {"id": 11, "name": "big.001", "folderid": 1, "size": 100, "modificationdate": 5000},
+            {"id": 12, "name": "big.001", "folderid": 1, "size": 100, "modificationdate": 7000}
+        ]"#,
+        );
+        assert_eq!(
+            confirm_extra_copies("big", &pieces, 1, &[12], &dated),
+            (vec![], vec![12])
+        );
+        // Not listed yet (the listing lags): nothing.
+        let lagging = parse(r#"[{"id": 21, "name": "big.002", "folderid": 1, "size": 100}]"#);
+        assert_eq!(
+            confirm_extra_copies("big", &pieces, 1, &[12], &lagging),
+            (vec![], vec![])
+        );
+        // The kept copy gone already (trashed on the web): the other is
+        // the only one now, never trashed.
+        let alone = parse(
+            r#"[{"id": 12, "name": "big.001", "folderid": 1, "size": 100, "modificationdate": 5000}]"#,
+        );
+        assert_eq!(
+            confirm_extra_copies("big", &pieces, 1, &[12], &alone).0,
+            Vec::<u64>::new()
+        );
+        // Only IDs the cache had as extra: a third copy listed now isn't
+        // trashed on its own say-so.
+        let three = parse(
+            r#"[
+            {"id": 11, "name": "big.001", "folderid": 1, "size": 100, "modificationdate": 5000},
+            {"id": 12, "name": "big.001", "folderid": 1, "size": 100, "modificationdate": 5000},
+            {"id": 13, "name": "big.001", "folderid": 1, "size": 100, "modificationdate": 5000}
+        ]"#,
+        );
+        assert_eq!(
+            confirm_extra_copies("big", &pieces, 1, &[12], &three).0,
+            vec![12]
+        );
+    }
+
+    #[test]
+    fn test_first_part_copies() {
+        let media: Vec<crate::api::MediaItem> = serde_json::from_str(
+            r#"[
+            {"id": 9, "name": "big.001", "folderid": 5, "size": 10, "modificationdate": 1},
+            {"id": 7, "name": "big.001", "folderid": 5, "size": 10, "modificationdate": 1},
+            {"id": 3, "name": "other.001", "folderid": 6, "size": 10, "modificationdate": 1},
+            {"id": 4, "name": "other.001", "folderid": 5, "size": 10, "modificationdate": 1},
+            {"id": 8, "name": "odd.001", "folderid": 5, "size": 10, "modificationdate": 1},
+            {"id": 2, "name": "odd.001", "folderid": 5, "size": 10, "modificationdate": 2}
+        ]"#,
+        )
+        .unwrap();
+        let folders = vec![
+            crate::api::FolderEntry {
+                id: 1,
+                name: "/".into(),
+                parentid: 0,
+            },
+            crate::api::FolderEntry {
+                id: 5,
+                name: "dir".into(),
+                parentid: 1,
+            },
+            crate::api::FolderEntry {
+                id: 6,
+                name: "else".into(),
+                parentid: 1,
+            },
+        ];
+        let names: HashMap<u64, String> = folders.iter().map(|f| (f.id, f.name.clone())).collect();
+        let id = |t: &str| first_part_copies(t, &folders, &names, &media).map(|m| m.id);
+        // By path and by bare name: the oldest copy.
+        assert_eq!(id("/dir/big"), Some(7));
+        assert_eq!(id("big"), Some(7));
+        // A bare name in two folders: ambiguous; by path, the one there.
+        assert_eq!(id("other"), None);
+        assert_eq!(id("/else/other"), Some(3));
+        // Copies of different dates: not copies of one part.
+        assert_eq!(id("odd"), None);
+        assert_eq!(id("/dir/nothing"), None);
+    }
+
+    #[test]
+    fn test_target_holds_its_copy() {
+        let local = Path::new("/share");
+        let entries = vec![
+            (PathBuf::from("/share"), true),
+            (PathBuf::from("/share/Fotos"), true),
+            (PathBuf::from("/share/Fotos/a.jpg"), false),
+            (PathBuf::from("/share/notas 😀.txt"), false),
+        ];
+        let folder = |id, name: &str| crate::api::FolderEntry {
+            id,
+            name: name.into(),
+            parentid: 5,
+        };
+        let file = |name: &str| mirror::CloudFile {
+            id: 1,
+            folder: 5,
+            name: name.into(),
+        };
+        // Empty target: fine (the first run).
+        assert!(target_holds_its_copy(local, &entries, 5, &[], &[]));
+        // Its copy there (case and emoji as O2 keeps them): fine.
+        assert!(target_holds_its_copy(
+            local,
+            &entries,
+            5,
+            &[folder(6, "fotos")],
+            &[]
+        ));
+        assert!(target_holds_its_copy(
+            local,
+            &entries,
+            5,
+            &[],
+            &[file("notas .txt")]
+        ));
+        // Something else entirely: the wrong folder.
+        assert!(!target_holds_its_copy(
+            local,
+            &entries,
+            5,
+            &[folder(6, "Facturas")],
+            &[file("x.pdf")]
+        ));
     }
 
     #[test]

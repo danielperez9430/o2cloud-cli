@@ -2,6 +2,35 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.6.1] — 2026-11-29
+
+Fixes from a second review of 1.6.0.
+
+### Fixed
+- `download name` (a bare name, not a path) still said "ambiguous" when
+  part 1 of a file in parts was in the folder twice; it now takes the
+  oldest copy, as with a path (#69).
+- When a part is in the folder twice and its copies aren't all of this
+  file, `upload` and `upload-dir` said the file had "another size",
+  whose `--on-conflict overwrite` would replace every part. They now say
+  which part is there twice and the copies' IDs, to move the wrong one
+  to the trash (#69).
+- `upload-dir --dry-run` listed the extra copies of a part it would trash
+  (`duplicates`) only for a file it would resume, not for one already
+  complete, whose real run trashes them too.
+- If the extra copies of a part are listed but with another date than the
+  copy kept, the warning said O2 Cloud didn't list them yet, and repeated
+  it on every run. It now says they may not be the same part, and to
+  check them.
+- `--delete-max` no longer lifts the check that the folder a drive or a
+  network share is mirrored into holds its copy: a script that always
+  passes it could otherwise empty a wrong folder up to its limit (#71).
+- `upload-dir --delete` kept a folder O2 Cloud has with no name, but by
+  chance, and warned about it with an empty path on every run. It's now
+  kept on purpose and named by its ID, with how to remove it.
+- `--bwlimit`: two transfers reading the clock in one order and taking
+  their turn in the other could count a few microseconds twice.
+
 ## [1.6.0] — 2026-11-29
 
 ### Added
