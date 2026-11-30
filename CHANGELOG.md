@@ -2,6 +2,25 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.6.3] — 2026-11-30
+
+### Added
+- `upload-dir --update --delete` moves to the trash the extra copies of a
+  file the folder has more than once under its very name (two uploads at
+  the same time can leave them, and `download` then refused the file as
+  ambiguous), keeping the oldest (#70). Only when every copy is like the
+  local file: the same size, the same date as the local one, and the
+  same creation date, checked again on a fresh listing of the folder
+  (one per folder for the run); otherwise they're all left. Without
+  `--delete` they're only said (one line; `-v` lists them, with their
+  IDs); `--dry-run` lists them as `duplicates`, a real run as
+  `duplicates_trashed` (and `duplicates` for those left).
+
+### Changed
+- What a run moves to the trash itself (those copies, a replaced
+  version) is never taken for a change made meanwhile by someone else,
+  which would keep `--delete` from deleting folders.
+
 ## [1.6.2] — 2026-11-30
 
 ### Fixed
