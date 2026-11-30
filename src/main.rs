@@ -104,6 +104,7 @@ impl UploadFlags {
                 .max(2),
             update: false,
             dry_run: false,
+            trash_duplicates: false,
         }
     }
 }

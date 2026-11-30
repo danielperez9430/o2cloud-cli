@@ -794,6 +794,10 @@ pub struct UploadOptions {
     /// What to do with a file the cloud has under the same name but with
     /// another size (see `OnConflict`).
     pub on_conflict: OnConflict,
+    /// `upload-dir --delete`: move to the trash the extra copies of a file
+    /// the folder has more than once under its name, all alike and like
+    /// the local file (see `extra_file_copies`). Otherwise only said.
+    pub trash_duplicates: bool,
 }
 
 /// What to do when the target folder already has a file of that name with
@@ -1529,6 +1533,189 @@ fn existing_kept_copy(
         .filter(|kept| *kept != extra)
 }
 
+/// The extra copies of the file `name` that `folder_id` has more than
+/// once under that very name (O2 Cloud keeps two uploads sent at the same
+/// time so, #70): all but the oldest, if every copy is of the local
+/// file's `size` and has one date (`modificationdate`, which uploads set
+/// to the local file's) within `MODIFY_WINDOW_MS` of `local_ms`. Copies
+/// that differ in any of that, or without a date, are none: they may be
+/// different files. O2 Cloud keeps no hash, so these are as alike as it
+/// can tell, and each is like a file the user still has.
+fn extra_file_copies(
+    name: &str,
+    folder_id: u64,
+    size: u64,
+    local_ms: Option<u64>,
+    existing: &ExistingFiles,
+) -> Vec<u64> {
+    let (Some(local), Some(found)) = (local_ms, existing.get(&(folder_id, name.to_string())))
+    else {
+        return Vec::new();
+    };
+    let date = |id: &u64| existing.dates.get(id).copied();
+    let first = found.first().and_then(|(_, id)| date(id));
+    // One date for all, which is there (no date on any: none).
+    let alike = found.iter().all(|(s, id)| *s == size && date(id) == first);
+    if !alike || first.is_none_or(|d| d.abs_diff(local) > MODIFY_WINDOW_MS) {
+        return Vec::new();
+    }
+    let keep = found.iter().map(|(_, id)| *id).min();
+    let mut extra: Vec<u64> = found
+        .iter()
+        .map(|(_, id)| *id)
+        .filter(|id| Some(*id) != keep)
+        .collect();
+    extra.sort_unstable();
+    extra
+}
+
+/// Of `extra` (copies of the file `name` the cache had there more than
+/// once), those a fresh listing of the folder (`media`) still shows as
+/// extra copies (`extra_file_copies`) next to the one kept, with its
+/// creation date too; and those it lists at all.
+fn confirm_extra_file_copies(
+    name: &str,
+    folder_id: u64,
+    size: u64,
+    local_ms: Option<u64>,
+    extra: &[u64],
+    media: &[crate::api::MediaItem],
+) -> (Vec<u64>, Vec<u64>) {
+    let fresh = existing_files(media);
+    let created = |id: u64| {
+        media
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.creationdate)
+    };
+    // Every copy with one creation date, which is there: else none.
+    let found = fresh
+        .get(&(folder_id, name.to_string()))
+        .cloned()
+        .unwrap_or_default();
+    let first = found.first().and_then(|(_, id)| created(*id));
+    let alike = first.is_some() && found.iter().all(|(_, id)| created(*id) == first);
+    let confirmed = if alike {
+        extra_file_copies(name, folder_id, size, local_ms, &fresh)
+            .into_iter()
+            .filter(|id| extra.contains(id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let listed = extra
+        .iter()
+        .copied()
+        .filter(|id| media.iter().any(|m| m.id == *id))
+        .collect();
+    (confirmed, listed)
+}
+
+/// The files in `folder_id` as the server lists them now (not the cache),
+/// once per folder for the run: to confirm the extra copies of the files
+/// there (see `trash_extra_file_copies`) without listing a large folder
+/// again for each. One taken before a copy shows up only leaves it for
+/// the next run.
+async fn fresh_folder_listing(
+    client: &O2Client,
+    auth: &AuthConfig,
+    folder_id: u64,
+) -> Result<std::sync::Arc<Vec<crate::api::MediaItem>>, O2Error> {
+    type Listings = HashMap<u64, std::sync::Arc<Vec<crate::api::MediaItem>>>;
+    static LISTINGS: std::sync::OnceLock<tokio::sync::Mutex<Listings>> = std::sync::OnceLock::new();
+    // Held while listing: with -j, files of one folder wait for its
+    // listing rather than each asking for it.
+    let mut listings = LISTINGS
+        .get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .await;
+    if let Some(media) = listings.get(&folder_id) {
+        return Ok(media.clone());
+    }
+    let media = std::sync::Arc::new(client.get_folder_media(folder_id, auth).await?);
+    listings.insert(folder_id, media.clone());
+    Ok(media)
+}
+
+/// Move to the trash the extra copies (`extra`) of the file `name`, once a
+/// fresh listing of the folder (not the cache) confirms them (see
+/// `confirm_extra_file_copies`). Returns the IDs trashed; a failure is
+/// only said.
+async fn trash_extra_file_copies(
+    client: &O2Client,
+    auth: &AuthConfig,
+    folder_id: u64,
+    name: &str,
+    size: u64,
+    local_ms: Option<u64>,
+    extra: &[u64],
+) -> Vec<u64> {
+    let ids = |ids: &[u64]| {
+        ids.iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let media = match fresh_folder_listing(client, auth, folder_id).await {
+        Ok(media) => media,
+        Err(e) => {
+            crate::warn!(
+                "  ⚠ {}: couldn't check its other copies in the folder ({}); left as they are",
+                name,
+                e
+            );
+            return Vec::new();
+        }
+    };
+    let (confirmed, listed) =
+        confirm_extra_file_copies(name, folder_id, size, local_ms, extra, &media);
+    crate::log::debug(
+        "duplicates",
+        "extra copies of a file: checked",
+        serde_json::json!({ "name": name, "extra": extra, "confirmed": confirmed, "listed": listed }),
+    );
+    if confirmed.is_empty() && !listed.is_empty() {
+        crate::warn!(
+            "  ⚠ {}: it's in the folder more than once (ids: {}), but not all alike now: left \
+             as they are; check them and move the extra ones to the trash with `o2cloud rm <id>`",
+            name,
+            ids(&listed)
+        );
+        return Vec::new();
+    }
+    if confirmed.is_empty() {
+        crate::warn!(
+            "  ⚠ {}: it's in the folder more than once (ids: {}), but O2 Cloud doesn't list them \
+             yet to check: left as they are. Running the command again later moves the extra \
+             copies to the trash",
+            name,
+            ids(extra)
+        );
+        return Vec::new();
+    }
+    match delete_files_skipping_trashed_or_one(client, auth, &confirmed).await {
+        Ok(()) => {
+            crate::warn!(
+                "  🗑 {}: it was in the folder more than once, all alike; the extra copies went \
+                 to the trash (ids: {})",
+                name,
+                ids(&confirmed)
+            );
+            confirmed
+        }
+        Err(e) => {
+            crate::warn!(
+                "  ⚠ {}: it's in the folder more than once (ids: {}); moving the extra copies to \
+                 the trash failed ({}), so do it with `o2cloud rm <id>`",
+                name,
+                ids(&confirmed),
+                e
+            );
+            Vec::new()
+        }
+    }
+}
+
 /// Move `ids` to the trash, skipping any already there.
 async fn delete_files_skipping_trashed_or_one(
     client: &O2Client,
@@ -1637,8 +1824,12 @@ struct Uploaded {
     /// The pieces sent this time, as sent: listings show them before the
     /// server does (see `cache::note_uploaded`).
     sent: Vec<crate::cache::CachedItem>,
-    /// Extra copies of its parts (a part there twice) moved to the trash.
+    /// Extra copies of its parts (a part there twice), or of it under its
+    /// name (see `extra_file_copies`), moved to the trash.
     trashed: Vec<u64>,
+    /// Extra copies of it under its name, all alike, left in the folder
+    /// (no `--delete`, or not confirmed): said by the caller.
+    duplicates: Vec<u64>,
 }
 
 /// Image types O2 Cloud rejects when the file is empty (`MED-1050`, or
@@ -1712,6 +1903,7 @@ async fn upload_local_file(
         empty: false,
         sent: Vec::new(),
         trashed: Vec::new(),
+        duplicates: Vec::new(),
     };
     let to_ms = |t: std::time::SystemTime| {
         t.duration_since(std::time::UNIX_EPOCH)
@@ -1808,6 +2000,35 @@ async fn upload_local_file(
                 return Err(O2Error::Api(format!("{} — {}", e, where_it_got)));
             }
             Err(e) => return Err(explain_rejection(e, path)),
+        }
+    }
+    // Already there, more than once under its name, all alike: the extra
+    // copies go with `upload-dir --delete`, else they're said.
+    if !split && opts.skip_existing && uploaded.skipped == 1 {
+        // As `decide` reads the date: whole seconds, as uploads send it.
+        let local_ms = modified.map(mtime_ms);
+        let extra = extra_file_copies(name, folder_id, size, local_ms, existing);
+        if !extra.is_empty() && opts.trash_duplicates {
+            uploaded.trashed =
+                trash_extra_file_copies(client, auth, folder_id, name, size, local_ms, &extra)
+                    .await;
+        }
+        uploaded.duplicates = extra
+            .into_iter()
+            .filter(|id| !uploaded.trashed.contains(id))
+            .collect();
+        if !uploaded.duplicates.is_empty() {
+            crate::detail!(
+                "  = {} is there {} times, all alike (extra copies: {})",
+                name,
+                uploaded.duplicates.len() + 1,
+                uploaded
+                    .duplicates
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
     }
     if split && opts.skip_existing {
@@ -3039,6 +3260,21 @@ pub async fn upload_file(
         if !uploaded.trashed.is_empty() {
             out["duplicates_trashed"] = uploaded.trashed.clone().into();
         }
+        if !uploaded.duplicates.is_empty() {
+            crate::warn!(
+                "  ⚠ {}: it's in the folder {} times under that name, all alike; move the extra \
+                 copies to the trash with `o2cloud rm <id>` (ids: {})",
+                name,
+                uploaded.duplicates.len() + 1,
+                uploaded
+                    .duplicates
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            out["duplicates"] = uploaded.duplicates.clone().into();
+        }
         if let Some(old) = replaced {
             out["action"] = "updated".into();
             out["replaced"] = old.into();
@@ -3367,6 +3603,14 @@ pub async fn upload_dir(
             crate::warn!("⚠ {}", message);
         }
     }
+    // --delete also takes the extra copies of a file there more than once
+    // under its name; not when it holds back (two local names O2 Cloud
+    // keeps as one would make the copies of one look like the other's).
+    let with_delete = UploadOptions {
+        trash_duplicates: mirror.is_some() && mirror_withheld.is_none(),
+        ..opts.clone()
+    };
+    let opts = &with_delete;
 
     crate::events::emit(
         "start",
@@ -3576,6 +3820,7 @@ pub async fn upload_dir(
                             empty: true,
                             sent: Vec::new(),
                             trashed: Vec::new(),
+                            duplicates: Vec::new(),
                         };
                         return (i, result, Ok(FileOutcome::Uploaded(empty)));
                     }
@@ -3643,8 +3888,37 @@ pub async fn upload_dir(
                         if let (Decision::Resume | Decision::Unchanged, Some(folder)) =
                             (decision, parent_o2)
                         {
-                            if let Ok(pieces) = upload_pieces(&name, size, opts.part_size) {
-                                let extra = extra_part_copies(&name, &pieces, folder, existing);
+                            let pieces = upload_pieces(&name, size, opts.part_size);
+                            // A file there more than once under its name,
+                            // all alike (see `extra_file_copies`).
+                            if pieces.as_ref().is_ok_and(|p| p.len() == 1)
+                                && matches!(decision, Decision::Unchanged)
+                            {
+                                let local = modified.map(mtime_ms);
+                                let extra =
+                                    extra_file_copies(&name, folder, size, local, existing);
+                                if !extra.is_empty() {
+                                    let ids = extra
+                                        .iter()
+                                        .map(u64::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    crate::detail!(
+                                        "    (there {} times, all alike: {} the extra copies, \
+                                         ids {})",
+                                        extra.len() + 1,
+                                        if opts.trash_duplicates {
+                                            "would trash"
+                                        } else {
+                                            "--delete would trash"
+                                        },
+                                        ids
+                                    );
+                                    result["duplicates"] = extra.into();
+                                }
+                            }
+                            if let Some(pieces) = pieces.as_ref().ok().filter(|p| p.len() > 1) {
+                                let extra = extra_part_copies(&name, pieces, folder, existing);
                                 if !extra.is_empty() {
                                     crate::detail!(
                                         "    (parts there twice: would trash the extra copies {:?})",
@@ -3810,6 +4084,11 @@ pub async fn upload_dir(
     let mut conflicts = 0usize;
     // What this run put in the cloud, for the next listing (see below).
     let mut uploaded_ids: Vec<crate::cache::CachedItem> = Vec::new();
+    // What this run moved to the trash itself (extra copies, replaced
+    // files): not changes made by someone else.
+    let mut trashed_ids: HashSet<u64> = HashSet::new();
+    // Files there more than once under their name, all alike, left so.
+    let mut duplicated = 0usize;
     let mut planned: HashMap<&'static str, usize> = HashMap::new();
     let results: Vec<serde_json::Value> = results
         .into_iter()
@@ -3823,10 +4102,13 @@ pub async fn upload_dir(
                         succeeded += 1;
                     }
                     uploaded_ids.extend(up.sent.iter().cloned());
+                    trashed_ids.extend(up.trashed.iter().copied());
+                    duplicated += usize::from(!up.duplicates.is_empty());
                 }
-                Ok(FileOutcome::Updated(up, _)) => {
+                Ok(FileOutcome::Updated(up, old)) => {
                     updated += 1;
                     uploaded_ids.extend(up.sent.iter().cloned());
+                    trashed_ids.extend(up.trashed.iter().chain(old).copied());
                 }
                 Ok(FileOutcome::Older(_)) => older += 1,
                 Ok(FileOutcome::Differs(..)) => differs += 1,
@@ -3976,7 +4258,11 @@ pub async fn upload_dir(
                             );
                             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                         }
-                        let ours: HashSet<u64> = uploaded_ids.iter().map(|u| u.id).collect();
+                        let ours: HashSet<u64> = uploaded_ids
+                            .iter()
+                            .map(|u| u.id)
+                            .chain(trashed_ids.iter().copied())
+                            .collect();
                         let listed: HashSet<u64> = media_now.iter().map(|m| m.id).collect();
                         let cursor = change_cursor.unwrap_or(0);
                         // Since the plan exactly (the cursor is the
@@ -4116,6 +4402,20 @@ pub async fn upload_dir(
     // Listings take up to a minute to include new uploads: the next
     // listing asks for these by ID, so a run right after this one (after
     // the session expired, say) doesn't upload them again.
+    if duplicated > 0 && !opts.trash_duplicates {
+        crate::warn!(
+            "  ⚠ {} file(s) are in the cloud folder more than once under their name, all alike \
+             (two uploads at the same time can do that); {} (-v or --json lists them)",
+            duplicated,
+            if mirror.is_some() {
+                "--delete was held back, so they were left: move the extra copies to the trash \
+                 with `o2cloud rm <id>`"
+            } else {
+                "--update --delete would move the extra copies to the trash, or do it with \
+                 `o2cloud rm <id>`"
+            }
+        );
+    }
     crate::cache::note_uploaded(&auth.msisdn, &uploaded_ids);
     let too_big = rejected.iter().filter(|(_, is_dir, _)| !is_dir).count();
     if too_big > 0 {
@@ -4436,6 +4736,9 @@ fn describe(result: &mut serde_json::Value, outcome: &Result<FileOutcome, O2Erro
             set_ids(result, &up.ids, up.parts > 0);
             if !up.trashed.is_empty() {
                 result["duplicates_trashed"] = up.trashed.clone().into();
+            }
+            if !up.duplicates.is_empty() {
+                result["duplicates"] = up.duplicates.clone().into();
             }
         }
         Ok(FileOutcome::Updated(up, old)) => {
@@ -7907,6 +8210,7 @@ mod tests {
             update,
             dry_run: false,
             on_conflict: OnConflict::Skip,
+            trash_duplicates: false,
         };
         let t = 1_600_000_000_000u64;
         let pieces = upload_pieces("big", 250, 100).unwrap(); // 100, 100, 50
@@ -7990,6 +8294,7 @@ mod tests {
             update: false,
             dry_run: false,
             on_conflict: OnConflict::Fail,
+            trash_duplicates: false,
         };
         let t = 1_600_000_000_000u64;
         let mut existing = ExistingFiles::new();
@@ -8028,6 +8333,89 @@ mod tests {
             repeated_parts_problem("big", 250, t, 1, &plain, &opts),
             None
         );
+    }
+
+    #[test]
+    fn test_extra_file_copies() {
+        // #70: one file there 3 times under its name, all alike.
+        let parse =
+            |json: &str| -> Vec<crate::api::MediaItem> { serde_json::from_str(json).unwrap() };
+        let item = |id: u64, size: u64, date: Option<u64>, created: u64| {
+            let date = date.map_or("null".to_string(), |d| d.to_string());
+            format!(
+                r#"{{"id": {id}, "name": "a.jpeg", "folderid": 1, "size": {size},
+                    "modificationdate": {date}, "creationdate": {created}}}"#
+            )
+        };
+        let list = |items: &[String]| parse(&format!("[{}]", items.join(",")));
+        let t = 1_600_000_000_000u64;
+        let alike = list(&[
+            item(13, 9, Some(t), 7),
+            item(11, 9, Some(t), 7),
+            item(12, 9, Some(t), 7),
+        ]);
+        let extra = |media: &[crate::api::MediaItem], size: u64, local: Option<u64>| {
+            extra_file_copies("a.jpeg", 1, size, local, &existing_files(media))
+        };
+        assert_eq!(extra(&alike, 9, Some(t)), vec![12, 13]);
+        // Within the date window; the local name as O2 Cloud keeps it.
+        assert_eq!(extra(&alike, 9, Some(t + MODIFY_WINDOW_MS)), vec![12, 13]);
+        assert_eq!(
+            extra_file_copies("\"a.jpeg\"", 1, 9, Some(t), &existing_files(&alike)),
+            Vec::<u64>::new()
+        );
+        // None when anything differs: the local size or date, a copy's
+        // size or date, a date missing; nor with one copy, or another folder.
+        assert!(extra(&alike, 10, Some(t)).is_empty());
+        assert!(extra(&alike, 9, Some(t + MODIFY_WINDOW_MS + 1)).is_empty());
+        assert!(extra(&alike, 9, None).is_empty());
+        let sized = list(&[item(11, 9, Some(t), 7), item(12, 8, Some(t), 7)]);
+        assert!(extra(&sized, 9, Some(t)).is_empty());
+        let dated = list(&[item(11, 9, Some(t), 7), item(12, 9, Some(t + 1000), 7)]);
+        assert!(extra(&dated, 9, Some(t)).is_empty());
+        let undated = list(&[item(11, 9, None, 7), item(12, 9, None, 7)]);
+        assert!(extra(&undated, 9, Some(t)).is_empty());
+        let half = list(&[item(11, 9, Some(t), 7), item(12, 9, None, 7)]);
+        assert!(extra(&half, 9, Some(t)).is_empty());
+        assert!(extra(&list(&[item(11, 9, Some(t), 7)]), 9, Some(t)).is_empty());
+        assert!(extra_file_copies("a.jpeg", 2, 9, Some(t), &existing_files(&alike)).is_empty());
+
+        // Confirmed on a fresh listing: still alike, kept one listed, same
+        // creation date.
+        let confirm = |media: &[crate::api::MediaItem], extra: &[u64]| {
+            confirm_extra_file_copies("a.jpeg", 1, 9, Some(t), extra, media)
+        };
+        assert_eq!(confirm(&alike, &[12, 13]), (vec![12, 13], vec![12, 13]));
+        // Only those the cache had as extra.
+        assert_eq!(confirm(&alike, &[13]), (vec![13], vec![13]));
+        // Another creation date on one: none (they may not be one file).
+        let created = list(&[
+            item(11, 9, Some(t), 7),
+            item(12, 9, Some(t), 8),
+            item(13, 9, Some(t), 7),
+        ]);
+        assert_eq!(confirm(&created, &[12, 13]), (vec![], vec![12, 13]));
+        // No creation date: none either.
+        let uncreated: Vec<crate::api::MediaItem> = alike
+            .iter()
+            .cloned()
+            .map(|mut m| {
+                m.creationdate = None;
+                m
+            })
+            .collect();
+        assert_eq!(confirm(&uncreated, &[12, 13]), (vec![], vec![12, 13]));
+        // Not listed yet.
+        let lagging = list(&[item(11, 9, Some(t), 7)]);
+        assert_eq!(confirm(&lagging, &[12, 13]), (vec![], vec![]));
+        // The kept one gone (trashed on the web): the next oldest isn't
+        // taken for an extra one.
+        let kept_gone = list(&[item(12, 9, Some(t), 7), item(13, 9, Some(t), 7)]);
+        assert_eq!(confirm(&kept_gone, &[12, 13]), (vec![13], vec![12, 13]));
+        let alone = list(&[item(12, 9, Some(t), 7)]);
+        assert_eq!(confirm(&alone, &[12]), (vec![], vec![12]));
+        // Changed meanwhile: none.
+        assert_eq!(confirm(&dated, &[12]), (vec![], vec![12]));
     }
 
     #[test]
@@ -8373,6 +8761,7 @@ mod tests {
             update,
             dry_run: false,
             on_conflict: OnConflict::Skip,
+            trash_duplicates: false,
         };
         let t = 1_600_000_000_000u64;
         let mut existing = ExistingFiles::new();
@@ -8419,6 +8808,7 @@ mod tests {
             update,
             dry_run: false,
             on_conflict: OnConflict::Skip,
+            trash_duplicates: false,
         };
         let mut existing = ExistingFiles::new();
         existing.insert((1, "same.txt".into()), vec![(10, 11)]);
