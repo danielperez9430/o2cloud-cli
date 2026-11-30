@@ -419,10 +419,12 @@ enum Commands {
     /// videos, audio and PDFs: a WebP or HEIC photo named .jpg, a MOV video
     /// named .mp4, an M4A named .mp3), which the computer opens with the
     /// wrong program or not at all and O2 Cloud may reject, and JPEGs whose
-    /// colour profile O2 Cloud can't read (upload fails with MED-1000); with
-    /// --apply, rename the first to the right extension and repair the
-    /// second, without touching their contents. Works on local files only;
-    /// no login needed
+    /// colour profile O2 Cloud can't read (upload fails with MED-1000), and
+    /// files and folders whose names O2 Cloud changes (the quotes around
+    /// them, a final dot), so upload-dir never finds them again; with
+    /// --apply, rename the first to the right extension, repair the second
+    /// and rename the third to the name O2 Cloud keeps, without touching
+    /// their contents. Works on local files only; no login needed
     #[command(name = "fix", visible_alias = "fix-jpeg")]
     FixJpeg {
         /// Files or folders to check (folders are searched recursively)

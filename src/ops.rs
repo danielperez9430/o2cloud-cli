@@ -1543,10 +1543,77 @@ async fn delete_files_skipping_trashed_or_one(
     }
 }
 
+/// Warn about the files and folders under `local_dir` (in `entries`) whose
+/// names O2 Cloud changes in a way that keeps them from being found again
+/// (`o2_renamed`): each run sends them again, and O2 Cloud keeps a
+/// `name (1)` copy. Files: one line, each at -v; folders, a whole tree
+/// each time: each. Files in parts (of `part_size`) are left out: their
+/// parts' names (`"a.iso".001`) are kept as they are.
+fn renamed_by_o2_warnings(local_dir: &Path, entries: &[(PathBuf, bool)], part_size: u64) {
+    if let Some(name) = local_dir
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+    {
+        if let Some(stored) = crate::util::o2_renamed(&name, true) {
+            crate::warn!(
+                "  ⚠ {}/: O2 Cloud keeps it as {}/, so each run makes a new copy of the folder; \
+                 rename it to {}",
+                name,
+                stored,
+                crate::util::o2_steady_name(&name, true).unwrap_or_default()
+            );
+        }
+    }
+    let mut files = Vec::new();
+    for (path, is_dir) in entries {
+        if path == local_dir {
+            continue;
+        }
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let Some(stored) = crate::util::o2_renamed(&name, *is_dir) else {
+            continue;
+        };
+        let shown = local_path_in(local_dir, path);
+        if *is_dir {
+            crate::warn!(
+                "  ⚠ {}/: O2 Cloud keeps it as {}/, so each run uploads it all again as a new \
+                 copy; rename it with `o2cloud fix --apply {}`",
+                shown,
+                stored,
+                crate::util::shell_arg(&local_dir.display().to_string())
+            );
+        } else if std::fs::metadata(path).map_or(true, |m| m.len() <= part_size) {
+            files.push((shown, stored));
+        }
+    }
+    if !files.is_empty() {
+        crate::warn!(
+            "  ⚠ {} file(s) have names O2 Cloud changes (the quotes around them, a final dot), \
+             so each run sends them again and O2 Cloud keeps another copy; rename them with \
+             `o2cloud fix --apply {}` (-v lists them)",
+            files.len(),
+            crate::util::shell_arg(&local_dir.display().to_string())
+        );
+        for (shown, stored) in &files {
+            crate::detail!("    {} (kept as {})", shown, stored);
+        }
+    }
+}
+
 /// The warning for a file O2 Cloud will store under another name (it
 /// drops emoji and similar characters), if it will.
 fn stored_name_warning(name: &str) -> Option<String> {
-    let stored = o2_name(name);
+    // Also the quotes around it or a final dot (said by `upload` and
+    // `upload-dir` before): the name it is really kept as.
+    let stored =
+        crate::util::o2_renamed(name, false).map_or_else(|| o2_name(name), std::borrow::Cow::Owned);
+    // No emoji, only the quotes or a dot: said already, not again.
+    if crate::util::o2_renamed(name, false).is_some() && o2_name(name) == name {
+        return None;
+    }
     (stored != name).then(|| {
         format!(
             "  ⚠ {}: O2 Cloud drops emoji and similar characters from names; it is kept as {}",
@@ -2185,6 +2252,210 @@ fn explain_rejection(err: O2Error, path: &Path) -> O2Error {
     }
 }
 
+/// What `fix` found about names O2 Cloud changes (see `fix_names`).
+#[derive(Default)]
+struct NameFixes {
+    results: Vec<serde_json::Value>,
+    /// Names O2 Cloud changes.
+    found: usize,
+    renamed: usize,
+    failed: usize,
+    /// Files whose name is about to change: left to the next run for the
+    /// extension and colour checks (their extension is the name's end,
+    /// `jpg"`, until then).
+    files: HashSet<PathBuf>,
+}
+
+/// The files and folders in `entries` (under the `given` paths) whose
+/// names O2 Cloud changes (`o2_renamed`: the quotes around them, a final
+/// dot), which it then never finds again: `upload-dir` sends them each
+/// run, as `name (1)` copies (#70). With `apply`, renamed to the name it
+/// keeps as is (`o2_steady_name`), and to the right extension too if
+/// they're something else (`"a.jpg"` that is a PNG: `a.png`), in one go.
+/// Refused: a name that is taken, that two would get, that would be
+/// empty or hidden. Files in parts are left: their parts' names are
+/// kept as they are. The paths given aren't renamed, only said.
+fn fix_names(entries: &[(PathBuf, bool)], given: &[PathBuf], apply: bool) -> NameFixes {
+    let mut out = NameFixes::default();
+    // (path, is_dir, new name, what it is if not what it says).
+    let mut todo: Vec<(PathBuf, bool, String, Option<crate::filetype::Mismatch>)> = Vec::new();
+    for (path, is_dir) in entries {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let Some(steady) = crate::util::o2_steady_name(&name, *is_dir) else {
+            continue;
+        };
+        let stored = crate::util::o2_renamed(&name, *is_dir).unwrap_or_default();
+        if !is_dir && std::fs::metadata(path).is_ok_and(|m| m.len() > DEFAULT_PART_SIZE) {
+            crate::detail!(
+                "  = {}: left as it is; it goes up in parts, whose names O2 Cloud keeps",
+                path.display()
+            );
+            continue;
+        }
+        out.found += 1;
+        if given.contains(path) {
+            crate::warn!(
+                "  ⚠ {}: O2 Cloud keeps it as {}, so it can't find it again; rename it yourself \
+                 to {} (what you give fix isn't renamed)",
+                path.display(),
+                stored,
+                steady
+            );
+            let mut entry = serde_json::json!({
+                "path": path.display().to_string(), "problem": "name", "stored_as": stored,
+                "rename_to": path.with_file_name(&steady).display().to_string(), "fixed": false,
+            });
+            if apply {
+                out.failed += 1;
+                entry["error"] = "a path given to fix isn't renamed".into();
+            }
+            out.results.push(entry);
+            continue;
+        }
+        let mut new_name = steady;
+        let mut is = None;
+        if !is_dir {
+            out.files.insert(path.clone());
+            if !new_name.is_empty() {
+                let named = path.with_file_name(&new_name);
+                if let Ok(Some(m)) = crate::filetype::mismatch_named(path, &named) {
+                    if let Some(n) = m.rename_to.file_name() {
+                        new_name = n.to_string_lossy().into_owned();
+                    }
+                    is = Some(m);
+                }
+            }
+        }
+        todo.push((path.clone(), *is_dir, new_name, is));
+    }
+    // Two given one name: neither.
+    let mut taken: HashMap<PathBuf, usize> = HashMap::new();
+    for (path, _, new_name, _) in &todo {
+        *taken.entry(path.with_file_name(new_name)).or_default() += 1;
+    }
+    // Files first, then folders from the deepest: a folder renamed first
+    // would leave the paths below it out of date.
+    todo.sort_by_key(|(p, is_dir, _, _)| (*is_dir, std::cmp::Reverse(p.components().count())));
+    for (path, is_dir, new_name, is) in todo {
+        let target = path.with_file_name(&new_name);
+        let stored = path
+            .file_name()
+            .and_then(|n| crate::util::o2_renamed(&n.to_string_lossy(), is_dir))
+            .unwrap_or_default();
+        let slash = if is_dir { "/" } else { "" };
+        let mut entry = serde_json::json!({
+            "path": path.display().to_string(),
+            "problem": "name",
+            "stored_as": stored,
+            "rename_to": if new_name.is_empty() {
+                serde_json::Value::Null
+            } else {
+                target.display().to_string().into()
+            },
+        });
+        if let Some(m) = &is {
+            entry["named_as"] = m.named_as.name().into();
+            entry["is"] = m.is.name().into();
+        }
+        let stem = new_name.rsplit_once('.').map_or(&*new_name, |(s, _)| s);
+        let refused = if new_name.trim().is_empty() {
+            Some("nothing would be left of its name".to_string())
+        } else if is_skipped_name(&new_name) {
+            Some(format!(
+                "{} is a hidden or system name, which upload-dir leaves out",
+                new_name
+            ))
+        } else if !is_dir && stem.trim().is_empty() {
+            Some("nothing would be left of its name before the extension".to_string())
+        } else if taken[&target] > 1 {
+            Some(format!("another one would be {} too", new_name))
+        } else if target.symlink_metadata().is_ok() {
+            // On a disk that ignores case, `a.jpg` also finds `A.JPG`.
+            Some(format!("{} is already there", new_name))
+        } else {
+            None
+        };
+        let also = is
+            .as_ref()
+            .map(|m| {
+                format!(
+                    " (and it's {}, not {})",
+                    m.is.described(),
+                    m.named_as.name()
+                )
+            })
+            .unwrap_or_default();
+        if new_name.is_empty() {
+            if apply {
+                out.failed += 1;
+                entry["error"] = "nothing would be left of its name".into();
+            }
+            crate::warn!(
+                "  ⚠ {}{}: O2 Cloud takes the quotes around a name off, and nothing is left of \
+                 this one, so it can't upload it; rename it yourself",
+                path.display(),
+                slash
+            );
+            entry["fixed"] = false.into();
+        } else if let Some(why) = refused {
+            if apply {
+                out.failed += 1;
+                entry["error"] = why.clone().into();
+            }
+            crate::warn!(
+                "  ⚠ {}{}: O2 Cloud keeps it as {}{}, so it can't find it again; it can't be \
+                 renamed to {}{}: {}; rename it yourself",
+                path.display(),
+                slash,
+                stored,
+                slash,
+                new_name,
+                slash,
+                why
+            );
+            entry["fixed"] = false.into();
+        } else if !apply {
+            crate::info!(
+                "  • {}{}: O2 Cloud keeps it as {}{}, so it can't find it again and sends it \
+                 each time{}; --apply renames it to {}{}",
+                path.display(),
+                slash,
+                stored,
+                slash,
+                also,
+                new_name,
+                slash
+            );
+            entry["fixed"] = false.into();
+        } else {
+            match std::fs::rename(&path, &target) {
+                Ok(()) => {
+                    out.renamed += 1;
+                    crate::info!(
+                        "  ✓ {}{} → {}{}{}",
+                        path.display(),
+                        slash,
+                        new_name,
+                        slash,
+                        also
+                    );
+                    entry["fixed"] = true.into();
+                }
+                Err(e) => {
+                    out.failed += 1;
+                    crate::warn!("  ⚠ {}: couldn't rename it: {}", path.display(), e);
+                    entry["fixed"] = false.into();
+                    entry["error"] = e.to_string().into();
+                }
+            }
+        }
+        out.results.push(entry);
+    }
+    out
+}
+
 /// Check the images in `paths` (files, or folders searched recursively):
 /// those whose extension doesn't match what they are (a WebP or HEIC photo
 /// named `.jpg`, a MOV video named `.mp4`, see `crate::filetype`), and
@@ -2194,27 +2465,42 @@ fn explain_rejection(err: O2Error, path: &Path) -> O2Error {
 /// second repaired: written next to the original and renamed over it,
 /// keeping its modification date.
 pub fn fix_jpeg(paths: &[PathBuf], apply: bool, json: bool) -> Result<(), O2Error> {
-    let mut files = Vec::new();
-    for path in paths {
-        if path.is_dir() {
-            let mut entries = Vec::new();
-            let mut skipped = 0;
-            walk_dir(path, &mut entries, &mut skipped)?;
-            files.extend(entries.into_iter().filter(|(_, d)| !d).map(|(p, _)| p));
-        } else if path.exists() {
-            files.push(path.clone());
-        } else {
-            return Err(O2Error::NotFound(format!("{}", path.display())));
+    let collect = || -> Result<Vec<(PathBuf, bool)>, O2Error> {
+        let mut all = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                let mut skipped = 0;
+                walk_dir(path, &mut all, &mut skipped)?;
+            } else if path.exists() {
+                all.push((path.clone(), false));
+            } else {
+                return Err(O2Error::NotFound(format!("{}", path.display())));
+            }
         }
+        // `fix a a/b`: each once (twice, a name would look taken by itself).
+        let mut seen = HashSet::new();
+        all.retain(|(p, _)| seen.insert(p.clone()));
+        Ok(all)
+    };
+    let mut entries = collect()?;
+    // First the names O2 Cloud changes; renamed, what they now are.
+    let names = fix_names(&entries, paths, apply);
+    if names.renamed > 0 {
+        entries = collect()?;
     }
+    let mut files: Vec<PathBuf> = entries
+        .into_iter()
+        .filter(|(p, d)| !d && (apply || !names.files.contains(p)))
+        .map(|(p, _)| p)
+        .collect();
     files.retain(|p| {
         p.extension()
             .is_some_and(|e| crate::filetype::Kind::of_extension(&e.to_string_lossy()).is_some())
     });
 
-    let (mut mislabelled, mut fixed, mut damaged, mut failed) = (0, 0, 0, 0);
+    let (mut mislabelled, mut fixed, mut damaged, mut failed) = (0, 0, 0, names.failed);
     let (mut wrong_extension, mut renamed) = (0, 0);
-    let mut results = Vec::new();
+    let mut results = names.results;
     for original in &files {
         // First its extension: what it says it is against what it is.
         let mut path = original.clone();
@@ -2357,7 +2643,22 @@ pub fn fix_jpeg(paths: &[PathBuf], apply: bool, json: bool) -> Result<(), O2Erro
     }
 
     crate::info!("Checked {} file(s).", files.len());
-    if wrong_extension == 0 && mislabelled == 0 && damaged == 0 {
+    if names.found > 0 && apply {
+        crate::info!(
+            "✓ Renamed {} of {} whose names O2 Cloud changes (the quotes around them, a final \
+             dot).",
+            names.renamed,
+            names.found
+        );
+    } else if names.found > 0 {
+        crate::info!(
+            "→ {} whose names O2 Cloud changes (the quotes around them, a final dot): it can't \
+             find them again, so upload-dir sends them each time and keeps a `name (1)` copy; \
+             run again with --apply to rename them (their contents and dates don't change).",
+            names.found
+        );
+    }
+    if wrong_extension == 0 && mislabelled == 0 && damaged == 0 && names.found == 0 {
         crate::info!(
             "✓ All of them are what their extension says, and none has a colour profile \
              O2 Cloud can't read."
@@ -2510,6 +2811,19 @@ pub async fn upload_file(
             name,
             REJECTED_IF_EMPTY.join(", .")
         )));
+    }
+    // A name O2 Cloud changes: never found again by it (in parts, the
+    // parts' names are kept as they are).
+    if size <= opts.part_size {
+        if let Some(stored) = crate::util::o2_renamed(&name, false) {
+            crate::warn!(
+                "  ⚠ {}: O2 Cloud keeps it as {}, so it won't find it again under its name and \
+                 each upload makes a new copy; rename it to {} first",
+                name,
+                stored,
+                crate::util::o2_steady_name(&name, false).unwrap_or_default()
+            );
+        }
     }
 
     let folder_id = match folder_id {
@@ -2897,6 +3211,7 @@ pub async fn upload_dir(
         }
     }
     let file_count = entries.iter().filter(|(_, is_dir)| !is_dir).count();
+    renamed_by_o2_warnings(local_dir, &entries, opts.part_size);
 
     // --delete: what the cloud folder has that the directory doesn't,
     // worked out before anything is uploaded, so a plan beyond the limit
@@ -2974,6 +3289,15 @@ pub async fn upload_dir(
                 }
             }
         }
+        (Some(_), Some(name)) if crate::util::o2_renamed(name, true).is_some() => {
+            return Err(O2Error::Invalid(format!(
+                "--delete: O2 Cloud would store {} as {}, so it would never find its copy; \
+                 rename the folder to {} first",
+                name,
+                crate::util::o2_renamed(name, true).unwrap_or_default(),
+                crate::util::o2_steady_name(name, true).unwrap_or_default()
+            )))
+        }
         (Some(_), Some(name)) if crate::util::o2_name(name) != name.as_str() => {
             return Err(O2Error::Invalid(format!(
                 "--delete: O2 Cloud would store {} without its emoji, so it could match \
@@ -3014,6 +3338,17 @@ pub async fn upload_dir(
     };
     for note in &plan.kept {
         crate::warn!("  ⚠ --delete: {}", note);
+    }
+    if !plan.kept_renamed.is_empty() {
+        crate::warn!(
+            "  ⚠ --delete: kept {} file(s) or folder(s) that are O2 Cloud's copy of a local one \
+             whose name it changes (the quotes around it, a final dot), as first uploaded: \
+             changes to them don't reach it until they're renamed; see -v",
+            plan.kept_renamed.len()
+        );
+        for path in &plan.kept_renamed {
+            crate::detail!("    kept: {}", path);
+        }
     }
     // Where the change log stands now: before deleting, what was added
     // since (from the web, another device) and isn't listed yet is known.
@@ -7553,6 +7888,7 @@ mod tests {
         let plan = mirror::Plan {
             deletions: (1..=3).map(file).collect(),
             kept: Vec::new(),
+            kept_renamed: Vec::new(),
             cloud_files: 4,
         };
         assert_eq!(mirror_limit(&plan, 1000, false, 20), None);
@@ -7841,12 +8177,186 @@ mod tests {
         ));
     }
 
+    // Names with quotes or a final dot can't be made on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn test_fix_names() {
+        let tmp = std::env::temp_dir().join(format!("o2-fix-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let top = tmp.join("backup");
+        let mk = |rel: &str, body: &[u8]| {
+            let p = top.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+        };
+        mk("\"q1.txt\"", b"a");
+        mk("q13.", b"b");
+        mk("s10...", b"c");
+        mk("\"d1\"/\"inner.txt\"", b"d");
+        mk("\"a.jpg\"", b"\x89PNG\r\n\x1a\nrest");
+        // Two would be b.txt; c.txt is taken; l.txt is a dangling link.
+        mk("'b.txt'", b"e");
+        mk("\"b.txt\"", b"f");
+        mk("\"c.txt\"", b"g");
+        mk("c.txt", b"h");
+        mk("\"l.txt\"", b"i");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tmp.join("nowhere"), top.join("l.txt")).unwrap();
+        // Empty, or hidden once renamed.
+        mk("\"\"", b"j");
+        mk("\".env\"", b"k");
+        mk("\"Thumbs.db\"", b"m");
+        mk("plain.txt", b"l");
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(top.join("\"q1.txt\""))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let walk = || {
+            let mut entries = Vec::new();
+            walk_dir(&top, &mut entries, &mut 0).unwrap();
+            entries
+        };
+        let given = vec![top.clone()];
+        let names = |dir: &Path| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        let before = names(&top);
+
+        // Listed: nothing renamed, what it would do said.
+        let listed = fix_names(&walk(), &given, false);
+        assert_eq!(names(&top), before);
+        assert_eq!((listed.renamed, listed.failed), (0, 0));
+        let fixed = |r: &NameFixes, fixed: bool| -> Vec<String> {
+            let mut v: Vec<String> = r
+                .results
+                .iter()
+                .filter(|e| e["fixed"] == fixed)
+                .map(|e| {
+                    let p = PathBuf::from(e["path"].as_str().unwrap());
+                    p.strip_prefix(&top).unwrap().to_string_lossy().into_owned()
+                })
+                .collect();
+            v.sort();
+            v
+        };
+
+        let applied = fix_names(&walk(), &given, true);
+        assert_eq!(listed.found, applied.found);
+        assert_eq!(
+            fixed(&applied, true),
+            vec![
+                "\"a.jpg\"",
+                "\"d1\"",
+                "\"d1\"/\"inner.txt\"",
+                "\"q1.txt\"",
+                "q13.",
+                "s10..."
+            ]
+        );
+        let mut refused = vec![
+            "\"\"",
+            "\".env\"",
+            "\"Thumbs.db\"",
+            "\"b.txt\"",
+            "\"c.txt\"",
+            "'b.txt'",
+        ];
+        if cfg!(unix) {
+            refused.push("\"l.txt\"");
+            refused.sort();
+        }
+        assert_eq!(fixed(&applied, false), refused);
+        assert_eq!(applied.failed, refused.len());
+        let mut want: Vec<&str> = vec![
+            "\"\"",
+            "\".env\"",
+            "\"Thumbs.db\"",
+            "\"b.txt\"",
+            "\"c.txt\"",
+            "\"l.txt\"",
+            "'b.txt'",
+            "a.png",
+            "c.txt",
+            "d1",
+            "plain.txt",
+            "q1.txt",
+            "q13",
+            "s10",
+        ];
+        if cfg!(unix) {
+            want.push("l.txt");
+        }
+        want.sort();
+        assert_eq!(names(&top), want);
+        // The one inside the renamed folder too, and dates kept.
+        assert_eq!(names(&top.join("d1")), vec!["inner.txt"]);
+        let a = applied
+            .results
+            .iter()
+            .find(|e| e["path"].as_str().unwrap().ends_with("\"a.jpg\""))
+            .unwrap();
+        assert_eq!(
+            (a["is"].as_str(), a["stored_as"].as_str()),
+            (Some("PNG"), Some("a.jpg"))
+        );
+        assert_eq!(
+            std::fs::metadata(top.join("q1.txt"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            old
+        );
+        // Done: nothing left to rename but what was refused.
+        let again = fix_names(&walk(), &given, true);
+        assert_eq!((again.renamed, again.found), (0, refused.len()));
+
+        // What it is given is only said.
+        let quoted = tmp.join("\"given.txt\"");
+        std::fs::write(&quoted, b"x").unwrap();
+        let r = fix_names(
+            &[(quoted.clone(), false)],
+            std::slice::from_ref(&quoted),
+            true,
+        );
+        assert_eq!((r.renamed, r.failed), (0, 1));
+        // Listed, it isn't a failure.
+        let r = fix_names(
+            &[(quoted.clone(), false)],
+            std::slice::from_ref(&quoted),
+            false,
+        );
+        assert_eq!((r.found, r.failed), (1, 0));
+
+        // A folder given twice, or inside another given: each name once.
+        let twice = tmp.join("twice");
+        std::fs::create_dir_all(twice.join("sub")).unwrap();
+        std::fs::write(twice.join("sub/\"t.txt\""), b"x").unwrap();
+        fix_jpeg(&[twice.clone(), twice.join("sub"), twice.clone()], true, false).unwrap();
+        assert!(twice.join("sub/t.txt").exists());
+        assert!(quoted.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn test_stored_name_warning() {
         assert_eq!(stored_name_warning("normal.txt"), None);
         assert_eq!(stored_name_warning("☃ nieve.txt"), None);
         let w = stored_name_warning("foto 😀.jpg").unwrap();
         assert!(w.contains("it is kept as foto .jpg"), "{w}");
+        // The whole name it is kept as, quotes off too; quotes alone are
+        // said before uploading, not here.
+        let w = stored_name_warning("\"foto 😀.jpg\"").unwrap();
+        assert!(w.contains("it is kept as foto .jpg"), "{w}");
+        assert_eq!(stored_name_warning("\"foto.jpg\""), None);
+        assert_eq!(stored_name_warning("foto."), None);
     }
 
     #[test]

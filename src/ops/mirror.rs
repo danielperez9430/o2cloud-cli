@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use super::{is_skipped_name, split_part_name};
 use crate::api::FolderEntry;
-use crate::util::o2_name;
+use crate::util::{o2_name, o2_renamed};
 
 /// How many files and folders `--delete` moves to the trash at most unless
 /// `--delete-max` says otherwise: more is likely a mistake (the wrong
@@ -53,6 +53,10 @@ pub struct Deletion {
 pub struct Plan {
     pub deletions: Vec<Deletion>,
     pub kept: Vec<String>,
+    /// Kept as O2 Cloud's copy of a local file or folder whose name it
+    /// changes (`"a.jpg"` is kept as `a.jpg`, see `o2_renamed`): their
+    /// paths, folders ending in `/`. Said in one line.
+    pub kept_renamed: Vec<String>,
     /// The files in the mirrored cloud folder, in all.
     pub cloud_files: usize,
 }
@@ -171,7 +175,20 @@ pub fn plan(
     // them, and can't be told from a stray copy.
     let mut clashes: Vec<String> = Vec::new();
     for (dir, d) in &local {
-        for names in d.files.values().chain(d.dirs.values()) {
+        // By the name O2 Cloud really keeps: `"a.jpg"` next to `a.jpg` (or
+        // `'a.jpg'`) is kept as `a (1).jpg` too.
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        for (names, is_dir) in [(&d.files, false), (&d.dirs, true)] {
+            let mut by_stored: HashMap<String, Vec<String>> = HashMap::new();
+            for (key, raw) in names {
+                for n in raw {
+                    let kept = o2_renamed(n, is_dir).unwrap_or_else(|| key.clone());
+                    by_stored.entry(kept).or_default().push(n.clone());
+                }
+            }
+            groups.extend(by_stored.into_values());
+        }
+        for names in &groups {
             if names.len() > 1 {
                 let mut shown: Vec<String> = names
                     .iter()
@@ -191,9 +208,10 @@ pub fn plan(
     if !clashes.is_empty() {
         clashes.sort();
         return Err(format!(
-            "O2 Cloud stores these names as one (it drops emoji and similar characters), \
-             so --delete can't tell their copies apart: {}. Rename them so they differ \
-             in more than emoji, then run again",
+            "O2 Cloud stores these names as one (it drops emoji and similar characters, \
+             and takes off the quotes around a name and a final dot), so --delete can't \
+             tell their copies apart: {}. Rename them so they differ in more than that, \
+             then run again",
             clashes.join("; ")
         ));
     }
@@ -221,6 +239,7 @@ pub fn plan(
     tree.visit(top, "", &mut plan);
     plan.deletions.sort_by(|a, b| a.path.cmp(&b.path));
     plan.kept.sort();
+    plan.kept_renamed.sort();
     Ok(plan)
 }
 
@@ -271,6 +290,16 @@ impl Tree<'_> {
         let empty = LocalDir::default();
         let here = self.local.get(rel).unwrap_or(&empty);
         let loose_here = here.loose_names();
+        // What O2 Cloud made of local names it changes: their copy, kept.
+        let renamed = |is_dir: bool| -> HashSet<String> {
+            let names = if is_dir { &here.dirs } else { &here.files };
+            names
+                .values()
+                .flatten()
+                .filter_map(|n| o2_renamed(n, is_dir))
+                .collect()
+        };
+        let (renamed_dirs, renamed_files) = (renamed(true), renamed(false));
         let real_dir = self.real.get(rel);
         // Kept although not local by name, or `None` to delete.
         let keep = |name: &str, path: &str| -> Option<Keep> {
@@ -334,6 +363,10 @@ impl Tree<'_> {
                 self.visit(sub.id, &path, plan);
                 continue;
             }
+            if renamed_dirs.contains(&sub.name) {
+                plan.kept_renamed.push(format!("{}/", path));
+                continue;
+            }
             match keep(&sub.name, &path) {
                 Some(Keep::Quietly) => {}
                 Some(Keep::Saying(why)) => plan.kept.push(why),
@@ -367,6 +400,10 @@ impl Tree<'_> {
                 continue;
             }
             let path = join(&file.name);
+            if renamed_files.contains(&file.name) {
+                plan.kept_renamed.push(path);
+                continue;
+            }
             match keep(&file.name, &path) {
                 Some(Keep::Quietly) => {}
                 Some(Keep::Saying(why)) => plan.kept.push(why),
@@ -705,5 +742,94 @@ mod tests {
         let folders = vec![folder(10, "ALBUM", 1), folder(11, "viaje", 10)];
         let err = plan(&local, &entries, &[], 10, &folders, &[]).unwrap_err();
         assert!(err.contains("viaje and viaje😀"), "{err}");
+    }
+
+    // Names with quotes or a final dot can't be made on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn test_names_o2_changes_are_kept() {
+        // #70: O2 Cloud keeps `"q1.txt"` as `q1.txt`, `q13.` as `q13` and
+        // a folder `"d1"` as `d1`; each run sent them again, as `(1)`
+        // copies, and --delete trashed the other copy.
+        let (local, entries) = local_tree(
+            "renamed",
+            &["\"q1.txt\"", "q13.", "\"d1\"/f.txt", "d2./g.txt", "x."],
+            &["\"d1\"", "d2."],
+        );
+        let folders = vec![
+            folder(1, "/", 0),
+            folder(10, "ALBUM", 1),
+            folder(11, "d1", 10),
+            folder(12, "d1 (1)", 10),
+            folder(13, "d2.", 10),
+            // A folder `x`: a local file `x.` doesn't stand for it.
+            folder(14, "x", 10),
+        ];
+        let files = vec![
+            file(100, 10, "q1.txt"),
+            file(101, 10, "q1 (1).txt"),
+            file(102, 10, "q13"),
+            file(103, 11, "f.txt"),
+            file(104, 11, "old.txt"),
+            file(105, 12, "f.txt"),
+            file(106, 13, "g.txt"),
+            // A file `d2`: a local folder `d2.` keeps its dot.
+            file(107, 10, "d2"),
+            file(108, 10, "x"),
+        ];
+        let p = plan(&local, &entries, &[], 10, &folders, &files).unwrap();
+        assert_eq!(
+            paths(&p),
+            vec![
+                ("d1 (1)", 1, 1),
+                ("d2", 1, 0),
+                ("q1 (1).txt", 1, 0),
+                ("x", 0, 1),
+            ]
+        );
+        // Kept whole: `d1/old.txt` too.
+        assert_eq!(p.kept_renamed, vec!["d1/", "q1.txt", "q13", "x"]);
+        assert!(p.kept.is_empty(), "{:?}", p.kept);
+
+        // Renamed locally (`o2cloud fix --apply`): nothing kept for it,
+        // and the copies go.
+        let (local, entries) = local_tree("renamed-fixed", &["q1.txt", "d1/f.txt"], &["d1"]);
+        let p = plan(&local, &entries, &[], 10, &folders[..4], &files[..6]).unwrap();
+        assert_eq!(
+            paths(&p),
+            vec![
+                ("d1 (1)", 1, 1),
+                ("d1/old.txt", 1, 0),
+                ("q1 (1).txt", 1, 0),
+                ("q13", 1, 0)
+            ]
+        );
+        assert!(p.kept_renamed.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_name_o2_changes_into_another_is_a_clash() {
+        // `"a.jpg"` next to `a.jpg`: O2 Cloud keeps the first as `a (1).jpg`,
+        // which can't be told from a stray copy.
+        let (local, entries) = local_tree("renamed-clash", &["\"a.jpg\"", "a.jpg", "b.txt"], &[]);
+        let folders = vec![folder(1, "/", 0), folder(10, "ALBUM", 1)];
+        let files = vec![file(100, 10, "a.jpg"), file(101, 10, "a (1).jpg")];
+        let err = plan(&local, &entries, &[], 10, &folders, &files).unwrap_err();
+        assert!(err.contains("\"a.jpg\" and a.jpg"), "{err}");
+        // Two that O2 Cloud changes into one, with no plain one; and a
+        // file `"a"` and `a.`.
+        let (local, entries) = local_tree(
+            "renamed-clash-2",
+            &["\"a.jpg\"", "'a.jpg'", "\"b\"", "b."],
+            &[],
+        );
+        let err = plan(&local, &entries, &[], 10, &folders, &files).unwrap_err();
+        assert!(err.contains("\"a.jpg\" and 'a.jpg'"), "{err}");
+        assert!(err.contains("\"b\" and b."), "{err}");
+        // Folders too.
+        let (local, entries) = local_tree("renamed-clash-dir", &["'d'/f", "d/g"], &["'d'", "d"]);
+        let err = plan(&local, &entries, &[], 10, &folders, &[]).unwrap_err();
+        assert!(err.contains("'d' and d"), "{err}");
     }
 }
