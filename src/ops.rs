@@ -8339,7 +8339,12 @@ mod tests {
         let twice = tmp.join("twice");
         std::fs::create_dir_all(twice.join("sub")).unwrap();
         std::fs::write(twice.join("sub/\"t.txt\""), b"x").unwrap();
-        fix_jpeg(&[twice.clone(), twice.join("sub"), twice.clone()], true, false).unwrap();
+        fix_jpeg(
+            &[twice.clone(), twice.join("sub"), twice.clone()],
+            true,
+            false,
+        )
+        .unwrap();
         assert!(twice.join("sub/t.txt").exists());
         assert!(quoted.exists());
         let _ = std::fs::remove_dir_all(&tmp);
