@@ -179,6 +179,183 @@ pub fn o2_name(name: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// `arg` as it can be pasted into a shell: as it is if it has nothing a
+/// shell would read, else in quotes (single on Unix, `'` itself as
+/// `'\''`; double on Windows, which can't have `"` in a path).
+pub fn shell_arg(arg: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "-_./~:@+,=%\\".contains(c);
+    if !arg.is_empty() && arg.chars().all(plain) {
+        arg.to_string()
+    } else if cfg!(windows) {
+        format!("\"{}\"", arg)
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod shell_arg_tests {
+    #[test]
+    fn test_shell_arg() {
+        use super::shell_arg;
+        assert_eq!(shell_arg("./fotos/2024"), "./fotos/2024");
+        if cfg!(unix) {
+            assert_eq!(shell_arg("My Photos"), "'My Photos'");
+            assert_eq!(shell_arg("\"backup\""), "'\"backup\"'");
+            assert_eq!(shell_arg("it's"), "'it'\\''s'");
+            assert_eq!(shell_arg("a$b"), "'a$b'");
+            assert_eq!(shell_arg(""), "''");
+        }
+    }
+}
+
+/// `name` without the quotes wrapping it, as O2 Cloud takes them off a
+/// name it stores: a pair of the same kind (`"…"` or `'…'`), as many as
+/// there are (`'"a"'` is `a`; `"a'` and `a"b` keep theirs). Checked live.
+fn unquoted(name: &str) -> &str {
+    let mut s = name;
+    while s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s = &s[1..s.len() - 1];
+    }
+    s
+}
+
+/// The name O2 Cloud stores for `name` when it changes more than the
+/// emoji `o2_name` drops, checked live: it takes off the quotes wrapping
+/// the name (`"a.jpg"` is kept as `a.jpg`), then drops the emoji, then, for
+/// a file, one final dot (`a.` is kept as `a`; a folder keeps it). `None`
+/// when it stores what `o2_name` says.
+///
+/// Only for warnings, `fix`, and keeping `--delete` off such a file's
+/// copy: names are still matched as `o2_name` makes them, so a rule of O2
+/// Cloud's not known here can't make two different names match.
+pub fn o2_renamed(name: &str, is_dir: bool) -> Option<String> {
+    let mut stored = o2_name(unquoted(name)).into_owned();
+    if !is_dir && stored.ends_with('.') {
+        stored.pop();
+    }
+    (stored != o2_name(name)).then_some(stored)
+}
+
+/// The name `fix` gives `name` so O2 Cloud stores it as it is: without the
+/// quotes wrapping it nor final dots on a file, keeping its emoji where it
+/// can (`o2_name` already deals with those). `None` if it needs none.
+pub fn o2_steady_name(name: &str, is_dir: bool) -> Option<String> {
+    o2_renamed(name, is_dir)?;
+    let mut steady = name.to_string();
+    // Quotes and dots, on the name as it is, until O2 Cloud has nothing
+    // to change; each round makes it shorter.
+    loop {
+        let mut next = unquoted(&steady).to_string();
+        if !is_dir && next.ends_with('.') {
+            next.pop();
+        }
+        if next == steady {
+            break;
+        }
+        steady = next;
+    }
+    // A final dot behind emoji (`a.😀`, stored as `a`): only the name as
+    // O2 Cloud stores it is steady.
+    while let Some(stored) = o2_renamed(&steady, is_dir) {
+        if stored == steady {
+            break;
+        }
+        steady = stored;
+    }
+    (steady != name).then_some(steady)
+}
+
+#[cfg(test)]
+mod o2_renamed_tests {
+    use super::{o2_renamed, o2_steady_name};
+
+    #[test]
+    fn test_o2_renamed() {
+        let file = |n: &str| o2_renamed(n, false);
+        let dir = |n: &str| o2_renamed(n, true);
+        // As seen live.
+        for (name, stored) in [
+            ("\"q1.txt\"", "q1.txt"),
+            ("'s11.txt'", "s11.txt"),
+            ("'\"t3\"'", "t3"),
+            ("\"'t4'\"", "t4"),
+            ("''t5''", "t5"),
+            ("\"\"s5.txt\"\"", "s5.txt"),
+            ("'''", "'"),
+            ("\"t1.\"", "t1"),
+            ("\"t2\".", "\"t2\""),
+            ("\"t8\".\"", "t8\""),
+            ("s8\".", "s8\""),
+            ("q13.", "q13"),
+            ("s10...", "s10.."),
+            ("s12. . .", "s12. . "),
+            ("u3.😀", "u3"),
+            ("\"u4😀.\"", "u4"),
+            ("😀u5.", "u5"),
+            ("\"s6. \"", "s6. "),
+            ("\"\"", ""),
+            ("''", ""),
+        ] {
+            assert_eq!(file(name).as_deref(), Some(stored), "{name}");
+        }
+        for same in [
+            "\"",
+            "\"t6'",
+            "a\"b.txt",
+            "r2\"\".txt",
+            "\"s1.txt",
+            "s2.txt\"",
+            " \"s9.txt\" ",
+            "t9.\"",
+            "q2'.txt",
+            "q3<a>.txt",
+            "foto.jpg",
+            // Emoji only: `o2_name` deals with them.
+            "a 😀.txt",
+            "😀",
+            // Wrapped once the emoji go, but O2 Cloud looks at the name as
+            // sent.
+            "😀\"u1.txt\"",
+            "\"u2.txt\"😀",
+        ] {
+            assert_eq!(file(same), None, "{same}");
+        }
+        // Folders: the quotes, not the dot.
+        assert_eq!(dir("\"d1\"").as_deref(), Some("d1"));
+        assert_eq!(dir("'e3'").as_deref(), Some("e3"));
+        assert_eq!(dir("\"e4.\"").as_deref(), Some("e4."));
+        assert_eq!(dir("d2."), None);
+        assert_eq!(dir("d3.."), None);
+        assert_eq!(dir("😀\"e1\""), None);
+    }
+
+    #[test]
+    fn test_o2_steady_name() {
+        let file = |n: &str| o2_steady_name(n, false);
+        assert_eq!(file("\"q1.txt\"").as_deref(), Some("q1.txt"));
+        assert_eq!(file("s10...").as_deref(), Some("s10"));
+        assert_eq!(file("\"t2\".").as_deref(), Some("t2"));
+        assert_eq!(file("'\"t3.\"'.").as_deref(), Some("t3"));
+        // Emoji stay, except a final dot behind them.
+        assert_eq!(file("\"a😀.txt\"").as_deref(), Some("a😀.txt"));
+        assert_eq!(file("u3.😀").as_deref(), Some("u3"));
+        assert_eq!(file("\"'a😀.'\".").as_deref(), Some("a😀"));
+        assert_eq!(file("\"\"").as_deref(), Some(""));
+        assert_eq!(file("a 😀.txt"), None);
+        assert_eq!(file("foto.jpg"), None);
+        assert_eq!(o2_steady_name("\"d.\"", true).as_deref(), Some("d."));
+        assert_eq!(o2_steady_name("d..", true), None);
+        // Whatever it gives is stored as it is.
+        for n in ["\"q1.txt\"", "s10...", "'\"t3.\"'.", "u3.😀", "\"x😀.\"."] {
+            let steady = file(n).unwrap();
+            assert_eq!(o2_renamed(&steady, false), None, "{n} → {steady}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod o2_name_tests {
     use super::o2_name;

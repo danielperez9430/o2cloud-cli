@@ -78,6 +78,17 @@ pub fn file_name_problem(name: &str) -> Option<String> {
                 .to_string(),
         );
     }
+    // The quotes wrapping it, or a final dot, taken off: nothing left.
+    if let Some(stored) = crate::util::o2_renamed(name, false) {
+        let stem = stored.rsplit_once('.').map_or(&*stored, |(stem, _)| stem);
+        if stem.trim().is_empty() {
+            return Some(
+                "O2 Cloud takes the quotes around a name and a final dot off it, and nothing \
+                 would be left of this one before its extension: rename it first"
+                    .to_string(),
+            );
+        }
+    }
     (name.len() > MAX_FILE_NAME_BYTES).then(|| {
         format!(
             "the name is {} bytes long; O2 Cloud takes file names of up to {} bytes \
@@ -96,6 +107,13 @@ pub fn folder_name_problem(name: &str) -> Option<String> {
         return Some(
             "O2 Cloud drops emoji and similar characters from names, and this one has \
              nothing else: rename it first"
+                .to_string(),
+        );
+    }
+    if crate::util::o2_renamed(name, true).is_some_and(|s| s.trim().is_empty()) {
+        return Some(
+            "O2 Cloud takes the quotes around a name off it, and this one has nothing else: \
+             rename it first"
                 .to_string(),
         );
     }
@@ -3620,6 +3638,18 @@ mod tests {
         assert!(folder_name_problem("😀🎉 ").is_some());
         assert_eq!(folder_name_problem("Viaje 😀"), None);
         assert_eq!(folder_name_problem("☃"), None);
+        // Quotes O2 Cloud takes off, with nothing inside (checked live:
+        // a file named `""` fails to upload).
+        assert!(folder_name_problem("\"\"").is_some());
+        assert!(folder_name_problem("'' ").is_none());
+        assert_eq!(folder_name_problem("\"d1\""), None);
+        assert!(file_name_problem("\"\"").is_some());
+        assert!(file_name_problem("''").is_some());
+        assert!(file_name_problem("\".jpg\"").is_some());
+        assert!(file_name_problem("\".\"").is_some());
+        assert_eq!(file_name_problem("\"a.jpg\""), None);
+        assert_eq!(file_name_problem("a."), None);
+        assert_eq!(file_name_problem("\""), None);
     }
 
     #[test]

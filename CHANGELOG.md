@@ -2,6 +2,35 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.6.2] — 2026-11-30
+
+### Fixed
+- Files and folders whose names O2 Cloud changes in more than emoji were
+  sent again by every `upload-dir`, with a `name (1)` copy each time (a
+  whole new folder, for a folder), and `--delete` then trashed one of the
+  copies (#70). O2 Cloud takes off the quotes wrapping a name (`"a.jpg"`
+  and `'a.jpg'` are kept as `a.jpg`, a folder `"fotos"` as `fotos`) and
+  one final dot of a file name (`a.` is kept as `a`), checked live.
+  - `upload-dir` and `upload` now say which names those are and what O2
+    Cloud keeps them as, with the command to fix them.
+  - `--delete` keeps O2 Cloud's copy of such a file or folder (not its
+    `(1)` copies), and refuses to mirror a directory whose own name has
+    quotes around it. `"a.jpg"` next to `a.jpg` (or `'a.jpg'`) stops the
+    deletions, as for emoji.
+  - `fix` lists them too, and `fix --apply` renames them to the name O2
+    Cloud keeps (and to the right extension, if it was wrong), keeping
+    their dates; it refuses a name that is taken, that two would get, or
+    that would be hidden or empty, and only reports the paths given to it
+    and files big enough to go up in parts (whose parts keep their
+    names). After that, `upload-dir --update --delete` finds them and
+    trashes the `(1)` copies.
+  - A name O2 Cloud would leave empty (`""`) is refused before uploading.
+- Names are still compared as before, so nothing that matched stops
+  matching.
+
+### Changed
+- Dependencies updated (clap, wry, sha2, zip).
+
 ## [1.6.1] — 2026-11-29
 
 Fixes from a second review of 1.6.0.

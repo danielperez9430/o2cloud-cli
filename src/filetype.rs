@@ -293,7 +293,13 @@ pub struct Mismatch {
 /// kinds, or its contents aren't a kind told apart (empty, damaged,
 /// unknown: left alone).
 pub fn mismatch(path: &Path) -> std::io::Result<Option<Mismatch>> {
-    let Some(named_as) = path
+    mismatch_named(path, path)
+}
+
+/// As `mismatch`, for the file at `path` were it named `named` (the name
+/// `fix` is about to give it): its `rename_to` is `named`'s.
+pub fn mismatch_named(path: &Path, named: &Path) -> std::io::Result<Option<Mismatch>> {
+    let Some(named_as) = named
         .extension()
         .and_then(|e| Kind::of_extension(&e.to_string_lossy()))
     else {
@@ -303,7 +309,7 @@ pub fn mismatch(path: &Path) -> std::io::Result<Option<Mismatch>> {
     std::fs::File::open(path)?
         .take(HEAD as u64)
         .read_to_end(&mut head)?;
-    Ok(mismatch_of(path, named_as, &head))
+    Ok(mismatch_of(named, named_as, &head))
 }
 
 fn mismatch_of(path: &Path, named_as: Kind, head: &[u8]) -> Option<Mismatch> {
