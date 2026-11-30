@@ -2,6 +2,16 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.6.4] — 2026-11-30
+
+### Changed
+- The warnings about names O2 Cloud changes (the quotes around them, a
+  final dot), about the copies `--delete` keeps for them, and about files
+  there more than once under their name now list each file, as the one
+  about emoji does, followed by a line on what to do. They said only how
+  many, listing them with `-v`, where they were lost among a line for
+  every file (#70).
+
 ## [1.6.3] — 2026-11-30
 
 ### Added

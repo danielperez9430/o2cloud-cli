@@ -1776,17 +1776,22 @@ fn renamed_by_o2_warnings(local_dir: &Path, entries: &[(PathBuf, bool)], part_si
             files.push((shown, stored));
         }
     }
+    // Each, as emoji are (#70), then what to do.
+    for (shown, stored) in &files {
+        crate::warn!(
+            "  ⚠ {}: O2 Cloud keeps it as {}, so it isn't found again",
+            shown,
+            stored
+        );
+    }
     if !files.is_empty() {
         crate::warn!(
             "  ⚠ {} file(s) have names O2 Cloud changes (the quotes around them, a final dot), \
              so each run sends them again and O2 Cloud keeps another copy; rename them with \
-             `o2cloud fix --apply {}` (-v lists them)",
+             `o2cloud fix --apply {}`",
             files.len(),
             crate::util::shell_arg(&local_dir.display().to_string())
         );
-        for (shown, stored) in &files {
-            crate::detail!("    {} (kept as {})", shown, stored);
-        }
     }
 }
 
@@ -2017,9 +2022,12 @@ async fn upload_local_file(
             .into_iter()
             .filter(|id| !uploaded.trashed.contains(id))
             .collect();
-        if !uploaded.duplicates.is_empty() {
-            crate::detail!(
-                "  = {} is there {} times, all alike (extra copies: {})",
+        // Left without --delete (with it, `trash_extra_file_copies` says
+        // why they were left).
+        if !uploaded.duplicates.is_empty() && !opts.trash_duplicates {
+            crate::warn!(
+                "  ⚠ {}: it's in the folder {} times under that name, all alike; \
+                 `o2cloud rm <id>` moves the extra copies to the trash (ids: {})",
                 name,
                 uploaded.duplicates.len() + 1,
                 uploaded
@@ -3260,19 +3268,8 @@ pub async fn upload_file(
         if !uploaded.trashed.is_empty() {
             out["duplicates_trashed"] = uploaded.trashed.clone().into();
         }
+        // Said as found (`upload_local_file`).
         if !uploaded.duplicates.is_empty() {
-            crate::warn!(
-                "  ⚠ {}: it's in the folder {} times under that name, all alike; move the extra \
-                 copies to the trash with `o2cloud rm <id>` (ids: {})",
-                name,
-                uploaded.duplicates.len() + 1,
-                uploaded
-                    .duplicates
-                    .iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
             out["duplicates"] = uploaded.duplicates.clone().into();
         }
         if let Some(old) = replaced {
@@ -3575,16 +3572,18 @@ pub async fn upload_dir(
     for note in &plan.kept {
         crate::warn!("  ⚠ --delete: {}", note);
     }
+    for path in &plan.kept_renamed {
+        crate::warn!(
+            "  ⚠ --delete: {}: kept, O2 Cloud's copy of a local one whose name it changes",
+            path
+        );
+    }
     if !plan.kept_renamed.is_empty() {
         crate::warn!(
-            "  ⚠ --delete: kept {} file(s) or folder(s) that are O2 Cloud's copy of a local one \
-             whose name it changes (the quotes around it, a final dot), as first uploaded: \
-             changes to them don't reach it until they're renamed; see -v",
+            "  ⚠ --delete: those {} are kept as first uploaded: changes to the local ones don't \
+             reach them until they're renamed (`o2cloud fix --apply`)",
             plan.kept_renamed.len()
         );
-        for path in &plan.kept_renamed {
-            crate::detail!("    kept: {}", path);
-        }
     }
     // Where the change log stands now: before deleting, what was added
     // since (from the web, another device) and isn't listed yet is known.
@@ -4405,7 +4404,7 @@ pub async fn upload_dir(
     if duplicated > 0 && !opts.trash_duplicates {
         crate::warn!(
             "  ⚠ {} file(s) are in the cloud folder more than once under their name, all alike \
-             (two uploads at the same time can do that); {} (-v or --json lists them)",
+             (two uploads at the same time can do that, see above); {}",
             duplicated,
             if mirror.is_some() {
                 "--delete was held back, so they were left: move the extra copies to the trash \
