@@ -1977,12 +1977,29 @@ async fn upload_local_file(
         // Metadata and contents in one request, streamed from disk
         let started = tokio::time::Instant::now();
         let outcome = match client.upload_file(&meta, path, *offset, auth).await {
-            Ok(crate::api::UploadEnd::Stored(id)) => Ok(id),
+            Ok(crate::api::UploadEnd::Stored(id)) => {
+                ran_stored(id);
+                Ok(id)
+            }
             // Sent whole, but not answered: it may be stored all the same.
             Ok(crate::api::UploadEnd::Unanswered(e)) => {
+                // Never one there before (of the name, or the server's
+                // `name (1)` of it), one being replaced, nor one this run
+                // stored for another file.
                 let mut not_these: HashSet<u64> = opts.not_these.iter().copied().collect();
                 not_these.extend(done.iter().copied());
                 not_these.extend(uploaded.ids.iter().copied());
+                not_these.extend(ran_stored_ids());
+                let existing_named = |n: &str| {
+                    existing
+                        .get(&(folder_id, n.to_string()))
+                        .into_iter()
+                        .flatten()
+                        .map(|(_, id)| *id)
+                        .collect::<Vec<u64>>()
+                };
+                not_these.extend(existing_named(piece_name));
+                not_these.extend(existing_named(&duplicate_name(piece_name)));
                 let want = LandedWant {
                     folder: folder_id,
                     name: o2_name(piece_name).into_owned(),
@@ -1992,9 +2009,14 @@ async fn upload_local_file(
                     sent_ms: mtime_ms(sent_time),
                     not_these,
                 };
-                match await_landed(client, auth, &want, started, &e).await? {
-                    Some(id) => Ok(id),
-                    None => Err(e),
+                // A lost session goes on as the error (with what is up).
+                match await_landed(client, auth, &want, started, &e).await {
+                    Ok(Some(id)) => {
+                        ran_stored(id);
+                        Ok(id)
+                    }
+                    Ok(None) => Err(e),
+                    Err(lost) => Err(lost),
                 }
             }
             Err(e) => Err(e),
@@ -2125,34 +2147,63 @@ fn is_numbered_copy(candidate: &str, name: &str) -> bool {
 /// `since_ms` (server time), with its name, size and the date it was sent
 /// with; the oldest if several. Both dates must be there to tell.
 fn landed(items: &[crate::api::MediaItem], want: &LandedWant, since_ms: u64) -> Option<u64> {
-    items
+    let fits: Vec<&crate::api::MediaItem> = items
         .iter()
         .filter(|m| !want.not_these.contains(&m.id))
         .filter(|m| m.folderid == Some(want.folder) && m.size == Some(want.size))
-        .filter(|m| {
-            m.name.as_deref().is_some_and(|n| {
-                n == want.name || (want.renamed_too && is_numbered_copy(n, &want.name))
-            })
-        })
         .filter(|m| {
             m.modificationdate
                 .is_some_and(|d| d.abs_diff(want.sent_ms) <= MODIFY_WINDOW_MS)
         })
         .filter(|m| m.date.is_some_and(|d| d >= since_ms))
-        .map(|m| m.id)
-        .min()
+        .collect();
+    // Its very name first; the server's `name (n)` only where it renames.
+    let named = |exact: bool| {
+        fits.iter()
+            .filter(|m| {
+                m.name.as_deref().is_some_and(|n| {
+                    if exact {
+                        n == want.name
+                    } else {
+                        want.renamed_too && is_numbered_copy(n, &want.name)
+                    }
+                })
+            })
+            .map(|m| m.id)
+            .min()
+    };
+    named(true).or_else(|| named(false))
+}
+
+/// The IDs uploads of this run stored (or found after no answer): never
+/// taken for another unanswered upload.
+static RAN_STORED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+fn ran_stored(id: u64) {
+    RAN_STORED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(id);
+}
+
+fn ran_stored_ids() -> Vec<u64> {
+    RAN_STORED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// How long to wait for an unanswered upload of `size` bytes to show up:
 /// 2 min, and 4 more per GB (O2 Cloud listed a 4 GB part over 10 min
 /// after a `504`), up to 20 min. `O2CLOUD_LANDED_WAIT` (seconds) sets it.
 fn landed_patience(size: u64) -> std::time::Duration {
-    if let Some(secs) = std::env::var("O2CLOUD_LANDED_WAIT")
+    match std::env::var("O2CLOUD_LANDED_WAIT")
         .ok()
         .and_then(|v| v.parse().ok())
     {
-        return std::time::Duration::from_secs(secs);
+        Some(secs) => std::time::Duration::from_secs(secs),
+        None => patience_for(size),
     }
+}
+
+fn patience_for(size: u64) -> std::time::Duration {
     let gb = size as f64 / 1e9;
     std::time::Duration::from_secs((120.0 + 240.0 * gb).min(1200.0) as u64)
 }
@@ -2201,7 +2252,9 @@ async fn await_landed(
     why: &O2Error,
 ) -> Result<Option<u64>, O2Error> {
     use std::sync::atomic::Ordering;
-    let misses = LANDED_MISSES.load(Ordering::Relaxed);
+    // A slot of the cap taken now (given back if found), so waits running
+    // side by side (`-j`) can't all go past it.
+    let misses = LANDED_MISSES.fetch_add(1, Ordering::Relaxed);
     if misses >= LANDED_MAX_MISSES {
         crate::log::info(
             "upload",
@@ -2212,12 +2265,20 @@ async fn await_landed(
     }
     // Uploaded since this piece started, in the server's time (one
     // request, only here): the local clock may be off.
-    let since_ms = match client.change_cursor(auth).await {
-        Ok(now) => now.saturating_sub(started.elapsed().as_millis() as u64 + 5_000),
-        Err(e @ (O2Error::SessionExpired | O2Error::NotLoggedIn)) => return Err(e),
-        Err(_) => (mtime_ms(std::time::SystemTime::now()))
-            .saturating_sub(started.elapsed().as_millis() as u64 + 300_000),
+    let server_since = || async {
+        let now = client.change_cursor(auth).await?;
+        Ok::<u64, O2Error>(now.saturating_sub(started.elapsed().as_millis() as u64 + 5_000))
     };
+    let first = match server_since().await {
+        Ok(ms) => Some(ms),
+        Err(e @ (O2Error::SessionExpired | O2Error::NotLoggedIn)) => {
+            LANDED_MISSES.fetch_sub(1, Ordering::Relaxed);
+            return Err(e);
+        }
+        // Asked again with each look.
+        Err(_) => None,
+    };
+    let since = std::sync::Mutex::new(first);
     let patience = landed_patience(want.size);
     crate::info!(
         "  … O2 Cloud didn't answer for {} ({}), but it may have stored it: \
@@ -2233,12 +2294,29 @@ async fn await_landed(
         }),
     );
     let found = poll_landed(patience, || async {
+        let known = *since.lock().unwrap_or_else(|e| e.into_inner());
+        let since_ms = match known {
+            Some(ms) => ms,
+            None => {
+                let ms = server_since().await?;
+                *since.lock().unwrap_or_else(|e| e.into_inner()) = Some(ms);
+                ms
+            }
+        };
         let items = client.get_folder_media(want.folder, auth).await?;
         Ok(landed(&items, want, since_ms))
     })
-    .await?;
+    .await;
+    let found = match found {
+        Ok(found) => found,
+        Err(e) => {
+            LANDED_MISSES.fetch_sub(1, Ordering::Relaxed);
+            return Err(e);
+        }
+    };
     match found {
         Some(id) => {
+            LANDED_MISSES.fetch_sub(1, Ordering::Relaxed);
             crate::info!("  ✓ {} showed up (id: {})", want.name, id);
             crate::log::info(
                 "upload",
@@ -2247,7 +2325,6 @@ async fn await_landed(
             );
         }
         None => {
-            LANDED_MISSES.fetch_add(1, Ordering::Relaxed);
             crate::warn!(
                 "  ⚠ {} didn't show up in {} min. O2 Cloud may still be storing it: wait a \
                  while before running the command again, or it may be sent twice (the extra \
@@ -7627,11 +7704,23 @@ mod tests {
             ),
             Some(30)
         );
+        // Its very name before a numbered copy, even an older one.
+        assert_eq!(
+            landed(
+                &[
+                    media(30, "a (1).jpg", 7, 100, 50_000, 2_000),
+                    media(31, "a.jpg", 7, 100, 50_000, 2_000)
+                ],
+                &renamed,
+                since
+            ),
+            Some(31)
+        );
     }
 
     #[test]
     fn test_landed_patience() {
-        let p = |b: u64| landed_patience(b).as_secs();
+        let p = |b: u64| patience_for(b).as_secs();
         assert_eq!(p(0), 120);
         assert_eq!(p(1_000_000_000), 360);
         assert_eq!(p(4_000_000_000), 1080);
