@@ -2415,6 +2415,42 @@ impl O2Client {
         Ok(listing)
     }
 
+    /// How many folders the trash lists, counted until there are `enough`
+    /// (or the folders end: O2 Cloud lists them before the files, so the
+    /// first page with a file ends them). At most the real count, which
+    /// also has what is inside them.
+    pub async fn trash_folders_at_least(
+        &self,
+        enough: usize,
+        auth: &AuthConfig,
+    ) -> Result<usize, O2Error> {
+        let mut folders = HashSet::new();
+        let mut seen_cursors = HashSet::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..TRASH_MAX_PAGES {
+            let body = trash_page_body(cursor.as_deref());
+            let raw = self
+                .trash_post("media/trash", "get", Some(&body), "List the trash", auth)
+                .await?;
+            let (items, next) = parse_trash_page(&raw)?;
+            let mut files = false;
+            for item in items {
+                match item.kind {
+                    TrashKind::Folder => {
+                        folders.insert(item.id);
+                    }
+                    _ => files = true,
+                }
+            }
+            match next {
+                _ if files || folders.len() >= enough => break,
+                Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+                _ => break,
+            }
+        }
+        Ok(folders.len())
+    }
+
     /// Bring files back from the trash to their folders, all in one
     /// request (O2 Cloud restores none if one isn't in the trash).
     ///
