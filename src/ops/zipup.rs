@@ -850,6 +850,8 @@ mod tests {
         std::fs::write(fresh.join("zip.json"), b"{}").unwrap();
         let held = mk("d", &["zip.json"]);
         let lock = lock_slot(&held).unwrap().unwrap();
+        // Held: another try says so, without an error.
+        assert!(lock_slot(&held).unwrap().is_none());
         expire(&store);
         assert!(!kept_old.exists() && !cut_old.exists());
         assert!(fresh.exists() && held.exists());
