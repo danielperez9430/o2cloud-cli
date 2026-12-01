@@ -9,6 +9,9 @@
 //!   for an upload sent whole in this run, its `sha256`.
 //! - `retry`: the server was busy or failing and the request goes again.
 //! - `summary`: the counts at the end.
+//! - `zipping` (`upload-zip`): `files`, `bytes`, when it starts zipping;
+//!   `zipped`: `path`, `size`, when the zip is made; `zip_kept`: `path`,
+//!   `size`, when the upload failed and the zip stays for the next run.
 //! - `error`: the error a run ended with, as in `--json` (then the exit
 //!   code says what kind).
 //!
