@@ -126,6 +126,11 @@ pub fn folder_name_problem(name: &str) -> Option<String> {
     })
 }
 
+/// The most folders an account can have, the root aside (measured: the
+/// 10,001st, root included, is refused with `FOL-1035`). Folders in the
+/// trash count until they're deleted for good.
+pub const MAX_FOLDERS: usize = 10_000;
+
 /// What a folder or rename error means, for the codes that don't say.
 fn limit_hint(err: &str) -> String {
     if err.contains("FOL-1015") {
@@ -139,10 +144,12 @@ fn limit_hint(err: &str) -> String {
             MAX_FILE_NAME_BYTES
         )
     } else if err.contains("FOL-1035") {
-        " — the account has as many folders as O2 Cloud allows (about 10,000), \
-         counting those in the trash until they're deleted for good: \
-         `o2cloud trash` lists them, `o2cloud trash empty` or `o2cloud trash rm <id>` frees them"
-            .into()
+        format!(
+            " — the account has as many folders as O2 Cloud allows ({}), \
+             counting those in the trash until they're deleted for good: \
+             `o2cloud trash` lists them, `o2cloud trash empty` or `o2cloud trash rm <id>` frees them",
+            MAX_FOLDERS
+        )
     } else if err.contains("FOL-1036") {
         " — too many items for one folder move or delete (O2 Cloud's limit is about 1,000; \
          `o2cloud quota --json` shows it): do it in smaller parts"
@@ -4064,7 +4071,7 @@ mod tests {
     #[test]
     fn test_folder_limit_hints() {
         let h = limit_hint("Maximum folder count reached for user (FOL-1035)");
-        assert!(h.contains("trash") && h.contains("10,000"), "{h}");
+        assert!(h.contains("trash") && h.contains("10000"), "{h}");
         assert!(limit_hint("(FOL-1036)").contains("1,000"));
         assert_eq!(limit_hint("(FOL-1000)"), "");
     }

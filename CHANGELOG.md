@@ -2,6 +2,27 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.7.1] — 2026-12-01
+
+### Added
+- `upload-dir` counts the folders an upload needs before it starts: an
+  account can have 10,000 folders (measured; the root aside), counting
+  those in the trash, and one that needs more would stop at the
+  10,000th (`FOL-1035`) with part of it done. It now doesn't start,
+  saying how many it needs and how many there are; `--dry-run` warns
+  (discussion #76: a backup with 34,803 folders passed a dry run). The
+  `--json-lines` dry-run summary has `new_folders`. The `FOL-1035` hint
+  gives the exact limit.
+
+### Fixed
+- `trash empty` could leave some of what was in the trash (seen with an
+  89 GB trash: 66 big parts stayed) and still exit 0, saying only how many
+  were left (#79). What O2 Cloud's empty leaves of what was there before
+  is now deleted for good one by one, as `trash rm` does (checked first
+  not to be in use), and anything still there is listed, with exit 6
+  (`--json`: `purged` and `not_deleted`). What was moved to the trash
+  meanwhile is left, as before.
+
 ## [1.7.0] — 2026-12-01
 
 ### Added

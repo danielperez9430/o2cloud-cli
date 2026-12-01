@@ -825,15 +825,52 @@ pub async fn empty(
     );
     client.empty_trash(auth).await?;
 
-    let (after, space) = tokio::join!(client.trash_items(auth), client.storage_space(auth));
-    let left = after.as_ref().ok().map(|l| l.items.len());
+    // O2 Cloud's empty can leave some of what was there (seen: big parts,
+    // after a large empty): those go one by one, as `trash rm` would.
+    // Anything moved there meanwhile is left.
+    let mut after = client.trash_items(auth).await;
+    let mut purged = 0;
+    let mut purge_error = None;
+    if let Ok(l) = &after {
+        let stayed = left_from_before(&listing, l);
+        if !stayed.is_empty() {
+            crate::log::info(
+                "trash",
+                "left after empty",
+                serde_json::json!({ "items": stayed.len() }),
+            );
+            match purge_left(client, auth, &stayed).await {
+                Ok(()) => purged = stayed.len(),
+                Err(O2Error::SessionExpired) => return Err(O2Error::SessionExpired),
+                Err(e) => purge_error = Some(e),
+            }
+            after = client.trash_items(auth).await;
+        }
+    }
+
+    let space = client.storage_space(auth).await;
     let after_size = space.ok().map(|s| s.softdeleted);
     let freed = match (before, after_size) {
         (Some(b), Some(a)) => Some(b.saturating_sub(a)),
         _ => None,
     };
     let verified = after.as_ref().is_ok_and(|l| !l.truncated);
+    let (stayed, new_since) = match &after {
+        Ok(l) => {
+            let stayed = left_from_before(&listing, l);
+            let new_since = l.items.len() - stayed.len();
+            (Some(stayed), Some(new_since))
+        }
+        Err(_) => (None, None),
+    };
+    let left = after.as_ref().ok().map(|l| l.items.len());
     if json {
+        let stayed_json: Vec<serde_json::Value> = stayed
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(entry)
+            .collect();
         print_json(&serde_json::json!({
             "emptied": true,
             // What the trash listed before: anything moved there meanwhile
@@ -843,6 +880,10 @@ pub async fn empty(
             "freed": freed,
             "trash_size": after_size,
             "left": left,
+            // Of what was there, what O2 Cloud's empty left and was then
+            // deleted one by one, and what is still there.
+            "purged": purged,
+            "not_deleted": stayed_json,
             "verified": verified,
             "aborted": false,
         }));
@@ -851,13 +892,81 @@ pub async fn empty(
             Some(bytes) => println!("✓ Emptied the trash: {} freed", format_size(bytes)),
             None => println!("✓ Emptied the trash"),
         }
-        match left {
-            Some(n) if n > 0 => crate::warn!(
-                "  ⚠ {} item(s) are in the trash again (moved there meanwhile?)",
+        if purged > 0 {
+            crate::warn!(
+                "  ⚠ O2 Cloud's empty left {} item(s); they were deleted for good one by one",
+                purged
+            );
+        }
+        if let Some(e) = &purge_error {
+            crate::warn!(
+                "  ⚠ O2 Cloud's empty left some items, and deleting them failed: {}",
+                crate::redact::text(&e.to_string())
+            );
+        }
+        match (&stayed, new_since) {
+            (Some(s), _) if !s.is_empty() => {
+                for item in s {
+                    crate::warn!("  ⚠ still in the trash: {} ({})", shown_name(item), item.id);
+                }
+            }
+            (_, Some(n)) if n > 0 => crate::warn!(
+                "  ⚠ {} item(s) were moved to the trash meanwhile; they're still there",
                 n
             ),
-            Some(_) => {}
-            None => crate::warn!("  ⚠ The trash couldn't be listed afterwards to check it"),
+            (None, _) => crate::warn!("  ⚠ The trash couldn't be listed afterwards to check it"),
+            _ => {}
+        }
+    }
+    match stayed {
+        Some(s) if !s.is_empty() => Err(O2Error::Partial(format!(
+            "{} item(s) are still in the trash after emptying it; \
+             `o2cloud trash` lists them",
+            s.len()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// What `after` still lists of what `before` did: the same item, moved
+/// there at the same time (one moved there again since is new).
+fn left_from_before(before: &TrashListing, after: &TrashListing) -> Vec<TrashItem> {
+    let was: HashSet<(&TrashKind, u64, Option<u64>)> = before
+        .items
+        .iter()
+        .map(|i| (&i.kind, i.id, i.deleted_ms))
+        .collect();
+    after
+        .items
+        .iter()
+        .filter(|i| was.contains(&(&i.kind, i.id, i.deleted_ms)))
+        .cloned()
+        .collect()
+}
+
+/// Delete for good `items`, listed in the trash just now, unless any is
+/// in use (then nothing).
+async fn purge_left(
+    client: &O2Client,
+    auth: &AuthConfig,
+    items: &[TrashItem],
+) -> Result<(), O2Error> {
+    // An unknown kind can't be sent; it stays, and is reported.
+    let refs: Vec<&TrashItem> = items
+        .iter()
+        .filter(|i| i.kind == TrashKind::Folder || i.kind == TrashKind::File)
+        .collect();
+    let live = in_use(client, auth, &refs).await?;
+    if !live.is_empty() {
+        return Err(O2Error::Invalid(
+            "some are in use again (restored meanwhile?), so none was deleted".into(),
+        ));
+    }
+    let (folders, files): (Vec<&TrashItem>, Vec<&TrashItem>) =
+        refs.into_iter().partition(|i| i.kind == TrashKind::Folder);
+    for group in [&files, &folders] {
+        for chunk in group.chunks(TRASH_CHUNK) {
+            client.purge_trashed(chunk, auth).await?;
         }
     }
     Ok(())
@@ -1066,6 +1175,31 @@ mod tests {
             describe(&[item(2, TrashKind::File)]),
             "0 folder(s) and 1 file(s) (10 B in the files)"
         );
+    }
+
+    #[test]
+    fn test_left_from_before() {
+        let before = listing(vec![
+            item(1, TrashKind::File),
+            item(2, TrashKind::Folder),
+            item(3, TrashKind::File),
+        ]);
+        let mut again = item(3, TrashKind::File);
+        again.deleted_ms = Some(9_000); // restored and trashed again since
+        let after = listing(vec![
+            item(1, TrashKind::File),
+            item(2, TrashKind::File), // another kind: not it
+            again,
+            item(4, TrashKind::Folder), // new
+        ]);
+        let left = left_from_before(&before, &after);
+        assert_eq!(
+            left.iter()
+                .map(|i| (i.id, i.kind.clone()))
+                .collect::<Vec<_>>(),
+            vec![(1, TrashKind::File)]
+        );
+        assert!(left_from_before(&before, &listing(vec![])).is_empty());
     }
 
     #[test]
