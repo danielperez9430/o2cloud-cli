@@ -20,7 +20,7 @@
 - ⬆️ **Sube** archivos, carpetas enteras o una carpeta como `.zip`. Los archivos de más de 4 GB se suben en partes, y las subidas cortadas se reanudan
 - 🔁 **Mantén una carpeta al día** con `upload-dir --update`, o hazla espejo con `--delete`, con comprobaciones de seguridad
 - ⬇️ **Descarga** un archivo, una carpeta o la cuenta entera, reanudando donde se quedó
-- 🗂️ **Organiza**: crea, mueve, renombra y copia (en el servidor), y borra a la papelera
+- 🗂️ **Organiza**: crea, mueve, renombra y copia (en el servidor), borra a la papelera, y restaura desde ella o la vacía
 - 🔗 **Comparte** archivos y carpetas con un enlace público, y quítalo cuando quieras
 - 🖼️ **Fotos, vídeos y música** estén donde estén, los momentos y lugares de O2 Cloud, y miniaturas
 - 🩹 **Arregla** archivos cuya extensión miente (una foto HEIC llamada `.jpg`) y JPEG que O2 Cloud rechaza
@@ -125,6 +125,7 @@ $ o2cloud upload-dir ./vacaciones --folder 12345678
 | 🗂️ `media <tipo>` | Lista las `photos`, `videos`, `music` o `documents` de la cuenta, estén donde estén |
 | 🏷️ `labels [etiqueta]` | Lista los momentos, lugares, personas y álbumes de O2 Cloud, o las fotos de una etiqueta |
 | 🖼️ `thumbnails <id>…` | Muestra las miniaturas de estos archivos (fotos, vídeos, PDF) |
+| ♻️ `trash` | Lista lo que hay en la papelera; `trash restore <id>…`, `trash rm <id>…` (borrar para siempre), `trash empty` |
 | 📊 `quota` | Muestra el espacio usado, libre y en la papelera |
 | 🐞 `debug-report` | Genera un informe para adjuntar a una issue ([más](#-reportar-un-problema)) |
 
@@ -258,6 +259,11 @@ o2cloud cp /Documentos/notas.pdf /Copias --name vieja.pdf    # con otro nombre
 o2cloud rm /Documentos/notas-2024.pdf   # un archivo
 o2cloud rm /Fotos/viejas -r             # una carpeta y su contenido (pregunta antes)
 o2cloud rm /Fotos/viejas -r -y          # lo mismo, sin preguntar (para scripts)
+
+o2cloud trash                           # lo que hay en la papelera, con sus IDs
+o2cloud trash restore 38104027 1625561712   # devolverlos a donde estaban
+o2cloud trash rm 1625561712             # borrar uno para siempre (pregunta antes; -y para scripts)
+o2cloud trash empty                     # borrar todo lo que hay para siempre (pregunta antes)
 ```
 
 </details>
@@ -280,7 +286,8 @@ o2cloud fix ./fotos --apply     # los renombra y repara los JPEG, conservando su
 > [!WARNING]
 > **Los enlaces compartidos son públicos**: cualquiera con la URL puede abrir el archivo o la carpeta. Compartir la carpeta raíz no se permite, porque publicaría la cuenta entera.
 
-- **Lo que borras va a la papelera**, y se puede recuperar desde la web de O2 Cloud.
+- **Lo que borras va a la papelera**, y se puede recuperar: `o2cloud trash` la lista y `o2cloud trash restore <id>` devuelve una carpeta (con todo lo que tiene) o un archivo a donde estaba. Lo que hay dentro de una carpeta de la papelera no sale por separado; vuelve con la carpeta. Una carpeta vuelve como `nombre (1)` si en su sitio vuelve a haber una carpeta con ese nombre, y un archivo, junto a otro más nuevo con su nombre (se quedan los dos). O2 Cloud borra para siempre lo que hay en la papelera pasado un tiempo (60 días; lo dice `quota`).
+- **Las carpetas de la papelera siguen contando para el límite de carpetas de la cuenta** (unas 10.000; crear una más falla con `FOL-1035`) hasta que se borran para siempre, con `o2cloud trash rm <id>` o `o2cloud trash empty`. Los dos preguntan antes (o llevan `-y`) y no se pueden deshacer. `trash rm` solo acepta IDs que la papelera lista en ese momento y que no están en uso, porque O2 Cloud borraría cualquier cosa que se le diera; si el mismo ID es una carpeta y un archivo, indica `folder:<id>` o `file:<id>`.
 - **No se sobrescribe nada**: `download` nunca reemplaza un archivo local, y `mkdir`, `mv`, `cp` y `rename` no crean un segundo elemento con el mismo nombre en el mismo sitio.
 - **Repetir una transferencia sigue donde se quedó**: las subidas se saltan lo que ya está, y las descargas se reanudan.
 - **Lo recién subido tarda hasta un minuto en aparecer** en los listados. Sus IDs funcionan al momento.
@@ -440,7 +447,11 @@ $ o2cloud mkdir -p /Copias --json 2>/dev/null
 - `cp`: `id` de la copia, `name`, `folderid`, `path`, y `source` (el ID del original); para un archivo en partes, `parts` y `source_parts` en lugar de `id` y `source`.
 - `share`: `id` y `url` del enlace, `path`, y `folder` (`true` para una carpeta; su `id` es el que acepta `unshare`).
 - `shares`: una lista de enlaces: `id`, `url`, `uses`, `folderid`, `path` y `foldername`.
-- `quota`: `quota`, `used`, `free`, `softdeleted` (en la papelera), en bytes, y `nolimit`.
+- `quota`: `quota`, `used`, `free`, `softdeleted` (en la papelera; `used` también lo cuenta), en bytes, `nolimit`, y `limits`, como los da O2 Cloud (`null` si no lo dice): `trash_expiry_minutes` (cuánto guarda la papelera), `folder_move_items` y `folder_delete_items` (los elementos que admite como mucho mover o borrar una carpeta) y `max_upload_mb`.
+- `trash`: `items`, cada uno con `id`, `kind` (`folder`, `file`, o `unknown` para algo que esta versión no sabe tratar), `name`, `mediatype` (`picture`, `video`, `audio`, `file`; `null` en una carpeta), `size` (`null` en una carpeta), `deleted` y `deleted_ms` (cuándo se mandó ahí), `expires` y `expires_ms` (cuándo lo borra O2 Cloud para siempre, `null` si no se sabe) y `origin`; después `folders` y `files` (cuántos), `trash_size` (bytes, de `quota`: incluye lo que hay dentro de las carpetas de la papelera, así que no es la suma de `size`), `trash_expiry_minutes` y `truncated` (`true` si el listado se cortó antes de acabar). O2 Cloud no dice dónde estaba cada elemento.
+- `trash restore`: `restored` (`id`, `kind`, `name` — el nombre que tiene ahora, `o2t (1)` en una carpeta renombrada —, `folder_id` y `path` donde está ahora), `failed` (`id`, `kind`, `name`, `error`), `verified` (se listó la papelera después para comprobarlo) y `warnings`. Un ID que no está en la papelera hace que no se haga nada (código 3); si fallan algunos, código 6.
+- `trash rm`: `deleted` y `failed` (como en `restore`), `verified` y `aborted` (`true`, sin borrar nada, cuando a la pregunta se responde que no).
+- `trash empty`: `emptied`, `folders` y `files` (lo que listaba la papelera antes: lo que se mandara ahí entretanto también se va), `freed` y `trash_size` (bytes), `left` (elementos listados después), `verified` y `aborted`.
 - `status`: `logged_in`, `phone`, `since`, `session` (`active`, `expired` o `unknown`), `renews_silently`, `login` (`app` para el login que se renueva sin SMS, `web` en otro caso), y `storage` (como en `quota`, o `null`).
 
 </details>

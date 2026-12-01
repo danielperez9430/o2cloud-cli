@@ -20,7 +20,7 @@
 - ⬆️ **Upload** files, whole folders or a folder as a `.zip`. Files over 4 GB go up in parts, and cut uploads resume
 - 🔁 **Keep a folder in sync** with `upload-dir --update`, or mirror it with `--delete`, with safety checks
 - ⬇️ **Download** a file, a folder or the whole account, resuming where it stopped
-- 🗂️ **Organize**: create, move, rename and copy (on the server), and delete to the trash
+- 🗂️ **Organize**: create, move, rename and copy (on the server), delete to the trash, and restore from it or empty it
 - 🔗 **Share** files and folders with a public link, and remove it again
 - 🖼️ **Photos, videos and music** wherever they are, O2 Cloud's moments and places, and thumbnails
 - 🩹 **Fix** files whose extension lies (a HEIC photo named `.jpg`) and JPEGs O2 Cloud rejects
@@ -125,6 +125,7 @@ $ o2cloud upload-dir ./holidays --folder 12345678
 | 🗂️ `media <kind>` | List the account's `photos`, `videos`, `music` or `documents`, wherever they are |
 | 🏷️ `labels [label]` | List O2 Cloud's moments, places, people and albums, or one label's photos |
 | 🖼️ `thumbnails <id>…` | Show the thumbnails of these files (photos, videos, PDFs) |
+| ♻️ `trash` | List what is in the trash; `trash restore <id>…`, `trash rm <id>…` (delete for good), `trash empty` |
 | 📊 `quota` | Show storage used, free and in the trash |
 | 🐞 `debug-report` | Write a report to attach to an issue ([more](#-reporting-a-problem)) |
 
@@ -258,6 +259,11 @@ o2cloud cp /Documents/notes.pdf /Backup --name old.pdf   # with another name
 o2cloud rm /Documents/notes-2024.pdf    # a file
 o2cloud rm /Photos/old -r               # a folder and its contents (asks first)
 o2cloud rm /Photos/old -r -y            # same, without asking (for scripts)
+
+o2cloud trash                           # what is in the trash, with IDs
+o2cloud trash restore 38104027 1625561712   # bring them back where they were
+o2cloud trash rm 1625561712             # delete one for good (asks first; -y for scripts)
+o2cloud trash empty                     # delete everything in it for good (asks first)
 ```
 
 </details>
@@ -280,7 +286,8 @@ o2cloud fix ./photos --apply    # rename them and repair the JPEGs, keeping thei
 > [!WARNING]
 > **Shared links are public**: anyone with the URL can open the file or folder. Sharing the root folder is refused, since it would publish the whole account.
 
-- **Deletes go to the trash**, so they can be restored from the O2 Cloud website.
+- **Deletes go to the trash**, so they can be restored: `o2cloud trash` lists it and `o2cloud trash restore <id>` brings a folder (with everything in it) or a file back where it was. What is inside a trashed folder isn't listed on its own; it comes back with the folder. A folder comes back as `name (1)` if its place has a folder of that name again, and a file next to a newer one of its name (both kept). O2 Cloud deletes what is in the trash for good after a while (60 days; `quota` says it).
+- **Folders in the trash still count toward the account's folder limit** (about 10,000; creating one more fails with `FOL-1035`) until they're deleted for good, with `o2cloud trash rm <id>` or `o2cloud trash empty`. Both ask first (or take `-y`) and can't be undone. `trash rm` takes only IDs the trash lists right then and that aren't in use, as O2 Cloud would delete anything given to it; if the same ID is a folder and a file there, say `folder:<id>` or `file:<id>`.
 - **Nothing is overwritten**: `download` never replaces a local file, and `mkdir`, `mv`, `cp` and `rename` refuse to make a second item with the same name in the same place.
 - **Running a transfer again carries on**: uploads skip what's already there, and downloads resume where they stopped.
 - **New uploads take up to a minute to show up** in listings. Their IDs work right away.
@@ -440,7 +447,11 @@ $ o2cloud mkdir -p /Backups --json 2>/dev/null
 - `cp`: `id` of the copy, `name`, `folderid`, `path`, and `source` (the original's ID); for a file in parts, `parts` and `source_parts` instead of `id` and `source`.
 - `share`: `id` and `url` of the link, `path`, and `folder` (`true` for a folder; its `id` is what `unshare` takes).
 - `shares`: an array of links: `id`, `url`, `uses`, `folderid`, `path` and `foldername`.
-- `quota`: `quota`, `used`, `free`, `softdeleted` (in the trash), in bytes, and `nolimit`.
+- `quota`: `quota`, `used`, `free`, `softdeleted` (in the trash; `used` counts it too), in bytes, `nolimit`, and `limits`, as O2 Cloud gives them (`null` if it doesn't): `trash_expiry_minutes` (how long the trash keeps things), `folder_move_items` and `folder_delete_items` (the most items a folder move or delete takes) and `max_upload_mb`.
+- `trash`: `items`, each with `id`, `kind` (`folder`, `file`, or `unknown` for something this version can't handle), `name`, `mediatype` (`picture`, `video`, `audio`, `file`; `null` for a folder), `size` (`null` for a folder), `deleted` and `deleted_ms` (when it was moved there), `expires` and `expires_ms` (when O2 Cloud deletes it for good, `null` if unknown) and `origin`; then `folders` and `files` (how many), `trash_size` (bytes, from `quota`: it includes what is inside trashed folders, so it isn't the sum of `size`), `trash_expiry_minutes` and `truncated` (`true` if the listing stopped early). O2 Cloud doesn't say where an item was.
+- `trash restore`: `restored` (`id`, `kind`, `name` — the name it has now, `o2t (1)` for a renamed folder —, `folder_id` and `path` where it is now), `failed` (`id`, `kind`, `name`, `error`), `verified` (the trash was listed afterwards to check) and `warnings`. An ID not in the trash makes it do nothing (exit 3); some failing, exit 6.
+- `trash rm`: `deleted` and `failed` (as in `restore`), `verified` and `aborted` (`true`, with nothing deleted, when the question was answered no).
+- `trash empty`: `emptied`, `folders` and `files` (what the trash listed before: anything moved there meanwhile went too), `freed` and `trash_size` (bytes), `left` (items listed afterwards), `verified` and `aborted`.
 - `status`: `logged_in`, `phone`, `since`, `session` (`active`, `expired` or `unknown`), `renews_silently`, `login` (`app` for the login that renews without SMS, `web` otherwise), and `storage` (as in `quota`, or `null`).
 
 </details>
