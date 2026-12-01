@@ -17,6 +17,8 @@ pub use media::{list_media_kind, show_thumbnails, MediaKind};
 mod mirror;
 pub use mirror::DEFAULT_DELETE_MAX;
 pub mod trash;
+mod zipup;
+pub use zipup::{discard_zip, prepare_zip, upload_prepared_zip};
 
 // ------------------------------------------------------------------
 // List
@@ -5164,41 +5166,6 @@ fn dir_size(dir: &Path) -> u64 {
 // Zip & Upload
 // ------------------------------------------------------------------
 
-/// Create a zip of a local directory and upload it as a single file.
-pub async fn upload_zip(
-    client: &O2Client,
-    auth: &AuthConfig,
-    local_dir: &Path,
-    folder_id: Option<u64>,
-    opts: &UploadOptions,
-    json: bool,
-) -> Result<(), O2Error> {
-    if !local_dir.is_dir() {
-        return Err(O2Error::Invalid(format!(
-            "Not a directory: {}",
-            local_dir.display()
-        )));
-    }
-
-    // `file_name()` is `None` for paths like `.` or `..`, so resolve first.
-    let dir_name = local_dir
-        .canonicalize()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "archive".to_string());
-    let zip_name = format!("{}.zip", dir_name);
-
-    // Build the zip inside a fresh private directory rather than directly
-    // in the shared temp dir, so a pre-existing file or symlink planted at
-    // a predictable path can't be clobbered or followed. The directory is
-    // removed afterwards whether or not the upload succeeds.
-    let tmp_dir = create_private_temp_dir()?;
-    let tmp_zip = tmp_dir.join(&zip_name);
-    let result = zip_and_upload(client, auth, local_dir, &tmp_zip, folder_id, opts, json).await;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    result
-}
-
 /// Run synchronous filesystem work on tokio's blocking thread pool.
 async fn spawn_blocking_io<T, F>(f: F) -> Result<T, O2Error>
 where
@@ -5211,62 +5178,6 @@ where
             e
         )))
     })?
-}
-
-/// Create a new, uniquely named directory under the system temp dir that
-/// only the current user can access.
-fn create_private_temp_dir() -> Result<PathBuf, O2Error> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let dir =
-        std::env::temp_dir().join(format!("o2cloud-zip-{}-{:08x}", std::process::id(), nanos));
-
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    // `create` (non-recursive) fails if the path already exists.
-    builder.create(&dir).map_err(|e| {
-        O2Error::Io(std::io::Error::new(
-            e.kind(),
-            format!("Cannot create temp dir {}: {}", dir.display(), e),
-        ))
-    })?;
-    Ok(dir)
-}
-
-async fn zip_and_upload(
-    client: &O2Client,
-    auth: &AuthConfig,
-    local_dir: &Path,
-    tmp_zip: &Path,
-    folder_id: Option<u64>,
-    opts: &UploadOptions,
-    json: bool,
-) -> Result<(), O2Error> {
-    crate::info!("→ Zipping {}...", local_dir.display());
-    let (dir, zip_path) = (local_dir.to_path_buf(), tmp_zip.to_path_buf());
-    let total_size = spawn_blocking_io(move || build_zip(&dir, &zip_path)).await?;
-    crate::info!(
-        "  Created {} ({})",
-        tmp_zip.display(),
-        format_size(total_size)
-    );
-
-    upload_files(
-        client,
-        auth,
-        &[tmp_zip.to_path_buf()],
-        folder_id,
-        opts,
-        json,
-        "upload-zip",
-    )
-    .await
 }
 
 /// Upload `files` to `folder_id` one after another (`upload`, and the zip
@@ -5445,91 +5356,6 @@ fn failed_entry(file: &Path, error: &str) -> serde_json::Value {
         "action": "failed",
         "error": error,
     })
-}
-
-/// Write a complete zip archive of `local_dir` to `zip_path`, returning
-/// its size in bytes.
-fn build_zip(local_dir: &Path, zip_path: &Path) -> Result<u64, O2Error> {
-    let file = std::fs::File::create(zip_path).map_err(|e| {
-        O2Error::Io(std::io::Error::new(
-            e.kind(),
-            format!("Cannot create zip: {}", e),
-        ))
-    })?;
-    let mut zip = zip::ZipWriter::new(file);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-
-    add_dir_to_zip(&mut zip, local_dir, local_dir, options)?;
-    // Write the central directory; without this the archive is unreadable.
-    let file = zip
-        .finish()
-        .map_err(|e| O2Error::Io(std::io::Error::other(format!("Zip error: {}", e))))?;
-
-    Ok(file.metadata().map(|m| m.len()).unwrap_or(0))
-}
-
-fn add_dir_to_zip(
-    zip: &mut zip::ZipWriter<std::fs::File>,
-    base: &Path,
-    dir: &Path,
-    options: zip::write::SimpleFileOptions,
-) -> Result<(), O2Error> {
-    for entry in std::fs::read_dir(dir).map_err(|e| {
-        O2Error::Io(std::io::Error::new(
-            e.kind(),
-            format!("Cannot read dir {}: {}", dir.display(), e),
-        ))
-    })? {
-        let entry = entry.map_err(|e| {
-            O2Error::Io(std::io::Error::new(
-                e.kind(),
-                format!("Read error in {}: {}", dir.display(), e),
-            ))
-        })?;
-        let path = entry.path();
-        let relative = path.strip_prefix(base).unwrap();
-
-        match entry_kind(&entry) {
-            EntryKind::Dir => add_dir_to_zip(zip, base, &path, options)?,
-            EntryKind::SymlinkedDir => {
-                crate::warn!("  ⚠ Skipping symlinked directory {}", path.display())
-            }
-            EntryKind::BrokenLink => crate::warn!(
-                "  ⚠ Skipping {}: a link to something that no longer exists",
-                path.display()
-            ),
-            EntryKind::File => {
-                // ZIP entries always use `/` as the separator, regardless of
-                // the host OS path separator (important on Windows).
-                let entry_name = relative
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                // 4 GiB or more needs ZIP64, which the zip crate only
-                // writes when told (else it aborts at the 4 GiB mark).
-                let large =
-                    std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) >= u32::MAX as u64;
-                zip.start_file(&entry_name, options.large_file(large))
-                    .map_err(|e| O2Error::Io(std::io::Error::other(format!("Zip error: {}", e))))?;
-                let mut src = std::fs::File::open(&path).map_err(|e| {
-                    O2Error::Io(std::io::Error::new(
-                        e.kind(),
-                        format!("Cannot read {}: {}", path.display(), e),
-                    ))
-                })?;
-                std::io::copy(&mut src, zip).map_err(|e| {
-                    O2Error::Io(std::io::Error::other(format!(
-                        "Zip write error for {}: {}",
-                        path.display(),
-                        e
-                    )))
-                })?;
-            }
-        }
-    }
-    Ok(())
 }
 
 // ------------------------------------------------------------------
@@ -7371,10 +7197,7 @@ mod tests {
         assert!(!files.iter().any(|f| f.ends_with("python")), "{files:?}");
         let zip_path =
             std::env::temp_dir().join(format!("o2-broken-link-{}.zip", std::process::id()));
-        let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-        let options = zip::write::SimpleFileOptions::default();
-        add_dir_to_zip(&mut zip, &tmp, &tmp, options).unwrap();
-        zip.finish().unwrap();
+        zipup::build_zip(&tmp, &zip_path).unwrap();
         let names: Vec<String> = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap())
             .unwrap()
             .file_names()
@@ -7447,7 +7270,7 @@ mod tests {
         std::fs::write(src.join("sub").join("b.txt"), b"world").unwrap();
 
         let zip_path = tmp.join("out.zip");
-        let size = build_zip(&src, &zip_path).unwrap();
+        let size = zipup::build_zip(&src, &zip_path).unwrap();
         assert_eq!(size, std::fs::metadata(&zip_path).unwrap().len());
 
         let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
@@ -7917,7 +7740,7 @@ mod tests {
         assert_eq!(dir_size(&src), 7);
 
         let zip_path = tmp.join("out.zip");
-        build_zip(&src, &zip_path).unwrap();
+        zipup::build_zip(&src, &zip_path).unwrap();
         let archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
         assert_eq!(archive.len(), 2);
 

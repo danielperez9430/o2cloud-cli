@@ -2,6 +2,31 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.8.0] — 2026-12-02
+
+### Changed
+- `upload-zip` keeps its zip when the upload fails, and the next run of
+  the same directory, unchanged, uploads that zip again, skipping the
+  parts already up (#79: O2 Cloud answered `504` at the end of 4 GB
+  parts; the zip was deleted on failure, so the next run zipped again,
+  with another date, and the part already up was "another version",
+  exit 5). The zip is built in a folder of its own (`O2CLOUD_ZIP_DIR`, or
+  the user's cache folder), next to what it was made of (the files'
+  names, sizes and dates), and goes once uploaded. A changed directory
+  is zipped again, saying so. `--discard` deletes a kept zip; one kept
+  over 30 days goes on the next run. Two runs of one directory at once
+  are refused. A zip being written is never taken for a kept one.
+- Files already compressed (photos, videos, music, archives, Office
+  documents) are stored in the zip as they are, not deflated again:
+  much faster, about the same size.
+- A bar shows the zipping's progress; the session is checked (and
+  renewed, if it can be) after zipping, before the upload.
+
+### Fixed
+- A file just under 4 GiB that doesn't compress could make `upload-zip`
+  fail ("large_file(true) option has not been set"): such files are now
+  written as ZIP64.
+
 ## [1.7.1] — 2026-12-01
 
 ### Added
