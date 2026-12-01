@@ -2,6 +2,30 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.7.0] — 2026-12-01
+
+### Added
+- `trash`: what is in O2 Cloud's trash, which until now only its website
+  showed (#79). `o2cloud trash` lists the folders and files there, with
+  when each was moved there and when O2 Cloud deletes it for good (60
+  days later); `trash restore <id>…` brings them back where they were (a
+  folder with everything in it; one whose place has a folder of its name
+  again comes back as `name (1)`, said in a warning); `trash rm <id>…`
+  deletes them for good and `trash empty` all of it, both asking first
+  (`-y` for scripts) as they can't be undone. Folders in the trash still
+  count toward the account's folder limit, so these free it. As O2 Cloud
+  would delete for good anything given to it, in the trash or not,
+  `trash rm` takes only what the trash lists right then (listed again
+  after the question) and isn't in use; an ID that isn't there makes it
+  do nothing. IDs only, as names there have no path: `folder:<id>` or
+  `file:<id>` when a folder and a file share one. With `--json` for apps.
+- `quota --json` has `limits`, as O2 Cloud gives them: how long the trash
+  keeps things, the most items a folder move or delete takes, and the
+  largest upload; `quota` says how long the trash keeps things.
+- `FOL-1035` (the account's folder limit, about 10,000) and `FOL-1036`
+  (too many items for one folder move or delete) say what they mean and
+  what to do.
+
 ## [1.6.4] — 2026-11-30
 
 ### Changed
