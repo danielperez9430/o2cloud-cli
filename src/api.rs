@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use reqwest::{header, Client};
@@ -138,6 +138,15 @@ fn limit_hint(err: &str) -> String {
             " — the name may be too long: O2 Cloud takes file names of up to {} bytes",
             MAX_FILE_NAME_BYTES
         )
+    } else if err.contains("FOL-1035") {
+        " — the account has as many folders as O2 Cloud allows (about 10,000), \
+         counting those in the trash until they're deleted for good: \
+         `o2cloud trash` lists them, `o2cloud trash empty` or `o2cloud trash rm <id>` frees them"
+            .into()
+    } else if err.contains("FOL-1036") {
+        " — too many items for one folder move or delete (O2 Cloud's limit is about 1,000; \
+         `o2cloud quota --json` shows it): do it in smaller parts"
+            .into()
     } else {
         String::new()
     }
@@ -1343,6 +1352,20 @@ impl O2Client {
         parse_folders(status, &raw)
     }
 
+    /// `get_all_folders` as the server has it now, never the list fetched
+    /// when the session was checked (a command that changes folders, or
+    /// that waited on a question, needs the current one).
+    pub async fn get_all_folders_now(
+        &self,
+        auth: &AuthConfig,
+    ) -> Result<Vec<FolderEntry>, O2Error> {
+        self.prefetched_folders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.get_all_folders(auth).await
+    }
+
     /// Check the stored session like `is_session_valid`, by asking for the
     /// folder list, which nearly every command asks for anyway: the next
     /// `get_all_folders` call gets it without a request of its own.
@@ -2313,6 +2336,181 @@ impl O2Client {
     }
 
     // ------------------------------------------------------------------
+    // Trash
+    // ------------------------------------------------------------------
+
+    /// POST a trash request (`path` under `/sapi`, `action`, an optional
+    /// JSON body) and return its body, or the error in it.
+    async fn trash_post(
+        &self,
+        path: &str,
+        action: &str,
+        body: Option<&serde_json::Value>,
+        what: &str,
+        auth: &AuthConfig,
+    ) -> Result<String, O2Error> {
+        let url = format!("{}/sapi/{}", BASE_URL, path);
+        let mut req = self
+            .client
+            .post(&url)
+            .timeout(REQUEST_TIMEOUT)
+            .query(&[("action", action), ("validationkey", &auth.validationkey)]);
+        if let Some(body) = body {
+            req = req.json(body);
+        }
+        let resp = self.send_sapi(req, auth).await?;
+        let status = resp.status();
+        let raw = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(O2Error::Api(format!(
+                "{} failed (status {}): {}",
+                what,
+                status,
+                truncate_utf8(&raw, 300)
+            )));
+        }
+        if let Some(err) = sapi_error(&raw) {
+            return Err(O2Error::Api(format!("{} failed: {}", what, err)));
+        }
+        Ok(raw)
+    }
+
+    /// What is in the trash, as the website lists it: the folders and
+    /// files moved there, not what is inside a trashed folder. A page of
+    /// `TRASH_PAGE` at a time.
+    ///
+    /// `POST /sapi/media/trash?action=get` with `{"data":{"max-page-size":200}}`,
+    /// then `{"data":{"cursor":"…"}}` while the answer has a cursor.
+    pub async fn trash_items(&self, auth: &AuthConfig) -> Result<TrashListing, O2Error> {
+        let mut listing = TrashListing::default();
+        let mut seen_items = HashSet::new();
+        let mut seen_cursors = HashSet::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..TRASH_MAX_PAGES {
+            let body = trash_page_body(cursor.as_deref());
+            let raw = self
+                .trash_post("media/trash", "get", Some(&body), "List the trash", auth)
+                .await?;
+            let (items, next) = parse_trash_page(&raw)?;
+            for item in items {
+                if seen_items.insert((item.kind.clone(), item.id)) {
+                    listing.items.push(item);
+                }
+            }
+            match next {
+                None => return Ok(listing),
+                // A cursor seen before would list the same pages forever.
+                Some(c) if !seen_cursors.insert(c.clone()) => break,
+                Some(c) => cursor = Some(c),
+            }
+        }
+        listing.truncated = true;
+        Ok(listing)
+    }
+
+    /// Bring files back from the trash to their folders, all in one
+    /// request (O2 Cloud restores none if one isn't in the trash).
+    ///
+    /// `POST /sapi/media?action=restore` with
+    /// `{"data":{"pictures":[…],"videos":[…],"files":[…],"audios":[…]}}`
+    pub async fn restore_trashed_files(
+        &self,
+        items: &[&TrashItem],
+        auth: &AuthConfig,
+    ) -> Result<(), O2Error> {
+        let body = restore_files_body(items)?;
+        self.trash_post("media", "restore", Some(&body), "Restore", auth)
+            .await
+            .map(drop)
+    }
+
+    /// Bring a folder back from the trash, with everything in it. Returns
+    /// the name it has now: O2 Cloud adds ` (1)` when its parent has a
+    /// folder of that name again.
+    ///
+    /// `POST /sapi/trash/folder?action=restore` with `{"data":{"id":N}}`
+    pub async fn restore_trashed_folder(
+        &self,
+        item: &TrashItem,
+        auth: &AuthConfig,
+    ) -> Result<Option<String>, O2Error> {
+        if item.kind != TrashKind::Folder || item.id == 0 {
+            return Err(O2Error::Invalid(format!(
+                "{} isn't a folder in the trash",
+                item.id
+            )));
+        }
+        let body = serde_json::json!({ "data": { "id": item.id } });
+        let raw = self
+            .trash_post(
+                "trash/folder",
+                "restore",
+                Some(&body),
+                "Restore folder",
+                auth,
+            )
+            .await?;
+        Ok(serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v["data"]["name"].as_str().map(str::to_string)))
+    }
+
+    /// Delete for good files or folders read from the trash.
+    ///
+    /// `POST /sapi/media?action=delete` with `{"data":{"ids":[…]}}` for
+    /// files, `POST /sapi/media/folder?action=delete` with
+    /// `{"data":{"folders":[…]}}` for folders (with what is in them).
+    ///
+    /// Beware: O2 Cloud deletes for good with these whatever the IDs are,
+    /// in the trash or not, and answers success for an unknown ID or none
+    /// at all; so they take only items read from the trash, and the caller
+    /// checks they are still there and not in use.
+    pub async fn purge_trashed(
+        &self,
+        items: &[&TrashItem],
+        auth: &AuthConfig,
+    ) -> Result<(), O2Error> {
+        let (path, body) = purge_request(items)?;
+        self.trash_post(path, "delete", Some(&body), "Delete for good", auth)
+            .await
+            .map(drop)
+    }
+
+    /// Delete for good everything in the trash, as the website's button
+    /// does.
+    ///
+    /// `POST /sapi/media/trash?action=empty`
+    pub async fn empty_trash(&self, auth: &AuthConfig) -> Result<(), O2Error> {
+        self.trash_post("media/trash", "empty", None, "Empty the trash", auth)
+            .await
+            .map(drop)
+    }
+
+    /// The account's limits O2 Cloud gives out (how long the trash keeps
+    /// things, how much a folder move or delete can take, the largest
+    /// upload).
+    ///
+    /// `GET /sapi/system/information?action=get`
+    pub async fn account_limits(&self, auth: &AuthConfig) -> Result<Limits, O2Error> {
+        let url = format!("{}/sapi/system/information", BASE_URL);
+        let req = self
+            .client
+            .get(&url)
+            .timeout(REQUEST_TIMEOUT)
+            .query(&[("action", "get"), ("validationkey", &auth.validationkey)]);
+        let resp = self.send_sapi(req, auth).await?;
+        let status = resp.status();
+        let raw = resp.text().await?;
+        if !status.is_success() {
+            return Err(O2Error::Api(format!(
+                "System information failed (status {})",
+                status
+            )));
+        }
+        parse_limits(&raw)
+    }
+
+    // ------------------------------------------------------------------
     // Upload
     // ------------------------------------------------------------------
 
@@ -3093,6 +3291,204 @@ pub struct StorageSpace {
     pub nolimit: bool,
 }
 
+/// Items per page of the trash listing (what the website asks for).
+const TRASH_PAGE: u32 = 200;
+/// The most pages of the trash listed (a million items): a server that
+/// kept answering with new cursors would otherwise list forever.
+const TRASH_MAX_PAGES: usize = 5000;
+/// The most items restored or deleted for good in one request.
+pub const TRASH_CHUNK: usize = 100;
+
+/// What an item in the trash is.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TrashKind {
+    Folder,
+    File,
+    /// A `type` this CLI doesn't know: listed, never restored or deleted.
+    Unknown(String),
+}
+
+/// Something in the trash.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrashItem {
+    pub id: u64,
+    pub kind: TrashKind,
+    /// Empty for a folder O2 Cloud keeps with no name.
+    pub name: String,
+    /// For a file: `picture`, `video`, `audio` or `file`.
+    pub mediatype: Option<String>,
+    /// For a file, in bytes.
+    pub size: Option<u64>,
+    /// When it was moved to the trash (Unix ms).
+    pub deleted_ms: Option<u64>,
+    /// Where a file came from (`omh`: O2 Cloud itself).
+    pub origin: Option<String>,
+}
+
+/// The trash, as listed.
+#[derive(Debug, Default)]
+pub struct TrashListing {
+    pub items: Vec<TrashItem>,
+    /// The listing stopped before its end (the server kept answering with
+    /// cursors already seen, or too many pages).
+    pub truncated: bool,
+}
+
+/// The body asking for a page of the trash.
+fn trash_page_body(cursor: Option<&str>) -> serde_json::Value {
+    match cursor {
+        Some(c) => serde_json::json!({ "data": { "cursor": c } }),
+        None => serde_json::json!({ "data": { "max-page-size": TRASH_PAGE } }),
+    }
+}
+
+/// A number O2 Cloud may send as a number or as a string.
+fn json_u64(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// Parse a page of the trash: `{"data":{"entries":[…],"cursor":"…"}}`.
+/// Returns its items and the next page's cursor, if any.
+fn parse_trash_page(raw: &str) -> Result<(Vec<TrashItem>, Option<String>), O2Error> {
+    let v: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+        O2Error::Parse(format!(
+            "Failed to parse the trash: {} — body: {}",
+            e,
+            truncate_utf8(raw, 300)
+        ))
+    })?;
+    let data = &v["data"];
+    let entries = data["entries"].as_array().cloned().unwrap_or_default();
+    let mut items = Vec::new();
+    for e in &entries {
+        // An entry without an ID can't be restored or deleted, nor told
+        // apart from another.
+        let Some(id) = json_u64(&e["id"]).filter(|&id| id != 0) else {
+            continue;
+        };
+        let kind = match e["type"].as_str().unwrap_or("") {
+            "folder" => TrashKind::Folder,
+            "media" => TrashKind::File,
+            other => TrashKind::Unknown(other.to_string()),
+        };
+        items.push(TrashItem {
+            id,
+            name: e["name"].as_str().unwrap_or("").to_string(),
+            mediatype: e["mediatype"].as_str().map(str::to_string),
+            size: json_u64(&e["size"]),
+            deleted_ms: json_u64(&e["date"]),
+            origin: e["origin"].as_str().map(str::to_string),
+            kind,
+        });
+    }
+    let cursor = data["cursor"]
+        .as_str()
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
+    Ok((items, cursor))
+}
+
+/// The key a file's ID goes under to restore it, by its `mediatype`.
+fn restore_key(mediatype: Option<&str>) -> Option<&'static str> {
+    match mediatype? {
+        "picture" => Some("pictures"),
+        "video" => Some("videos"),
+        "file" => Some("files"),
+        "audio" => Some("audios"),
+        _ => None,
+    }
+}
+
+/// The body restoring `items` (files from the trash), their IDs grouped by
+/// kind of file. Refuses none, a folder, or a kind of file it can't name.
+fn restore_files_body(items: &[&TrashItem]) -> Result<serde_json::Value, O2Error> {
+    if items.is_empty() {
+        return Err(O2Error::Invalid("nothing to restore".into()));
+    }
+    let mut groups: std::collections::BTreeMap<&str, Vec<u64>> = Default::default();
+    for item in items {
+        if item.kind != TrashKind::File || item.id == 0 {
+            return Err(O2Error::Invalid(format!(
+                "{} isn't a file in the trash",
+                item.id
+            )));
+        }
+        let key = restore_key(item.mediatype.as_deref()).ok_or_else(|| {
+            O2Error::Invalid(format!(
+                "{}: O2 Cloud's trash says it's a '{}', which this version can't restore",
+                item.id,
+                item.mediatype.as_deref().unwrap_or("?")
+            ))
+        })?;
+        groups.entry(key).or_default().push(item.id);
+    }
+    Ok(serde_json::json!({ "data": groups }))
+}
+
+/// The path and body deleting `items` for good: all files or all folders
+/// from the trash, at least one, none with ID 0. Anything else is refused
+/// here, as the server would take any list, even an empty one.
+fn purge_request(items: &[&TrashItem]) -> Result<(&'static str, serde_json::Value), O2Error> {
+    let Some(first) = items.first() else {
+        return Err(O2Error::Invalid("nothing to delete for good".into()));
+    };
+    let kind = first.kind.clone();
+    if kind == TrashKind::Folder || kind == TrashKind::File {
+        if let Some(bad) = items.iter().find(|i| i.kind != kind || i.id == 0) {
+            return Err(O2Error::Invalid(format!(
+                "{} can't be deleted for good with the others",
+                bad.id
+            )));
+        }
+    } else {
+        return Err(O2Error::Invalid(format!(
+            "{} is something this version can't delete for good",
+            first.id
+        )));
+    }
+    let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
+    Ok(match kind {
+        TrashKind::Folder => (
+            "media/folder",
+            serde_json::json!({ "data": { "folders": ids } }),
+        ),
+        _ => ("media", serde_json::json!({ "data": { "ids": ids } })),
+    })
+}
+
+/// Limits O2 Cloud gives out for the account; `None` when it doesn't say.
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct Limits {
+    /// How long something stays in the trash before O2 Cloud deletes it.
+    pub trash_expiry_minutes: Option<u64>,
+    /// The most items a folder move can take.
+    pub folder_move_items: Option<u64>,
+    /// The most items a folder delete can take.
+    pub folder_delete_items: Option<u64>,
+    /// The largest file an upload takes, in MB.
+    pub max_upload_mb: Option<u64>,
+}
+
+/// Parse `/sapi/system/information`: a flat object (or one under
+/// `data`) whose limits are strings of digits.
+fn parse_limits(raw: &str) -> Result<Limits, O2Error> {
+    let v: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| O2Error::Parse(format!("Failed to parse system information: {}", e)))?;
+    let o = if v.get("data").is_some_and(|d| d.is_object()) {
+        &v["data"]
+    } else {
+        &v
+    };
+    let get = |key: &str| o.get(key).and_then(json_u64);
+    Ok(Limits {
+        trash_expiry_minutes: get("trash.cleanup.items-expire-time-in-minutes"),
+        folder_move_items: get("folders.move-updates-limit"),
+        folder_delete_items: get("folders.softdelete-updates-limit"),
+        max_upload_mb: get("sapi.upload.max-size-in-mb"),
+    })
+}
+
 /// A label: a set of photos and videos. Albums are made by people
 /// (`origin` `omh`, or `shared_label` when shared); O2 Cloud makes the
 /// rest by itself: places (`geolocalized`), people (`face`, once face
@@ -3498,6 +3894,150 @@ struct UploadResponse {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_trash_page() {
+        assert_eq!(
+            trash_page_body(None),
+            serde_json::json!({"data": {"max-page-size": 200}})
+        );
+        assert_eq!(
+            trash_page_body(Some("c1")),
+            serde_json::json!({"data": {"cursor": "c1"}})
+        );
+        // As O2 Cloud answers (live, 2026-12-01), plus odd entries.
+        let raw = r#"{"data":{"entries":[
+            {"type":"folder","name":"o2t","id":38104007,"date":1796128384010},
+            {"type":"media","name":"c.bin","id":"1625531656","date":1796128398430,
+             "origin":"omh","size":5000,"mediatype":"file","metadata":{}},
+            {"type":"folder","id":5,"date":1},
+            {"type":"album","name":"x","id":6},
+            {"type":"media","name":"no id"},
+            {"type":"folder","name":"zero","id":0}
+        ],"cursor":"next"},"responsetime":1}"#;
+        let (items, cursor) = parse_trash_page(raw).unwrap();
+        assert_eq!(cursor.as_deref(), Some("next"));
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].kind, TrashKind::Folder);
+        assert_eq!((items[0].id, items[0].name.as_str()), (38104007, "o2t"));
+        assert_eq!(items[0].size, None);
+        assert_eq!(items[1].kind, TrashKind::File);
+        assert_eq!(items[1].id, 1625531656);
+        assert_eq!(items[1].size, Some(5000));
+        assert_eq!(items[1].mediatype.as_deref(), Some("file"));
+        assert_eq!(items[1].deleted_ms, Some(1796128398430));
+        assert_eq!(items[1].origin.as_deref(), Some("omh"));
+        // A folder with no name keeps an empty one.
+        assert_eq!(items[2].name, "");
+        assert_eq!(items[3].kind, TrashKind::Unknown("album".into()));
+        // The last page has no cursor (or an empty one).
+        for raw in [
+            r#"{"data":{"entries":[]}}"#,
+            r#"{"data":{"entries":[],"cursor":""}}"#,
+            r#"{"data":{}}"#,
+        ] {
+            assert_eq!(parse_trash_page(raw).unwrap(), (vec![], None));
+        }
+        assert!(parse_trash_page("<html>").is_err());
+    }
+
+    fn trashed(id: u64, kind: TrashKind, mediatype: Option<&str>) -> TrashItem {
+        TrashItem {
+            id,
+            kind,
+            name: String::new(),
+            mediatype: mediatype.map(str::to_string),
+            size: None,
+            deleted_ms: None,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn test_restore_files_body() {
+        let a = trashed(1, TrashKind::File, Some("picture"));
+        let b = trashed(2, TrashKind::File, Some("file"));
+        let c = trashed(3, TrashKind::File, Some("picture"));
+        let d = trashed(4, TrashKind::File, Some("video"));
+        let e = trashed(5, TrashKind::File, Some("audio"));
+        assert_eq!(
+            restore_files_body(&[&a, &b, &c, &d, &e]).unwrap(),
+            serde_json::json!({"data": {
+                "pictures": [1, 3], "files": [2], "videos": [4], "audios": [5]
+            }})
+        );
+        assert!(restore_files_body(&[]).is_err());
+        let folder = trashed(6, TrashKind::Folder, None);
+        assert!(restore_files_body(&[&a, &folder]).is_err());
+        let odd = trashed(7, TrashKind::File, Some("document"));
+        assert!(restore_files_body(&[&a, &odd]).is_err());
+        let none = trashed(8, TrashKind::File, None);
+        assert!(restore_files_body(&[&none]).is_err());
+        let zero = trashed(0, TrashKind::File, Some("file"));
+        assert!(restore_files_body(&[&zero]).is_err());
+    }
+
+    #[test]
+    fn test_purge_request() {
+        let f1 = trashed(1, TrashKind::File, Some("file"));
+        let f2 = trashed(2, TrashKind::File, Some("picture"));
+        let d1 = trashed(10, TrashKind::Folder, None);
+        let d2 = trashed(11, TrashKind::Folder, None);
+        assert_eq!(
+            purge_request(&[&f1, &f2]).unwrap(),
+            ("media", serde_json::json!({"data": {"ids": [1, 2]}}))
+        );
+        assert_eq!(
+            purge_request(&[&d1, &d2]).unwrap(),
+            (
+                "media/folder",
+                serde_json::json!({"data": {"folders": [10, 11]}})
+            )
+        );
+        // Never an empty list (the server would take it), a mix, ID 0 or
+        // something unknown.
+        assert!(purge_request(&[]).is_err());
+        assert!(purge_request(&[&f1, &d1]).is_err());
+        assert!(purge_request(&[&d1, &f1]).is_err());
+        let zero = trashed(0, TrashKind::Folder, None);
+        assert!(purge_request(&[&d1, &zero]).is_err());
+        assert!(purge_request(&[&zero]).is_err());
+        let odd = trashed(5, TrashKind::Unknown("album".into()), None);
+        assert!(purge_request(&[&odd]).is_err());
+    }
+
+    #[test]
+    fn test_parse_limits() {
+        let want = Limits {
+            trash_expiry_minutes: Some(86400),
+            folder_move_items: Some(1000),
+            folder_delete_items: Some(900),
+            max_upload_mb: Some(4096),
+        };
+        // As O2 Cloud answers: flat, strings.
+        let raw = r#"{"sapiversion":"31","trash.cleanup.items-expire-time-in-minutes":"86400",
+            "folders.move-updates-limit":"1000","folders.softdelete-updates-limit":"900",
+            "sapi.upload.max-size-in-mb":"4096"}"#;
+        assert_eq!(parse_limits(raw).unwrap(), want);
+        // Under `data`, as numbers.
+        let raw = r#"{"data":{"trash.cleanup.items-expire-time-in-minutes":86400,
+            "folders.move-updates-limit":1000,"folders.softdelete-updates-limit":900,
+            "sapi.upload.max-size-in-mb":4096}}"#;
+        assert_eq!(parse_limits(raw).unwrap(), want);
+        assert_eq!(
+            parse_limits(r#"{"folders.move-updates-limit":"many"}"#).unwrap(),
+            Limits::default()
+        );
+        assert!(parse_limits("nope").is_err());
+    }
+
+    #[test]
+    fn test_folder_limit_hints() {
+        let h = limit_hint("Maximum folder count reached for user (FOL-1035)");
+        assert!(h.contains("trash") && h.contains("10,000"), "{h}");
+        assert!(limit_hint("(FOL-1036)").contains("1,000"));
+        assert_eq!(limit_hint("(FOL-1000)"), "");
+    }
 
     #[test]
     fn test_gps_degrees() {
