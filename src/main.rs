@@ -1029,9 +1029,6 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             json,
         } => {
             let local_path = PathBuf::from(&path);
-            if !local_path.is_dir() {
-                return Err(O2Error::Invalid(format!("not a directory: {}", path)));
-            }
             if discard {
                 let gone = ops::discard_zip(&local_path)?;
                 if json {
@@ -1049,13 +1046,22 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                 }
                 return Ok(());
             }
+            if !local_path.is_dir() {
+                return Err(O2Error::Invalid(format!("not a directory: {}", path)));
+            }
             let (client, auth) = require_client_and_auth().await?;
             let folder = ops::folder_arg(&client, &auth, folder.as_deref()).await?;
             let prepared = ops::prepare_zip(&local_path).await?;
             // Zipping can take long enough for the session to lapse: it's
             // checked (and renewed, if it can be) before the upload.
             let (client, auth) = if prepared.built {
-                require_client_and_auth().await?
+                match require_client_and_auth().await {
+                    Ok(session) => session,
+                    Err(e) => {
+                        prepared.say_kept();
+                        return Err(e);
+                    }
+                }
             } else {
                 (client, auth)
             };

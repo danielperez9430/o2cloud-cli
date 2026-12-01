@@ -58,8 +58,20 @@ fn is_stored(name: &str) -> bool {
 
 /// The files of `dir` to zip, in a fixed order (by their path in the
 /// zip). Symlinked directories and broken links are left out, saying so.
+#[cfg(test)]
 fn zip_entries(dir: &Path) -> Result<Vec<ZipEntry>, O2Error> {
-    fn walk(base: &Path, dir: &Path, out: &mut Vec<ZipEntry>) -> Result<(), O2Error> {
+    zip_entries_without(dir, None)
+}
+
+/// `zip_entries`, leaving out the directory `skip` (the store of kept
+/// zips, when it is inside the directory zipped: `upload-zip ~`).
+fn zip_entries_without(dir: &Path, skip: Option<&Path>) -> Result<Vec<ZipEntry>, O2Error> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        skip: Option<&Path>,
+        out: &mut Vec<ZipEntry>,
+    ) -> Result<(), O2Error> {
         let read = std::fs::read_dir(dir).map_err(|e| {
             O2Error::Io(std::io::Error::new(
                 e.kind(),
@@ -75,7 +87,8 @@ fn zip_entries(dir: &Path) -> Result<Vec<ZipEntry>, O2Error> {
             })?;
             let path = entry.path();
             match entry_kind(&entry) {
-                EntryKind::Dir => walk(base, &path, out)?,
+                EntryKind::Dir if Some(path.as_path()) == skip => {}
+                EntryKind::Dir => walk(base, &path, skip, out)?,
                 EntryKind::SymlinkedDir => {
                     crate::warn!("  ⚠ Skipping symlinked directory {}", path.display())
                 }
@@ -116,7 +129,7 @@ fn zip_entries(dir: &Path) -> Result<Vec<ZipEntry>, O2Error> {
         Ok(())
     }
     let mut out = Vec::new();
-    walk(dir, dir, &mut out)?;
+    walk(dir, dir, skip, &mut out)?;
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
@@ -147,12 +160,17 @@ fn hex(bytes: &[u8]) -> String {
 fn write_zip(entries: &[ZipEntry], zip_path: &Path) -> Result<u64, O2Error> {
     let zip_err =
         |e: zip::result::ZipError| O2Error::Io(std::io::Error::other(format!("Zip error: {}", e)));
-    let file = std::fs::File::create(zip_path).map_err(|e| {
-        O2Error::Io(std::io::Error::new(
-            e.kind(),
-            format!("Cannot create zip: {}", e),
-        ))
-    })?;
+    // A new file, never one already there (nor a link planted there).
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(zip_path)
+        .map_err(|e| {
+            O2Error::Io(std::io::Error::new(
+                e.kind(),
+                format!("Cannot create zip: {}", e),
+            ))
+        })?;
     let mut zip = zip::ZipWriter::new(file);
     for e in entries {
         let method = if is_stored(&e.name) {
@@ -180,6 +198,7 @@ fn write_zip(entries: &[ZipEntry], zip_path: &Path) -> Result<u64, O2Error> {
                 err
             )))
         })?;
+        crate::ui::file_done(e.size, true);
     }
     // The central directory; without it the archive is unreadable.
     let file = zip.finish().map_err(zip_err)?;
@@ -214,8 +233,11 @@ fn store() -> Result<PathBuf, O2Error> {
     }
 }
 
-/// A directory only this user can read, made if missing.
-fn private_dir(dir: &Path) -> Result<(), O2Error> {
+/// A directory of this user's, made (only for them) if missing. One
+/// already there must be theirs, and no one else may write in it, or with
+/// `closed` even read it (a store shared with other users, `/tmp/…`,
+/// could hold a place planted to catch the zip).
+fn private_dir(dir: &Path, closed: bool) -> Result<(), O2Error> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -228,7 +250,23 @@ fn private_dir(dir: &Path) -> Result<(), O2Error> {
             e.kind(),
             format!("Cannot create {}: {}", dir.display(), e),
         ))
-    })
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(dir).map_err(O2Error::Io)?;
+        // SAFETY: geteuid has no preconditions and can't fail.
+        let me = unsafe { libc::geteuid() };
+        let others = if closed { 0o077 } else { 0o022 };
+        if !meta.is_dir() || meta.uid() != me || meta.mode() & others != 0 {
+            return Err(O2Error::Invalid(format!(
+                "{} isn't a folder only you can change, so the zip isn't kept there \
+                 (set O2CLOUD_ZIP_DIR to one that is)",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The store's place for the zip of `source` (an absolute path).
@@ -240,7 +278,7 @@ fn slot(store: &Path, source: &Path) -> PathBuf {
 
 /// What is kept next to a zip: what it was made of, and the file itself
 /// as it was left (its size and date must still be those).
-#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 struct Kept {
     format: u32,
     fingerprint: String,
@@ -264,6 +302,91 @@ fn reusable(kept: &Kept, fingerprint: &str, name: &str, zip: &Path) -> bool {
     })
 }
 
+/// Take the lock of `slot`: `Ok(None)` if a run holds it.
+fn lock_slot(slot: &Path) -> Result<Option<std::fs::File>, O2Error> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(slot.join(LOCK_FILE))
+        .map_err(O2Error::Io)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(O2Error::Io(std::io::Error::new(
+            e.kind(),
+            format!(
+                "can't lock {} ({}); set O2CLOUD_ZIP_DIR to a local folder",
+                slot.display(),
+                e
+            ),
+        ))),
+    }
+}
+
+/// Remove what an earlier run left in `slot`, the lock aside. A file that
+/// can't be removed is an error: it would be taken for this run's.
+fn clear_slot(slot: &Path) -> Result<(), O2Error> {
+    for e in std::fs::read_dir(slot).map_err(O2Error::Io)? {
+        let e = e.map_err(O2Error::Io)?;
+        if e.file_name() != LOCK_FILE {
+            std::fs::remove_file(e.path()).map_err(|err| {
+                O2Error::Io(std::io::Error::new(
+                    err.kind(),
+                    format!("Cannot remove {}: {}", e.path().display(), err),
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove `slot` while holding its `lock`: its files, the lock file, then
+/// the folder (a run starting meanwhile makes its own).
+fn remove_slot(slot: &Path, lock: std::fs::File) -> Result<(), O2Error> {
+    let cleared = clear_slot(slot);
+    let _ = std::fs::remove_file(slot.join(LOCK_FILE));
+    drop(lock);
+    let _ = std::fs::remove_dir(slot);
+    cleared
+}
+
+/// Remove zips kept longer than `KEEP_DAYS`, and what a run cut short
+/// while zipping left (no `zip.json`) after `CUT_DAYS`; not one a run
+/// holds.
+fn expire(store: &Path) {
+    const CUT_DAYS: u64 = 2;
+    let Ok(read) = std::fs::read_dir(store) else {
+        return;
+    };
+    let day = 24 * 3600;
+    for slot in read.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        let age = |p: &Path| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+        };
+        let old = match age(&slot.join(KEPT_FILE)) {
+            Some(a) => a.as_secs() > KEEP_DAYS * day,
+            // No `zip.json`: by its newest file.
+            None => std::fs::read_dir(&slot)
+                .map(|r| {
+                    r.flatten()
+                        .filter_map(|e| age(&e.path()))
+                        .min()
+                        .is_none_or(|a| a.as_secs() > CUT_DAYS * day)
+                })
+                .unwrap_or(false),
+        };
+        if old {
+            if let Ok(Some(lock)) = lock_slot(&slot) {
+                let _ = remove_slot(&slot, lock);
+            }
+        }
+    }
+}
+
 /// A zip ready to upload: kept in the store, held by this run.
 pub struct PreparedZip {
     slot: PathBuf,
@@ -272,12 +395,32 @@ pub struct PreparedZip {
     /// Made by this run (not one kept from an earlier one).
     pub built: bool,
     /// Held for the run, so two runs of one directory don't share a zip.
-    _lock: std::fs::File,
+    lock: std::fs::File,
+}
+
+impl PreparedZip {
+    /// Say that the zip stays, and where, for the next run.
+    pub fn say_kept(&self) {
+        crate::events::emit(
+            "zip_kept",
+            serde_json::json!({ "path": self.zip.display().to_string(), "size": self.size }),
+        );
+        crate::warn!(
+            "  ⚠ The zip is kept at {} ({}): run the same `o2cloud upload-zip` again to \
+             carry on with it (what is up is skipped), or `--discard` to delete it",
+            self.zip.display(),
+            format_size(self.size)
+        );
+    }
 }
 
 /// Zip `local_dir`, or take the zip kept from a failed upload of it if
 /// the directory hasn't changed since.
 pub async fn prepare_zip(local_dir: &Path) -> Result<PreparedZip, O2Error> {
+    prepare_zip_in(&store()?, local_dir).await
+}
+
+async fn prepare_zip_in(store: &Path, local_dir: &Path) -> Result<PreparedZip, O2Error> {
     let source = local_dir.canonicalize().map_err(O2Error::Io)?;
     // `file_name()` is `None` for a root.
     let dir_name = source
@@ -285,39 +428,28 @@ pub async fn prepare_zip(local_dir: &Path) -> Result<PreparedZip, O2Error> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "archive".to_string());
     let name = format!("{}.zip", dir_name);
-    let store = store()?;
-    private_dir(&store)?;
+    private_dir(store, false)?;
+    let store = store.canonicalize().map_err(O2Error::Io)?;
     expire(&store);
     let slot = slot(&store, &source);
-    private_dir(&slot)?;
-
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(slot.join(LOCK_FILE))
-        .map_err(O2Error::Io)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            return Err(O2Error::Invalid(format!(
-                "another upload-zip of {} is running; wait for it to finish",
-                local_dir.display()
-            )))
-        }
-        Err(std::fs::TryLockError::Error(e)) => return Err(O2Error::Io(e)),
-    }
+    private_dir(&slot, true)?;
+    let Some(lock) = lock_slot(&slot)? else {
+        return Err(O2Error::Invalid(format!(
+            "another upload-zip of {} is running; wait for it to finish",
+            local_dir.display()
+        )));
+    };
 
     crate::info!("→ Looking at {}...", local_dir.display());
-    let src = source.clone();
-    let entries = spawn_blocking_io(move || zip_entries(&src)).await?;
+    let (src, skip) = (source.clone(), store.clone());
+    let entries = spawn_blocking_io(move || zip_entries_without(&src, Some(&skip))).await?;
     let fp = fingerprint(&source, &entries);
     let zip = slot.join(&name);
     let kept: Option<Kept> = std::fs::read(slot.join(KEPT_FILE))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
-    if let Some(kept) = &kept {
-        if reusable(kept, &fp, &name, &zip) {
+    match &kept {
+        Some(kept) if reusable(kept, &fp, &name, &zip) => {
             crate::info!(
                 "  Uploading the zip kept from an earlier run ({}), as {} hasn't changed since",
                 format_size(kept.size),
@@ -328,19 +460,25 @@ pub async fn prepare_zip(local_dir: &Path) -> Result<PreparedZip, O2Error> {
                 zip,
                 size: kept.size,
                 built: false,
-                _lock: lock,
+                lock,
             });
         }
-        crate::warn!(
+        Some(kept) if kept.fingerprint != fp => crate::warn!(
             "  ⚠ {} has changed since the zip kept from an earlier run: zipping it again. \
              The parts of the old zip already up don't fit the new one (a conflict: \
              `--on-conflict overwrite` replaces them)",
             local_dir.display()
-        );
+        ),
+        Some(_) => crate::warn!(
+            "  ⚠ The zip kept from an earlier run isn't as it was left (or is from another \
+             version): zipping {} again",
+            local_dir.display()
+        ),
+        None => {}
     }
     // Nothing else of an earlier run stays: a half-written zip is never
     // taken for a whole one.
-    clear_slot(&slot);
+    clear_slot(&slot)?;
 
     let bytes: u64 = entries.iter().map(|e| e.size).sum();
     crate::info!(
@@ -348,6 +486,10 @@ pub async fn prepare_zip(local_dir: &Path) -> Result<PreparedZip, O2Error> {
         local_dir.display(),
         format_size(bytes),
         entries.len()
+    );
+    crate::events::emit(
+        "zipping",
+        serde_json::json!({ "files": entries.len(), "bytes": bytes }),
     );
     let partial = slot.join(format!("{}.partial", name));
     let size = {
@@ -376,50 +518,17 @@ pub async fn prepare_zip(local_dir: &Path) -> Result<PreparedZip, O2Error> {
     let json = serde_json::to_vec_pretty(&kept).unwrap_or_default();
     std::fs::write(slot.join(KEPT_FILE), json).map_err(O2Error::Io)?;
     crate::info!("  Created {} ({})", zip.display(), format_size(size));
+    crate::events::emit(
+        "zipped",
+        serde_json::json!({ "path": zip.display().to_string(), "size": size }),
+    );
     Ok(PreparedZip {
         slot,
         zip,
         size,
         built: true,
-        _lock: lock,
+        lock,
     })
-}
-
-/// Remove what an earlier run left in `slot`, the lock aside.
-fn clear_slot(slot: &Path) {
-    if let Ok(read) = std::fs::read_dir(slot) {
-        for e in read.flatten() {
-            if e.file_name() != LOCK_FILE {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-}
-
-/// Remove zips kept longer than `KEEP_DAYS` (unless a run holds them).
-fn expire(store: &Path) {
-    let Ok(read) = std::fs::read_dir(store) else {
-        return;
-    };
-    let max_age = std::time::Duration::from_secs(KEEP_DAYS * 24 * 3600);
-    for slot in read.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
-        let old = std::fs::metadata(slot.join(KEPT_FILE))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > max_age);
-        if !old {
-            continue;
-        }
-        let held = std::fs::OpenOptions::new()
-            .write(true)
-            .open(slot.join(LOCK_FILE))
-            .map(|f| f.try_lock().is_err())
-            .unwrap_or(false);
-        if !held {
-            let _ = std::fs::remove_dir_all(&slot);
-        }
-    }
 }
 
 /// Upload a prepared zip. Done: it goes. Failed: it stays for the next
@@ -444,54 +553,65 @@ pub async fn upload_prepared_zip(
     .await;
     match &result {
         Ok(()) => {
-            let slot = prepared.slot.clone();
-            drop(prepared);
-            let _ = std::fs::remove_dir_all(slot);
+            let (slot, zip) = (prepared.slot.clone(), prepared.zip.clone());
+            if let Err(e) = remove_slot(&slot, prepared.lock) {
+                crate::warn!(
+                    "  ⚠ Uploaded, but the zip couldn't be deleted ({}): delete {} yourself",
+                    e,
+                    zip.display()
+                );
+            }
         }
-        Err(_) => {
-            crate::events::emit(
-                "zip_kept",
-                serde_json::json!({
-                    "path": prepared.zip.display().to_string(), "size": prepared.size,
-                }),
-            );
-            crate::warn!(
-                "  ⚠ The zip is kept at {} ({}): run the same `o2cloud upload-zip` again to \
-                 carry on with it (what is up is skipped), or `--discard` to delete it",
-                prepared.zip.display(),
-                format_size(prepared.size)
-            );
-        }
+        Err(_) => prepared.say_kept(),
     }
     result
 }
 
-/// Delete the zip kept for `local_dir`. Returns its size, if there was one.
+/// Delete the zip kept for `local_dir` (which needn't exist any more).
+/// Returns its size, if there was one.
 pub fn discard_zip(local_dir: &Path) -> Result<Option<u64>, O2Error> {
-    let source = local_dir.canonicalize().map_err(O2Error::Io)?;
-    let slot = slot(&store()?, &source);
+    discard_zip_in(&store()?, local_dir)
+}
+
+/// `path` made absolute and canonical as far as it exists (a directory
+/// moved or deleted since is still named as it was zipped).
+fn canonical_as_far_as_exists(path: &Path) -> Result<PathBuf, O2Error> {
+    let abs = std::path::absolute(path).map_err(O2Error::Io)?;
+    let mut rest = Vec::new();
+    let mut head = abs.as_path();
+    loop {
+        if let Ok(c) = head.canonicalize() {
+            return Ok(rest.iter().rev().fold(c, |p, part| p.join(part)));
+        }
+        match (head.parent(), head.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                head = parent;
+            }
+            _ => return Ok(abs),
+        }
+    }
+}
+
+fn discard_zip_in(store: &Path, local_dir: &Path) -> Result<Option<u64>, O2Error> {
+    let source = canonical_as_far_as_exists(local_dir)?;
+    let store = store.canonicalize().unwrap_or_else(|_| store.to_path_buf());
+    let slot = slot(&store, &source);
     if !slot.is_dir() {
         return Ok(None);
     }
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(slot.join(LOCK_FILE))
-        .map_err(O2Error::Io)?;
-    if lock.try_lock().is_err() {
+    let Some(lock) = lock_slot(&slot)? else {
         return Err(O2Error::Invalid(format!(
             "an upload-zip of {} is running; wait for it to finish",
             local_dir.display()
         )));
-    }
+    };
     let size = std::fs::read(slot.join(KEPT_FILE))
         .ok()
         .and_then(|b| serde_json::from_slice::<Kept>(&b).ok())
         .map(|k| k.size);
-    drop(lock);
-    std::fs::remove_dir_all(&slot).map_err(O2Error::Io)?;
-    Ok(size.or(Some(0)))
+    remove_slot(&slot, lock)?;
+    Ok(Some(size.unwrap_or(0)))
 }
 
 #[cfg(test)]
@@ -621,7 +741,7 @@ mod tests {
         assert!(!reusable(
             &Kept {
                 format: 0,
-                ..kept_clone(&kept)
+                ..kept.clone()
             },
             "fp",
             "x.zip",
@@ -638,55 +758,117 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    fn kept_clone(k: &Kept) -> Kept {
-        Kept {
-            format: k.format,
-            fingerprint: k.fingerprint.clone(),
-            source: k.source.clone(),
-            name: k.name.clone(),
-            size: k.size,
-            mtime_ms: k.mtime_ms,
-        }
-    }
-
     #[tokio::test]
     async fn test_prepare_keeps_reuses_and_locks() {
         let d = tmp("prepare");
         let src = d.join("photos");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), "aaa").unwrap();
-        // The store of this test only.
-        std::env::set_var("O2CLOUD_ZIP_DIR", d.join("store"));
+        // The store inside the directory zipped (as `upload-zip ~` with the
+        // cache folder): left out of the zip.
+        let store = src.join(".cache").join("zips");
 
-        let first = prepare_zip(&src).await.unwrap();
+        let first = prepare_zip_in(&store, &src).await.unwrap();
         assert!(first.built);
         assert!(first.zip.ends_with("photos.zip"));
+        let names: Vec<String> = zip::ZipArchive::new(std::fs::File::open(&first.zip).unwrap())
+            .unwrap()
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.txt"]);
         let (zip, mtime) = (
             first.zip.clone(),
             std::fs::metadata(&first.zip).unwrap().modified().unwrap(),
         );
         // A second run while the first holds it: refused.
-        assert!(matches!(prepare_zip(&src).await, Err(O2Error::Invalid(_))));
+        assert!(matches!(
+            prepare_zip_in(&store, &src).await,
+            Err(O2Error::Invalid(_))
+        ));
         drop(first);
-        // Unchanged: the same file, untouched.
-        let again = prepare_zip(&src).await.unwrap();
+        // Unchanged (the kept zip inside it doesn't count): the same file,
+        // untouched.
+        let again = prepare_zip_in(&store, &src).await.unwrap();
         assert!(!again.built);
         assert_eq!(again.zip, zip);
         assert_eq!(std::fs::metadata(&zip).unwrap().modified().unwrap(), mtime);
         drop(again);
-        // A half-written zip of a run cut short is never taken.
+        // A half-written zip of a run cut short is never taken, nor
+        // written over in place.
         let slot = zip.parent().unwrap().to_path_buf();
         std::fs::write(slot.join("photos.zip.partial"), b"half").unwrap();
+        std::fs::write(slot.join("stray"), b"x").unwrap();
         std::fs::write(src.join("b.txt"), "b").unwrap();
-        let rebuilt = prepare_zip(&src).await.unwrap();
+        let rebuilt = prepare_zip_in(&store, &src).await.unwrap();
         assert!(rebuilt.built);
         assert!(!slot.join("photos.zip.partial").exists());
+        assert!(!slot.join("stray").exists());
         drop(rebuilt);
-        // Discarded: gone.
-        assert!(discard_zip(&src).unwrap().is_some());
+        // Discarded: gone; and with the directory gone too, still found.
+        std::fs::write(src.join("c.txt"), "c").unwrap();
+        let kept = prepare_zip_in(&store, &src).await.unwrap();
+        drop(kept);
+        let moved = d.join("elsewhere");
+        let store_out = d.join("store2");
+        std::fs::create_dir_all(&store_out).unwrap();
+        let other = prepare_zip_in(&store_out, &src).await.unwrap();
+        let other_slot = other.zip.parent().unwrap().to_path_buf();
+        drop(other);
+        assert!(discard_zip_in(&store, &src).unwrap().is_some());
         assert!(!slot.exists());
-        assert_eq!(discard_zip(&src).unwrap(), None);
-        std::env::remove_var("O2CLOUD_ZIP_DIR");
+        assert_eq!(discard_zip_in(&store, &src).unwrap(), None);
+        std::fs::rename(&src, &moved).unwrap();
+        assert!(discard_zip_in(&store_out, &src).unwrap().is_some());
+        assert!(!other_slot.exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn test_expire_and_private_dir() {
+        let d = tmp("expire");
+        let store = d.join("store");
+        private_dir(&store, false).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 3600);
+        let mk = |name: &str, files: &[&str]| {
+            let slot = store.join(name);
+            std::fs::create_dir_all(&slot).unwrap();
+            for f in files {
+                std::fs::write(slot.join(f), b"x").unwrap();
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(slot.join(f))
+                    .unwrap();
+                file.set_modified(old).unwrap();
+            }
+            slot
+        };
+        let kept_old = mk("a", &["zip.json", "x.zip"]);
+        let cut_old = mk("b", &["x.zip.partial"]);
+        let fresh = store.join("c");
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(fresh.join("zip.json"), b"{}").unwrap();
+        let held = mk("d", &["zip.json"]);
+        let lock = lock_slot(&held).unwrap().unwrap();
+        expire(&store);
+        assert!(!kept_old.exists() && !cut_old.exists());
+        assert!(fresh.exists() && held.exists());
+        drop(lock);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let open = d.join("open");
+            std::fs::create_dir_all(&open).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Fine for the store, not for a zip's own place.
+            private_dir(&open, false).unwrap();
+            assert!(matches!(private_dir(&open, true), Err(O2Error::Invalid(_))));
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(matches!(
+                private_dir(&open, false),
+                Err(O2Error::Invalid(_))
+            ));
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
