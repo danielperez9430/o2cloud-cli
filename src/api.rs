@@ -297,6 +297,11 @@ impl Progress {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Whether all of it was sent.
+    fn all_sent(&self) -> bool {
+        self.sent_all.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn idle(&self) -> Duration {
         let last = self.last.load(std::sync::atomic::Ordering::Relaxed);
         self.start
@@ -2572,7 +2577,20 @@ impl O2Client {
         path: &std::path::Path,
         offset: u64,
         auth: &AuthConfig,
-    ) -> Result<u64, O2Error> {
+    ) -> Result<UploadEnd, O2Error> {
+        let end = self.upload_file_once(meta, path, offset, auth).await?;
+        #[cfg(debug_assertions)]
+        let end = fake_unanswered(end, meta);
+        Ok(end)
+    }
+
+    async fn upload_file_once(
+        &self,
+        meta: &UploadMeta,
+        path: &std::path::Path,
+        offset: u64,
+        auth: &AuthConfig,
+    ) -> Result<UploadEnd, O2Error> {
         let url = format!("{}/sapi/upload", UPLOAD_URL);
 
         let metadata = serde_json::to_string(&RawRequest { data: meta })
@@ -2584,11 +2602,20 @@ impl O2Client {
         let mut retry = 0;
         // What `--json-lines` hashed before this piece, to start again from.
         let hashed = crate::events::hash_snapshot();
+        let mut progress;
         let resp = loop {
             crate::events::hash_restore(&hashed);
-            let resp = self
-                .send_upload(&url, meta, &metadata, path, offset, auth)
-                .await?;
+            progress = Progress::new();
+            let sent = self
+                .send_upload(&url, meta, &metadata, path, offset, auth, &progress)
+                .await;
+            let resp = match sent {
+                Ok(resp) => resp,
+                Err(e) if may_have_landed(None, progress.all_sent(), &e) => {
+                    return Ok(UploadEnd::Unanswered(e))
+                }
+                Err(e) => return Err(e),
+            };
             if !is_busy(resp.status(), false) || retry >= BUSY_RETRIES {
                 break resp;
             }
@@ -2608,14 +2635,30 @@ impl O2Client {
         };
 
         let status = resp.status();
-        let raw_body = resp.text().await?;
+        let sent_all = progress.all_sent();
+        let raw_body = match resp.text().await {
+            Ok(body) => body,
+            Err(e) => {
+                let e = O2Error::from(e);
+                return if may_have_landed(Some(status.as_u16()), sent_all, &e) {
+                    Ok(UploadEnd::Unanswered(e))
+                } else {
+                    Err(e)
+                };
+            }
+        };
 
         if !status.is_success() {
-            return Err(O2Error::Api(format!(
+            let e = O2Error::Api(format!(
                 "Upload failed (status {}): {}",
                 status,
                 truncate_utf8(&raw_body, 300)
-            )));
+            ));
+            return if may_have_landed(Some(status.as_u16()), sent_all, &e) {
+                Ok(UploadEnd::Unanswered(e))
+            } else {
+                Err(e)
+            };
         }
         if let Some(err) = sapi_error(&raw_body) {
             return Err(O2Error::Api(format!(
@@ -2625,17 +2668,18 @@ impl O2Client {
             )));
         }
 
-        let resp_data: UploadResponse = serde_json::from_str(&raw_body).map_err(|e| {
-            O2Error::Parse(format!(
+        match serde_json::from_str::<UploadResponse>(&raw_body) {
+            Ok(resp_data) => Ok(UploadEnd::Stored(resp_data.id)),
+            // Taken, but its ID got lost on the way.
+            Err(e) => Ok(UploadEnd::Unanswered(O2Error::Parse(format!(
                 "Failed to parse upload response: {} — body: {}",
                 e,
                 truncate_utf8(&raw_body, 300)
-            ))
-        })?;
-
-        Ok(resp_data.id)
+            )))),
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     /// Send one upload request: the metadata `metadata` and the
     /// `meta.size` bytes of `path` from `offset`, streamed from disk.
     async fn send_upload(
@@ -2646,6 +2690,7 @@ impl O2Client {
         path: &std::path::Path,
         offset: u64,
         auth: &AuthConfig,
+        progress: &Progress,
     ) -> Result<reqwest::Response, O2Error> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -2666,7 +2711,6 @@ impl O2Client {
         // task of its own, so the file being tracked is taken along.
         let tracked = crate::events::current();
         // Followed to give the upload up if the connection dies.
-        let progress = Progress::new();
         let moved = progress.clone();
         let size = meta.size;
         let mut read = 0u64;
@@ -2718,7 +2762,7 @@ impl O2Client {
         watched(
             self.send_sapi(req, auth),
             "upload",
-            &progress,
+            progress,
             STALL_TIMEOUT,
             UPLOAD_ANSWER_TIMEOUT,
         )
@@ -3332,6 +3376,61 @@ pub struct StorageSpace {
     /// The plan has no storage limit.
     #[serde(default)]
     pub nolimit: bool,
+}
+
+/// How an upload request ended.
+#[derive(Debug)]
+pub enum UploadEnd {
+    /// Taken: its new ID.
+    Stored(u64),
+    /// All of it was sent, but the answer didn't say it was taken: the
+    /// gateway gave up waiting (`502`, `504`), the connection went dead,
+    /// or a `2xx` couldn't be read. O2 Cloud may well have stored it (seen
+    /// listed minutes after a `504`). The error, if it hasn't.
+    Unanswered(O2Error),
+}
+
+/// Whether an upload that ended in `e` (with `status`, if one came) may
+/// have been stored all the same: only once the whole body was sent.
+fn may_have_landed(status: Option<u16>, sent_all: bool, e: &O2Error) -> bool {
+    if !sent_all {
+        return false;
+    }
+    match status {
+        Some(502) | Some(504) => true,
+        Some(s) if (200..300).contains(&s) => true,
+        Some(_) => false,
+        None => matches!(e, O2Error::Http(_) | O2Error::Stalled(_)),
+    }
+}
+
+/// For tests on a real account (debug builds only): `O2CLOUD_FAKE_UNANSWERED=n`
+/// turns the n-th upload taken into an unanswered one, as if a `504` had
+/// come, after it was stored.
+#[cfg(debug_assertions)]
+fn fake_unanswered(end: UploadEnd, meta: &UploadMeta) -> UploadEnd {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let (UploadEnd::Stored(id), Some(n)) = (
+        &end,
+        std::env::var("O2CLOUD_FAKE_UNANSWERED")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok()),
+    ) else {
+        return end;
+    };
+    if COUNT.fetch_add(1, Ordering::Relaxed) + 1 != n {
+        return end;
+    }
+    eprintln!("[test] faking a 504 for {} (stored as {})", meta.name, id);
+    crate::log::info(
+        "upload",
+        "fake 504",
+        serde_json::json!({ "name": meta.name, "id": id }),
+    );
+    UploadEnd::Unanswered(O2Error::Api(
+        "Upload failed (status 504 Gateway Timeout): (faked for a test)".into(),
+    ))
 }
 
 /// Items per page of the trash listing (what the website asks for).
@@ -3952,6 +4051,26 @@ struct UploadResponse {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_may_have_landed() {
+        let api = O2Error::Api("x".into());
+        let stalled = O2Error::Stalled("x".into());
+        // Sent whole: a gateway giving up, a 2xx that couldn't be read, a
+        // connection that died waiting for the answer.
+        for status in [502, 504, 200, 201] {
+            assert!(may_have_landed(Some(status), true, &api), "{status}");
+        }
+        assert!(may_have_landed(None, true, &stalled));
+        // Refused, or not sent whole: no.
+        for status in [400, 401, 403, 413, 500, 503] {
+            assert!(!may_have_landed(Some(status), true, &api), "{status}");
+        }
+        assert!(!may_have_landed(Some(504), false, &api));
+        assert!(!may_have_landed(None, false, &stalled));
+        assert!(!may_have_landed(None, true, &api));
+        assert!(!may_have_landed(None, true, &O2Error::SessionExpired));
+    }
 
     #[test]
     fn test_trash_page() {

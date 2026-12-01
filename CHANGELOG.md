@@ -2,6 +2,22 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.8.1] — 2026-12-02
+
+### Fixed
+- An upload O2 Cloud didn't answer is no longer taken as failed straight
+  away (#79: O2 Cloud answered `504` at the end of 4 GB parts and listed
+  them minutes later; the run stopped, and running it again too soon sent
+  the part twice). When the whole file or part was sent and the answer
+  was a `502`/`504`, a dead connection, or one that couldn't be read,
+  the upload waits for it to show up in its folder (2 min plus 4 per GB,
+  up to 20; `O2CLOUD_LANDED_WAIT`): with its name, size and date,
+  uploaded since it was sent, and never an old copy being replaced (or
+  the server's `name (1)`, where it renames). Found, the run carries on;
+  not found, it fails as before, saying to wait before running again.
+  After two waits in vain, the rest of the run doesn't wait. The time
+  bound is the server's, not the local clock's.
+
 ## [1.8.0] — 2026-12-02
 
 ### Changed

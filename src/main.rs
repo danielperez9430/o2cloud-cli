@@ -105,6 +105,7 @@ impl UploadFlags {
             update: false,
             dry_run: false,
             trash_duplicates: false,
+            not_these: Vec::new(),
         }
     }
 }
