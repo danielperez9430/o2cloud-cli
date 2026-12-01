@@ -109,6 +109,40 @@ impl UploadFlags {
     }
 }
 
+/// What `trash` does. IDs are those `o2cloud trash` lists; as a folder
+/// and a file can have the same ID, `folder:<id>` or `file:<id>` says which.
+#[derive(Subcommand)]
+enum TrashAction {
+    /// List what is in the trash (the default)
+    List,
+
+    /// Bring folders and files back where they were (a folder with
+    /// everything in it)
+    Restore {
+        /// IDs from `o2cloud trash` (or folder:<id>, file:<id>)
+        #[arg(required = true, num_args = 1..)]
+        ids: Vec<String>,
+    },
+
+    /// Delete for good folders and files in the trash (it can't be undone)
+    Rm {
+        /// IDs from `o2cloud trash` (or folder:<id>, file:<id>)
+        #[arg(required = true, num_args = 1..)]
+        ids: Vec<String>,
+
+        /// Don't ask before deleting (needed without a terminal)
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+
+    /// Delete for good everything in the trash (it can't be undone)
+    Empty {
+        /// Don't ask before emptying (needed without a terminal)
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Log in to O2 Cloud (opens a login window)
@@ -502,6 +536,18 @@ enum Commands {
         /// `preview`: signed URLs that open without the session for a
         /// while; keep the output private)
         #[arg(long)]
+        json: bool,
+    },
+
+    /// What is in O2 Cloud's trash; restore it, delete it for good, or
+    /// empty the trash. Folders in the trash still count toward the
+    /// account's folder limit (FOL-1035) until deleted for good
+    Trash {
+        #[command(subcommand)]
+        action: Option<TrashAction>,
+
+        /// Print JSON instead of messages
+        #[arg(long, global = true)]
         json: bool,
     },
 
@@ -1211,6 +1257,24 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             ops::show_thumbnails(&client, &auth, &ids, json).await?;
         }
 
+        Commands::Trash { action, json } => {
+            let (client, auth) = require_client_and_auth().await?;
+            match action {
+                None | Some(TrashAction::List) => {
+                    ops::trash::list_trash(&client, &auth, json).await?
+                }
+                Some(TrashAction::Restore { ids }) => {
+                    ops::trash::restore(&client, &auth, &ids, json).await?
+                }
+                Some(TrashAction::Rm { ids, yes }) => {
+                    ops::trash::purge(&client, &auth, &ids, yes, json).await?
+                }
+                Some(TrashAction::Empty { yes }) => {
+                    ops::trash::empty(&client, &auth, yes, json).await?
+                }
+            }
+        }
+
         Commands::Quota { json } => {
             let (client, auth) = require_client_and_auth().await?;
             ops::show_quota(&client, &auth, json).await?;
@@ -1247,6 +1311,10 @@ async fn main() {
             | Commands::Find { .. }
             | Commands::Status { .. }
             | Commands::Quota { .. }
+            | Commands::Trash {
+                action: None | Some(TrashAction::List),
+                ..
+            }
             | Commands::Shares { .. }
             | Commands::Labels { .. }
             | Commands::Media { .. }

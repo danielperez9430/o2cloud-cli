@@ -16,6 +16,7 @@ mod media;
 pub use media::{list_media_kind, show_thumbnails, MediaKind};
 mod mirror;
 pub use mirror::DEFAULT_DELETE_MAX;
+pub mod trash;
 
 // ------------------------------------------------------------------
 // List
@@ -6931,9 +6932,14 @@ pub async fn make_folder(
 
 /// Print the storage quota and usage.
 pub async fn show_quota(client: &O2Client, auth: &AuthConfig, json: bool) -> Result<(), O2Error> {
-    let space = client.storage_space(auth).await?;
+    // The limits are extra: quota works without them.
+    let (space, limits) = tokio::join!(client.storage_space(auth), client.account_limits(auth));
+    let space = space?;
+    let limits = limits.unwrap_or_default();
     if json {
-        print_json(&serde_json::json!(space));
+        let mut v = serde_json::json!(space);
+        v["limits"] = serde_json::json!(limits);
+        print_json(&v);
         return Ok(());
     }
     if space.nolimit {
@@ -6952,7 +6958,14 @@ pub async fn show_quota(client: &O2Client, auth: &AuthConfig, json: bool) -> Res
         );
         println!("Free:   {}", format_size(space.free));
     }
-    println!("Trash:  {}", format_size(space.softdeleted));
+    match limits.trash_expiry_minutes {
+        Some(minutes) => println!(
+            "Trash:  {} (deleted for good {} days after; `o2cloud trash` lists it)",
+            format_size(space.softdeleted),
+            minutes / (60 * 24)
+        ),
+        None => println!("Trash:  {}", format_size(space.softdeleted)),
+    }
     Ok(())
 }
 
