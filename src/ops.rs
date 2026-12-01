@@ -2451,12 +2451,33 @@ fn folders_to_create(
     folders: &[crate::api::FolderEntry],
     root_parent: u64,
 ) -> usize {
-    let mut map: HashMap<&Path, Option<u64>> = HashMap::new();
-    let top = match top_name {
-        Some(name) => find_folder(folders, name, root_parent),
-        None => Some(root_parent),
+    /// A folder: one the cloud has, or the n-th to be created.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Node {
+        Known(u64),
+        New(usize),
+    }
+    // New folders by parent and the name O2 Cloud keeps (two local names
+    // it keeps as one, `trip 📷` and `trip 🎉`, are one folder there).
+    let mut created: HashMap<(Node, String), usize> = HashMap::new();
+    let mut place = |parent: Node, name: &str| -> Node {
+        if let Node::Known(p) = parent {
+            if let Some(id) = find_folder(folders, name, p) {
+                return Node::Known(id);
+            }
+        }
+        let next = created.len();
+        Node::New(
+            *created
+                .entry((parent, o2_name(name).into_owned()))
+                .or_insert(next),
+        )
     };
-    let mut new = usize::from(top.is_none());
+    let top = match top_name {
+        Some(name) => place(Node::Known(root_parent), name),
+        None => Node::Known(root_parent),
+    };
+    let mut map: HashMap<&Path, Node> = HashMap::new();
     map.insert(local_dir, top);
     let mut dirs: Vec<&PathBuf> = entries
         .iter()
@@ -2473,11 +2494,10 @@ fn folders_to_create(
             .file_name()
             .map(|n| n.to_string_lossy())
             .unwrap_or_default();
-        let id = parent.and_then(|p| find_folder(folders, &name, p));
-        new += usize::from(id.is_none());
-        map.insert(dir, id);
+        let node = place(parent, &name);
+        map.insert(dir, node);
     }
-    new
+    created.len()
 }
 
 /// Why an upload needing `new` folders won't fit in an account with
@@ -3678,18 +3698,14 @@ pub async fn upload_dir(
     );
     if new_folders > 0 {
         let live = existing_folders.iter().filter(|f| f.name != "/").count();
+        // Only as much of the trash as could make the difference.
+        let room = crate::api::MAX_FOLDERS.saturating_sub(live + new_folders);
         let trashed = if live + new_folders > crate::api::MAX_FOLDERS {
             0
         } else {
             client
-                .trash_items(auth)
+                .trash_folders_at_least(room + 1, auth)
                 .await
-                .map(|l| {
-                    l.items
-                        .iter()
-                        .filter(|i| i.kind == crate::api::TrashKind::Folder)
-                        .count()
-                })
                 .unwrap_or(0)
         };
         if let Some(problem) = folder_limit_problem(live, trashed, new_folders) {
@@ -7528,6 +7544,16 @@ mod tests {
             folders_to_create(dir, &entries[..1], Some("bk"), &folders, 1),
             0
         );
+        // Two local names O2 Cloud keeps as one folder count once, and so
+        // does what is inside them under one name.
+        let twins = vec![
+            d("/l/bk"),
+            d("/l/bk/trip 📷"),
+            d("/l/bk/trip 🎉"),
+            d("/l/bk/trip 📷/day"),
+            d("/l/bk/trip 🎉/day"),
+        ];
+        assert_eq!(folders_to_create(dir, &twins, Some("bk"), &folders, 1), 2);
     }
 
     #[test]
