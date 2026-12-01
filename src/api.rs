@@ -3400,7 +3400,12 @@ fn may_have_landed(status: Option<u16>, sent_all: bool, e: &O2Error) -> bool {
         Some(502) | Some(504) => true,
         Some(s) if (200..300).contains(&s) => true,
         Some(_) => false,
-        None => matches!(e, O2Error::Http(_) | O2Error::Stalled(_)),
+        // Not a connection that never reached the server.
+        None => match e {
+            O2Error::Http(err) => !(err.is_connect() || err.is_builder()),
+            O2Error::Stalled(_) => true,
+            _ => false,
+        },
     }
 }
 
