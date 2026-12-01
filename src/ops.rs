@@ -2441,6 +2441,68 @@ fn find_folder(folders: &[crate::api::FolderEntry], name: &str, parent: u64) -> 
         .map(|f| f.id)
 }
 
+/// How many folders an upload of `entries` (the local directory's, itself
+/// first) would create: those the cloud doesn't have yet under their
+/// parent, everything below a new folder included.
+fn folders_to_create(
+    local_dir: &Path,
+    entries: &[(PathBuf, bool)],
+    top_name: Option<&str>,
+    folders: &[crate::api::FolderEntry],
+    root_parent: u64,
+) -> usize {
+    let mut map: HashMap<&Path, Option<u64>> = HashMap::new();
+    let top = match top_name {
+        Some(name) => find_folder(folders, name, root_parent),
+        None => Some(root_parent),
+    };
+    let mut new = usize::from(top.is_none());
+    map.insert(local_dir, top);
+    let mut dirs: Vec<&PathBuf> = entries
+        .iter()
+        .filter(|(p, is_dir)| *is_dir && p != local_dir)
+        .map(|(p, _)| p)
+        .collect();
+    dirs.sort_by_key(|p| p.as_os_str().len());
+    for dir in dirs {
+        let parent = dir
+            .parent()
+            .and_then(|p| map.get(p).copied())
+            .unwrap_or(top);
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let id = parent.and_then(|p| find_folder(folders, &name, p));
+        new += usize::from(id.is_none());
+        map.insert(dir, id);
+    }
+    new
+}
+
+/// Why an upload needing `new` folders won't fit in an account with
+/// `live` folders and at least `trashed` in the trash, if it won't.
+fn folder_limit_problem(live: usize, trashed: usize, new: usize) -> Option<String> {
+    let max = crate::api::MAX_FOLDERS;
+    if live + trashed + new <= max {
+        return None;
+    }
+    let trash = if trashed > 0 {
+        format!(
+            " and {} in the trash (they count until deleted for good: `o2cloud trash empty`)",
+            trashed
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "this needs {} new folder(s), but the account has {} folder(s){} and O2 Cloud allows \
+         {} in all (FOL-1035): it would stop when it reached them. Upload fewer folders at a \
+         time, or make room",
+        new, live, trash, max
+    ))
+}
+
 /// `err` with the reason, if O2 Cloud rejected the JPEG at `path`
 /// (`MED-1000`) because of a colour profile it can't read.
 fn explain_rejection(err: O2Error, path: &Path) -> O2Error {
@@ -3603,6 +3665,40 @@ pub async fn upload_dir(
             crate::warn!("⚠ {}", message);
         }
     }
+    // O2 Cloud's folder limit: an upload that needs more folders than the
+    // account has room for would stop at the last one it could create.
+    // The trash counts too (only the folders it lists are known: what is
+    // inside them counts as well, so this can only say too few).
+    let new_folders = folders_to_create(
+        local_dir,
+        &entries,
+        top_name.as_deref(),
+        &existing_folders,
+        root_parent,
+    );
+    if new_folders > 0 {
+        let live = existing_folders.iter().filter(|f| f.name != "/").count();
+        let trashed = if live + new_folders > crate::api::MAX_FOLDERS {
+            0
+        } else {
+            client
+                .trash_items(auth)
+                .await
+                .map(|l| {
+                    l.items
+                        .iter()
+                        .filter(|i| i.kind == crate::api::TrashKind::Folder)
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        if let Some(problem) = folder_limit_problem(live, trashed, new_folders) {
+            if !opts.dry_run {
+                return Err(O2Error::Invalid(problem));
+            }
+            crate::warn!("⚠ {}", problem);
+        }
+    }
     // --delete also takes the extra copies of a file there more than once
     // under its name; not when it holds back (two local names O2 Cloud
     // keeps as one would make the copies of one look like the other's).
@@ -4156,7 +4252,7 @@ pub async fn upload_dir(
             "dry_run": true, "upload": n("upload"), "update": n("update"),
             "resume": n("resume"), "unchanged": n("unchanged"), "older": n("older"),
             "differs": n("differs"), "conflicts": n("conflict"), "empty": empty_images,
-            "beyond_limits": beyond_limits.len(),
+            "beyond_limits": beyond_limits.len(), "new_folders": new_folders,
         });
         if mirror.is_some() {
             summary["delete"] = to_delete.into();
@@ -7397,6 +7493,57 @@ mod tests {
             safe_local_file_name("a\tb.txt", false).as_deref(),
             Some("a_b.txt")
         );
+    }
+
+    #[test]
+    fn test_folders_to_create() {
+        let f = |id, name: &str, parentid| crate::api::FolderEntry {
+            id,
+            name: name.into(),
+            parentid,
+        };
+        // The cloud has /bk and /bk/a; locally bk/{a/x, b/y/z}.
+        let folders = vec![f(1, "/", 0), f(2, "bk", 1), f(3, "a", 2)];
+        let d = |p: &str| (PathBuf::from(p), true);
+        let entries = vec![
+            d("/l/bk"),
+            d("/l/bk/a"),
+            d("/l/bk/a/x"),
+            d("/l/bk/b"),
+            d("/l/bk/b/y"),
+            d("/l/bk/b/y/z"),
+            (PathBuf::from("/l/bk/a/file.txt"), false),
+        ];
+        let dir = Path::new("/l/bk");
+        // a/x, b, b/y, b/y/z.
+        assert_eq!(folders_to_create(dir, &entries, Some("bk"), &folders, 1), 4);
+        // Into a new top folder: everything, itself included.
+        assert_eq!(
+            folders_to_create(dir, &entries, Some("new"), &folders, 1),
+            6
+        );
+        // A root's contents go straight into the target (here /bk).
+        assert_eq!(folders_to_create(dir, &entries, None, &folders, 2), 4);
+        assert_eq!(
+            folders_to_create(dir, &entries[..1], Some("bk"), &folders, 1),
+            0
+        );
+    }
+
+    #[test]
+    fn test_folder_limit_problem() {
+        let max = crate::api::MAX_FOLDERS;
+        assert_eq!(folder_limit_problem(4, 0, max - 4), None);
+        let m = folder_limit_problem(4, 0, max - 3).unwrap();
+        assert!(
+            m.contains("9997 new") && m.contains("FOL-1035") && !m.contains("trash"),
+            "{m}"
+        );
+        assert_eq!(folder_limit_problem(4, 10, max - 14), None);
+        let m = folder_limit_problem(4, 10, max - 13).unwrap();
+        assert!(m.contains("10 in the trash"), "{m}");
+        // pinta101's backup (discussion #76) into a nearly empty account.
+        assert!(folder_limit_problem(4, 0, 34_803).is_some());
     }
 
     #[test]
