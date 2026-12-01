@@ -3358,7 +3358,15 @@ fn parse_trash_page(raw: &str) -> Result<(Vec<TrashItem>, Option<String>), O2Err
             truncate_utf8(raw, 300)
         ))
     })?;
+    // Anything but the shape it has would read as an empty trash, and a
+    // check afterwards would take everything for done.
     let data = &v["data"];
+    if !data.is_object() || !(data["entries"].is_null() || data["entries"].is_array()) {
+        return Err(O2Error::Parse(format!(
+            "Unexpected trash listing: {}",
+            truncate_utf8(raw, 300)
+        )));
+    }
     let entries = data["entries"].as_array().cloned().unwrap_or_default();
     let mut items = Vec::new();
     for e in &entries {
@@ -3387,6 +3395,12 @@ fn parse_trash_page(raw: &str) -> Result<(Vec<TrashItem>, Option<String>), O2Err
         .filter(|c| !c.is_empty())
         .map(str::to_string);
     Ok((items, cursor))
+}
+
+/// Whether a file from the trash is of a kind O2 Cloud's restore request
+/// takes.
+pub fn restorable_file(item: &TrashItem) -> bool {
+    item.kind == TrashKind::File && restore_key(item.mediatype.as_deref()).is_some()
 }
 
 /// The key a file's ID goes under to restore it, by its `mediatype`.
@@ -3480,7 +3494,8 @@ fn parse_limits(raw: &str) -> Result<Limits, O2Error> {
     } else {
         &v
     };
-    let get = |key: &str| o.get(key).and_then(json_u64);
+    // 0 would mean no limit, or none set: as good as not said.
+    let get = |key: &str| o.get(key).and_then(json_u64).filter(|&n| n > 0);
     Ok(Limits {
         trash_expiry_minutes: get("trash.cleanup.items-expire-time-in-minutes"),
         folder_move_items: get("folders.move-updates-limit"),
@@ -3938,7 +3953,15 @@ mod tests {
         ] {
             assert_eq!(parse_trash_page(raw).unwrap(), (vec![], None));
         }
-        assert!(parse_trash_page("<html>").is_err());
+        // Not a listing: an error, not an empty trash.
+        for raw in [
+            "<html>",
+            r#"{"success":"ok"}"#,
+            r#"{"data":[]}"#,
+            r#"{"data":{"entries":{}}}"#,
+        ] {
+            assert!(parse_trash_page(raw).is_err(), "{raw}");
+        }
     }
 
     fn trashed(id: u64, kind: TrashKind, mediatype: Option<&str>) -> TrashItem {
@@ -3969,6 +3992,9 @@ mod tests {
         assert!(restore_files_body(&[]).is_err());
         let folder = trashed(6, TrashKind::Folder, None);
         assert!(restore_files_body(&[&a, &folder]).is_err());
+        // A folder never goes with the files, whatever it says it is.
+        let folder = trashed(6, TrashKind::Folder, Some("file"));
+        assert!(restore_files_body(&[&folder]).is_err());
         let odd = trashed(7, TrashKind::File, Some("document"));
         assert!(restore_files_body(&[&a, &odd]).is_err());
         let none = trashed(8, TrashKind::File, None);
@@ -4026,6 +4052,10 @@ mod tests {
         assert_eq!(parse_limits(raw).unwrap(), want);
         assert_eq!(
             parse_limits(r#"{"folders.move-updates-limit":"many"}"#).unwrap(),
+            Limits::default()
+        );
+        assert_eq!(
+            parse_limits(r#"{"trash.cleanup.items-expire-time-in-minutes":"0"}"#).unwrap(),
             Limits::default()
         );
         assert!(parse_limits("nope").is_err());

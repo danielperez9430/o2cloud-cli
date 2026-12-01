@@ -132,7 +132,8 @@ fn kind_name(item: &TrashItem) -> &'static str {
 /// When O2 Cloud deletes it by itself, if the account says how long the
 /// trash keeps things.
 fn expires_ms(item: &TrashItem, expiry_minutes: Option<u64>) -> Option<u64> {
-    Some(item.deleted_ms? + expiry_minutes? * 60_000)
+    item.deleted_ms?
+        .checked_add(expiry_minutes?.checked_mul(60_000)?)
 }
 
 /// The name to show: a folder ends in `/`, and one with no name says so.
@@ -260,6 +261,9 @@ struct Outcome {
     failed: Vec<serde_json::Value>,
     /// The trash could be listed afterwards to check what happened.
     verified: bool,
+    /// The first request that failed, kept as it was (its kind says whether
+    /// trying again may work).
+    first_error: Option<O2Error>,
 }
 
 fn entry(item: &TrashItem) -> serde_json::Value {
@@ -280,28 +284,66 @@ fn still_there(item: &TrashItem, listing: &TrashListing) -> bool {
         .any(|i| i.kind == item.kind && i.id == item.id)
 }
 
+/// Whether a request sent for an item did what it should. `listed`: whether
+/// the trash still lists it afterwards (`None`: it couldn't be listed);
+/// `error`: what the request answered; `confirmed`: whether the account
+/// shows the result (a restored item in use again, a deleted one not in
+/// use), `None` if that couldn't be checked. Gone from the trash isn't
+/// enough when it can be checked: something else may have restored or
+/// deleted it meanwhile. `unconfirmed` says what happened then.
+fn fate(
+    listed: Option<bool>,
+    error: Option<&str>,
+    confirmed: Option<bool>,
+    unconfirmed: &str,
+) -> Result<(), String> {
+    match (listed, confirmed, error) {
+        (Some(true), _, e) => Err(e.unwrap_or("still in the trash").to_string()),
+        (Some(false), Some(true), _) => Ok(()),
+        (Some(false), Some(false), _) => Err(unconfirmed.to_string()),
+        (_, _, None) => Ok(()),
+        (_, _, Some(e)) => Err(e.to_string()),
+    }
+}
+
 /// The error a command returns when some (or all) of its items failed.
-fn outcome_error(outcome: &Outcome, what: &str) -> Option<O2Error> {
+fn outcome_error(outcome: &mut Outcome, what: &str) -> Option<O2Error> {
     if outcome.failed.is_empty() {
         return None;
     }
-    let first = outcome.failed[0]["error"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
     if outcome.done.is_empty() {
-        Some(O2Error::Api(format!(
+        if let Some(e) = outcome.first_error.take() {
+            return Some(e);
+        }
+        let first = outcome.failed[0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        return Some(O2Error::Api(format!(
             "nothing could be {}: {}",
             what, first
-        )))
-    } else {
-        Some(O2Error::Partial(format!(
-            "{} of {} could not be {}",
-            outcome.failed.len(),
-            outcome.failed.len() + outcome.done.len(),
-            what
-        )))
+        )));
     }
+    Some(O2Error::Partial(format!(
+        "{} of {} could not be {}",
+        outcome.failed.len(),
+        outcome.failed.len() + outcome.done.len(),
+        what
+    )))
+}
+
+/// The files of `ids` O2 Cloud has in use, a chunk at a time (a file in
+/// the trash isn't returned).
+async fn live_files(
+    client: &O2Client,
+    auth: &AuthConfig,
+    ids: &[u64],
+) -> Result<Vec<crate::api::MediaItem>, O2Error> {
+    let mut found = Vec::new();
+    for chunk in ids.chunks(TRASH_CHUNK) {
+        found.extend(client.get_media_by_ids(chunk, auth).await?);
+    }
+    Ok(found)
 }
 
 /// `o2cloud trash restore <id>...`: bring folders and files back where
@@ -318,21 +360,62 @@ pub async fn restore(
     let (folders, files): (Vec<&TrashItem>, Vec<&TrashItem>) =
         chosen.iter().partition(|i| i.kind == TrashKind::Folder);
 
-    // Folders one by one (the only way O2 Cloud takes them); a failure is
-    // kept until the listing afterwards says whether it did happen.
+    let mut outcome = Outcome::default();
+    // A failure is kept until the listing afterwards says whether it did
+    // happen after all.
     let mut errors: HashMap<(bool, u64), String> = HashMap::new();
     let mut new_names: HashMap<u64, String> = HashMap::new();
-    for item in &folders {
-        match client.restore_trashed_folder(item, auth).await {
-            Ok(Some(name)) => {
-                new_names.insert(item.id, name);
-            }
-            Ok(None) => {}
-            Err(O2Error::SessionExpired) => return Err(O2Error::SessionExpired),
-            Err(e) => {
-                errors.insert((true, item.id), e.to_string());
+    let mut note = |outcome: &mut Outcome, key, e: O2Error| {
+        errors.insert(key, e.to_string());
+        outcome.first_error.get_or_insert(e);
+    };
+
+    // Folders one by one (the only way O2 Cloud takes them). One inside
+    // another trashed folder can't be restored on its own (FOL-1004): if
+    // that folder came back meanwhile, it's tried again.
+    let mut pending: Vec<&TrashItem> = folders.clone();
+    for round in 0..2 {
+        let mut retry = Vec::new();
+        let mut any_back = false;
+        for item in pending {
+            match client.restore_trashed_folder(item, auth).await {
+                Ok(name) => {
+                    any_back = true;
+                    if let Some(name) = name {
+                        new_names.insert(item.id, name);
+                    }
+                }
+                Err(O2Error::SessionExpired) => return Err(O2Error::SessionExpired),
+                Err(e) if round == 0 && e.to_string().contains("FOL-1004") => retry.push((item, e)),
+                Err(e) => note(&mut outcome, (true, item.id), e),
             }
         }
+        if retry.is_empty() {
+            break;
+        }
+        if !any_back || round == 1 {
+            for (item, e) in retry {
+                note(&mut outcome, (true, item.id), e);
+            }
+            break;
+        }
+        pending = retry.into_iter().map(|(item, _)| item).collect();
+    }
+
+    // Files in requests of a chunk each (O2 Cloud restores none of a
+    // request if one fails), leaving out those it couldn't take.
+    let (files, odd): (Vec<&TrashItem>, Vec<&TrashItem>) = files
+        .into_iter()
+        .partition(|i| crate::api::restorable_file(i));
+    for item in odd {
+        note(
+            &mut outcome,
+            (false, item.id),
+            O2Error::Invalid(format!(
+                "the trash says it's a '{}', which this version can't restore",
+                item.mediatype.as_deref().unwrap_or("?")
+            )),
+        );
     }
     for chunk in files.chunks(TRASH_CHUNK) {
         match client.restore_trashed_files(chunk, auth).await {
@@ -342,94 +425,86 @@ pub async fn restore(
                 for item in chunk {
                     errors.insert((false, item.id), e.to_string());
                 }
+                outcome.first_error.get_or_insert(e);
             }
         }
     }
 
-    // What the trash has now says what came back.
+    // What the trash and the account have now say what came back.
     let after = client.trash_items(auth).await;
-    let mut outcome = Outcome {
-        verified: after.as_ref().is_ok_and(|l| !l.truncated),
-        ..Default::default()
-    };
-    let restored: Vec<&TrashItem> = chosen
-        .iter()
-        .filter(|item| {
-            let key = (item.kind == TrashKind::Folder, item.id);
-            match &after {
-                Ok(l) if !l.truncated => !still_there(item, l),
-                _ => !errors.contains_key(&key),
-            }
-        })
-        .collect();
-    for item in &chosen {
-        if !restored
-            .iter()
-            .any(|r| r.kind == item.kind && r.id == item.id)
-        {
-            let key = (item.kind == TrashKind::Folder, item.id);
-            let why = errors
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| "still in the trash".into());
-            outcome.failed.push(failed_entry(item, &why));
-        }
-    }
-
-    // Where each came back, and what O2 Cloud did with its name.
-    let live_folders = client.get_all_folders_now(auth).await.unwrap_or_default();
-    let folder_name: HashMap<u64, String> = live_folders
-        .iter()
-        .map(|f| (f.id, f.name.clone()))
-        .collect();
-    let file_ids: Vec<u64> = restored
+    outcome.verified = after.as_ref().is_ok_and(|l| !l.truncated);
+    let live_folders = client.get_all_folders_now(auth).await;
+    let gone_files: Vec<u64> = chosen
         .iter()
         .filter(|i| i.kind == TrashKind::File)
         .map(|i| i.id)
         .collect();
-    let media = if file_ids.is_empty() {
-        Vec::new()
-    } else {
-        client
-            .get_media_by_ids(&file_ids, auth)
-            .await
-            .unwrap_or_default()
-    };
+    let media = live_files(client, auth, &gone_files).await;
     let mut warnings = Vec::new();
+    if live_folders.is_err() || media.is_err() {
+        warnings.push(
+            "where some came back couldn't be looked up; `o2cloud find` shows it".to_string(),
+        );
+    }
+    let empty_folders = Vec::new();
+    let all_folders = live_folders.as_ref().unwrap_or(&empty_folders);
+    let folder_name: HashMap<u64, String> =
+        all_folders.iter().map(|f| (f.id, f.name.clone())).collect();
+    let path_in = |dir: u64, name: &str| {
+        let dir = resolve_path(dir, &folder_name, all_folders);
+        if dir == "/" {
+            format!("/{}", name)
+        } else {
+            format!("{}/{}", dir, name)
+        }
+    };
+
     let mut siblings: HashMap<u64, Vec<crate::api::MediaItem>> = HashMap::new();
-    for item in &restored {
+    for item in &chosen {
+        let key = (item.kind == TrashKind::Folder, item.id);
+        let listed = match &after {
+            Ok(l) if !l.truncated => Some(still_there(item, l)),
+            _ => None,
+        };
+        let back_folder = all_folders.iter().find(|f| f.id == item.id);
+        let back_file = media
+            .as_ref()
+            .ok()
+            .and_then(|m| m.iter().find(|m| m.id == item.id));
+        let confirmed = match item.kind {
+            TrashKind::Folder => live_folders.as_ref().ok().map(|_| back_folder.is_some()),
+            _ => media.as_ref().ok().map(|_| back_file.is_some()),
+        };
+        if let Err(why) = fate(
+            listed,
+            errors.get(&key).map(String::as_str),
+            confirmed,
+            "it's no longer in the trash, but it isn't back either (deleted for good meanwhile?)",
+        ) {
+            outcome.failed.push(failed_entry(item, &why));
+            continue;
+        }
+
         let mut e = entry(item);
-        if item.kind == TrashKind::Folder {
-            let now = new_names.get(&item.id).cloned().or_else(|| {
-                live_folders
-                    .iter()
-                    .find(|f| f.id == item.id)
-                    .map(|f| f.name.clone())
-            });
-            if let Some(now) = &now {
-                e["name"] = now.clone().into();
-                if *now != item.name {
-                    warnings.push(format!(
-                        "{}/: came back as {}/, as a folder of that name is there again",
-                        item.name, now
-                    ));
-                }
+        if let Some(folder) = back_folder {
+            let now = new_names
+                .get(&item.id)
+                .cloned()
+                .unwrap_or_else(|| folder.name.clone());
+            if now != item.name {
+                warnings.push(format!(
+                    "{}/: came back as {}/, as a folder of that name is there again",
+                    item.name, now
+                ));
             }
-            if folder_name.contains_key(&item.id) {
-                e["path"] = resolve_path(item.id, &folder_name, &live_folders).into();
-            }
-            e["folder_id"] = item.id.into();
-        } else if let Some(m) = media.iter().find(|m| m.id == item.id) {
-            let parent = m.folderid;
-            e["folder_id"] = parent.into();
-            match parent {
+            e["path"] = path_in(folder.parentid, &now).into();
+            e["name"] = now.into();
+            e["folder_id"] = folder.parentid.into();
+        } else if let Some(m) = back_file {
+            match m.folderid {
                 Some(fid) if folder_name.contains_key(&fid) => {
-                    let dir = resolve_path(fid, &folder_name, &live_folders);
-                    let path = if dir == "/" {
-                        format!("/{}", item.name)
-                    } else {
-                        format!("{}/{}", dir, item.name)
-                    };
+                    let path = path_in(fid, &item.name);
+                    e["folder_id"] = fid.into();
                     e["path"] = path.clone().into();
                     if let std::collections::hash_map::Entry::Vacant(slot) = siblings.entry(fid) {
                         slot.insert(client.get_folder_media(fid, auth).await.unwrap_or_default());
@@ -446,12 +521,29 @@ pub async fn restore(
                         ));
                     }
                 }
-                Some(fid) => warnings.push(format!(
-                    "{}: restored, but its folder (ID {}) is in the trash or inside a trashed \
-                     folder, so it isn't seen: restore that folder too",
-                    item.name, fid
-                )),
-                None => {}
+                // Back in a folder that is still in the trash: nothing would
+                // show it, and deleting that folder for good would take it.
+                // It goes back to the trash.
+                Some(fid) if live_folders.is_ok() => {
+                    let why = format!(
+                        "its folder (ID {}) is in the trash, where it would be hidden, so it was \
+                         put back in the trash: restore that folder instead",
+                        fid
+                    );
+                    match client.delete_files(&[item.id], auth).await {
+                        Ok(()) => {
+                            outcome.failed.push(failed_entry(item, &why));
+                            continue;
+                        }
+                        Err(_) => warnings.push(format!(
+                            "{}: restored into its folder (ID {}), which is in the trash, so it \
+                             isn't seen: restore that folder too",
+                            item.name, fid
+                        )),
+                    }
+                    e["folder_id"] = fid.into();
+                }
+                other => e["folder_id"] = other.into(),
             }
         }
         outcome.done.push(e);
@@ -485,7 +577,7 @@ pub async fn restore(
             crate::warn!("  ⚠ {}", w);
         }
     }
-    match outcome_error(&outcome, "restored") {
+    match outcome_error(&mut outcome, "restored") {
         Some(e) => Err(e),
         None => Ok(()),
     }
@@ -511,34 +603,32 @@ fn confirm(what: &str, yes: bool) -> Result<bool, O2Error> {
     Ok(input.trim().eq_ignore_ascii_case("y"))
 }
 
-/// "2 folder(s) and 3 file(s) (1.2 MB)".
+/// "2 folder(s), with everything in them, and 3 file(s) (1.2 MB in the
+/// files)".
 fn describe(items: &[TrashItem]) -> String {
     let (folders, files) = count(items);
     let bytes: u64 = items.iter().filter_map(|i| i.size).sum();
-    let mut s = format!("{} folder(s) and {} file(s)", folders, files);
+    let inside = if folders > 0 {
+        ", with everything in them,"
+    } else {
+        ""
+    };
+    let mut s = format!("{} folder(s){} and {} file(s)", folders, inside, files);
     if bytes > 0 {
         s.push_str(&format!(" ({} in the files)", format_size(bytes)));
     }
     s
 }
 
-fn print_aborted(json: bool, key: &str) {
-    if json {
-        print_json(&serde_json::json!({ key: [], "aborted": true }));
-    } else {
-        eprintln!("Aborted.");
-    }
-}
-
 /// Of `items` (read from the trash), those O2 Cloud has in use: folders
 /// in the folder list, files it returns as files. Deleting them "for good"
-/// would delete live things, so any is a reason to stop.
+/// would delete live things.
 async fn in_use(
     client: &O2Client,
     auth: &AuthConfig,
-    items: &[TrashItem],
-) -> Result<Vec<u64>, O2Error> {
-    let mut live = Vec::new();
+    items: &[&TrashItem],
+) -> Result<HashSet<(bool, u64)>, O2Error> {
+    let mut live = HashSet::new();
     if items.iter().any(|i| i.kind == TrashKind::Folder) {
         let folders: HashSet<u64> = client
             .get_all_folders_now(auth)
@@ -550,7 +640,7 @@ async fn in_use(
             items
                 .iter()
                 .filter(|i| i.kind == TrashKind::Folder && folders.contains(&i.id))
-                .map(|i| i.id),
+                .map(|i| (true, i.id)),
         );
     }
     let file_ids: Vec<u64> = items
@@ -558,16 +648,12 @@ async fn in_use(
         .filter(|i| i.kind == TrashKind::File)
         .map(|i| i.id)
         .collect();
-    for chunk in file_ids.chunks(TRASH_CHUNK) {
-        // A file in the trash isn't returned; one that is, is in use.
-        live.extend(
-            client
-                .get_media_by_ids(chunk, auth)
-                .await?
-                .iter()
-                .map(|m| m.id),
-        );
-    }
+    live.extend(
+        live_files(client, auth, &file_ids)
+            .await?
+            .iter()
+            .map(|m| (false, m.id)),
+    );
     Ok(live)
 }
 
@@ -583,15 +669,22 @@ pub async fn purge(
     let targets = parse_targets(args)?;
     let chosen = select(&targets, &client.trash_items(auth).await?)?;
     if !confirm(&format!("delete for good {}", describe(&chosen)), yes)? {
-        print_aborted(json, "deleted");
+        if json {
+            print_json(&serde_json::json!({
+                "deleted": [], "failed": [], "verified": false, "aborted": true,
+            }));
+        } else {
+            eprintln!("Aborted.");
+        }
         return Ok(());
     }
     // The question may have waited a while: list again, and send only what
     // is still in the trash and not in use.
     let chosen = select(&targets, &client.trash_items(auth).await?)?;
-    let live = in_use(client, auth, &chosen).await?;
+    let refs: Vec<&TrashItem> = chosen.iter().collect();
+    let live = in_use(client, auth, &refs).await?;
     if !live.is_empty() {
-        let list: Vec<String> = live.iter().map(u64::to_string).collect();
+        let list: Vec<String> = live.iter().map(|(_, id)| id.to_string()).collect();
         return Err(O2Error::Invalid(format!(
             "{} is in use, not only in the trash (it was just restored?): nothing was deleted",
             list.join(", ")
@@ -607,6 +700,7 @@ pub async fn purge(
 
     let (folders, files): (Vec<&TrashItem>, Vec<&TrashItem>) =
         chosen.iter().partition(|i| i.kind == TrashKind::Folder);
+    let mut outcome = Outcome::default();
     let mut errors: HashMap<(bool, u64), String> = HashMap::new();
     for (is_folder, group) in [(false, &files), (true, &folders)] {
         for chunk in group.chunks(TRASH_CHUNK) {
@@ -617,30 +711,32 @@ pub async fn purge(
                     for item in chunk {
                         errors.insert((is_folder, item.id), e.to_string());
                     }
+                    outcome.first_error.get_or_insert(e);
                 }
             }
         }
     }
 
+    // Gone from the trash is deleted, unless it is in use again (restored
+    // meanwhile by something else).
     let after = client.trash_items(auth).await;
-    let mut outcome = Outcome {
-        verified: after.as_ref().is_ok_and(|l| !l.truncated),
-        ..Default::default()
-    };
+    outcome.verified = after.as_ref().is_ok_and(|l| !l.truncated);
+    let live_now = in_use(client, auth, &refs).await;
     for item in &chosen {
         let key = (item.kind == TrashKind::Folder, item.id);
-        let gone = match &after {
-            Ok(l) if !l.truncated => !still_there(item, l),
-            _ => !errors.contains_key(&key),
+        let listed = match &after {
+            Ok(l) if !l.truncated => Some(still_there(item, l)),
+            _ => None,
         };
-        if gone {
-            outcome.done.push(entry(item));
-        } else {
-            let why = errors
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| "still in the trash".into());
-            outcome.failed.push(failed_entry(item, &why));
+        let confirmed = live_now.as_ref().ok().map(|l| !l.contains(&key));
+        match fate(
+            listed,
+            errors.get(&key).map(String::as_str),
+            confirmed,
+            "it was restored meanwhile, so it wasn't deleted",
+        ) {
+            Ok(()) => outcome.done.push(entry(item)),
+            Err(why) => outcome.failed.push(failed_entry(item, &why)),
         }
     }
     if json {
@@ -670,7 +766,7 @@ pub async fn purge(
             crate::warn!("  ⚠ The trash couldn't be listed afterwards to check it");
         }
     }
-    match outcome_error(&outcome, "deleted for good") {
+    match outcome_error(&mut outcome, "deleted for good") {
         Some(e) => Err(e),
         None => Ok(()),
     }
@@ -691,7 +787,7 @@ pub async fn empty(
         if json {
             print_json(&serde_json::json!({
                 "emptied": false, "folders": 0, "files": 0, "freed": 0,
-                "trash_size": before, "verified": true, "aborted": false,
+                "trash_size": before, "left": 0, "verified": true, "aborted": false,
             }));
         } else {
             println!("The trash is empty.");
@@ -700,19 +796,23 @@ pub async fn empty(
     }
     let what = match before {
         Some(bytes) => format!(
-            "empty the trash: {} folder(s) and {} file(s), {} in all",
+            "empty the trash: {} folder(s), with everything in them, and {} file(s), {} in all",
             folders,
             files,
             format_size(bytes)
         ),
         None => format!(
-            "empty the trash: {} folder(s) and {} file(s)",
+            "empty the trash: {} folder(s), with everything in them, and {} file(s)",
             folders, files
         ),
     };
     if !confirm(&what, yes)? {
         if json {
-            print_json(&serde_json::json!({ "emptied": false, "aborted": true }));
+            print_json(&serde_json::json!({
+                "emptied": false, "folders": folders, "files": files, "freed": 0,
+                "trash_size": before, "left": listing.items.len(), "verified": false,
+                "aborted": true,
+            }));
         } else {
             eprintln!("Aborted.");
         }
@@ -862,6 +962,10 @@ mod tests {
         a.deleted_ms = Some(1_000);
         assert_eq!(expires_ms(&a, Some(2)), Some(121_000));
         assert_eq!(expires_ms(&a, None), None);
+        // A huge limit doesn't overflow.
+        assert_eq!(expires_ms(&a, Some(u64::MAX / 1000)), None);
+        a.deleted_ms = Some(u64::MAX - 10);
+        assert_eq!(expires_ms(&a, Some(1)), None);
         a.deleted_ms = None;
         assert_eq!(expires_ms(&a, Some(2)), None);
 
@@ -899,12 +1003,48 @@ mod tests {
         assert!(!still_there(&item(3, TrashKind::File), &l));
 
         let mut o = Outcome::default();
-        assert!(outcome_error(&o, "x").is_none());
+        assert!(outcome_error(&mut o, "x").is_none());
         o.failed
             .push(failed_entry(&item(1, TrashKind::File), "boom"));
-        assert!(matches!(outcome_error(&o, "x"), Some(O2Error::Api(_))));
+        assert!(matches!(outcome_error(&mut o, "x"), Some(O2Error::Api(_))));
+        // All failed: the request's own error, so its exit code says
+        // whether to try again.
+        o.first_error = Some(O2Error::Stalled("net".into()));
+        assert!(matches!(
+            outcome_error(&mut o, "x"),
+            Some(O2Error::Stalled(_))
+        ));
+        o.first_error = Some(O2Error::Stalled("net".into()));
         o.done.push(entry(&item(2, TrashKind::File)));
-        assert!(matches!(outcome_error(&o, "x"), Some(O2Error::Partial(_))));
+        assert!(matches!(
+            outcome_error(&mut o, "x"),
+            Some(O2Error::Partial(_))
+        ));
+    }
+
+    #[test]
+    fn test_fate() {
+        let no = "not back";
+        // Still in the trash: failed, with the request's error if any.
+        assert_eq!(
+            fate(Some(true), None, Some(true), no),
+            Err("still in the trash".into())
+        );
+        assert_eq!(fate(Some(true), Some("E"), None, no), Err("E".into()));
+        // Gone and confirmed: done, even if the request answered an error.
+        assert_eq!(fate(Some(false), None, Some(true), no), Ok(()));
+        assert_eq!(fate(Some(false), Some("E"), Some(true), no), Ok(()));
+        // Gone but not where it should be: something else did it.
+        assert_eq!(fate(Some(false), None, Some(false), no), Err(no.into()));
+        assert_eq!(
+            fate(Some(false), Some("E"), Some(false), no),
+            Err(no.into())
+        );
+        // Nothing to check with: the request's answer decides.
+        assert_eq!(fate(Some(false), None, None, no), Ok(()));
+        assert_eq!(fate(Some(false), Some("E"), None, no), Err("E".into()));
+        assert_eq!(fate(None, None, Some(false), no), Ok(()));
+        assert_eq!(fate(None, Some("E"), Some(true), no), Err("E".into()));
     }
 
     #[test]
@@ -916,11 +1056,15 @@ mod tests {
         assert_eq!(shown_name(&item(2, TrashKind::File)), "n2");
         assert_eq!(
             describe(&[item(1, TrashKind::Folder), item(2, TrashKind::File)]),
-            "1 folder(s) and 1 file(s) (10 B in the files)"
+            "1 folder(s), with everything in them, and 1 file(s) (10 B in the files)"
         );
         assert_eq!(
             describe(&[item(1, TrashKind::Folder)]),
-            "1 folder(s) and 0 file(s)"
+            "1 folder(s), with everything in them, and 0 file(s)"
+        );
+        assert_eq!(
+            describe(&[item(2, TrashKind::File)]),
+            "0 folder(s) and 1 file(s) (10 B in the files)"
         );
     }
 
