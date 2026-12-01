@@ -801,6 +801,9 @@ pub struct UploadOptions {
     /// the folder has more than once under its name, all alike and like
     /// the local file (see `extra_file_copies`). Otherwise only said.
     pub trash_duplicates: bool,
+    /// Files never taken for an upload of this run that wasn't answered
+    /// (see `await_landed`): the old copies a replacement replaces.
+    pub not_these: Vec<u64>,
 }
 
 /// What to do when the target folder already has a file of that name with
@@ -1903,7 +1906,9 @@ async fn upload_local_file(
         );
     }
 
-    let date_str = system_time_to_compact_iso(modified.unwrap_or_else(std::time::SystemTime::now));
+    // The date sent with each piece (whole seconds), to know it again.
+    let sent_time = modified.unwrap_or_else(std::time::SystemTime::now);
+    let date_str = system_time_to_compact_iso(sent_time);
     let mut uploaded = Uploaded {
         ids: Vec::new(),
         parts: if split { pieces.len() } else { 0 },
@@ -1970,7 +1975,31 @@ async fn upload_local_file(
             size: *len,
         };
         // Metadata and contents in one request, streamed from disk
-        match client.upload_file(&meta, path, *offset, auth).await {
+        let started = tokio::time::Instant::now();
+        let outcome = match client.upload_file(&meta, path, *offset, auth).await {
+            Ok(crate::api::UploadEnd::Stored(id)) => Ok(id),
+            // Sent whole, but not answered: it may be stored all the same.
+            Ok(crate::api::UploadEnd::Unanswered(e)) => {
+                let mut not_these: HashSet<u64> = opts.not_these.iter().copied().collect();
+                not_these.extend(done.iter().copied());
+                not_these.extend(uploaded.ids.iter().copied());
+                let want = LandedWant {
+                    folder: folder_id,
+                    name: o2_name(piece_name).into_owned(),
+                    // Where the server may name it `a (1).txt`.
+                    renamed_too: !opts.skip_existing,
+                    size: *len,
+                    sent_ms: mtime_ms(sent_time),
+                    not_these,
+                };
+                match await_landed(client, auth, &want, started, &e).await? {
+                    Some(id) => Ok(id),
+                    None => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        match outcome {
             Ok(id) => {
                 uploaded.ids.push(id);
                 done.push(id);
@@ -2055,6 +2084,180 @@ async fn upload_local_file(
         }
     }
     Ok(uploaded)
+}
+
+/// An upload that wasn't answered, to find it in its folder if it was
+/// stored all the same.
+struct LandedWant {
+    folder: u64,
+    /// The name O2 Cloud keeps for it.
+    name: String,
+    /// The server may have named it `name (n)` (the name was taken:
+    /// `--on-conflict duplicate`, or a replacement beside the old copy).
+    renamed_too: bool,
+    size: u64,
+    /// The modification date sent with it (Unix ms, whole seconds).
+    sent_ms: u64,
+    /// Files that are never it (old copies being replaced, this run's).
+    not_these: HashSet<u64>,
+}
+
+/// Whether `candidate` is what the server names a second upload of
+/// `name`: `a (2).txt` for `a.txt`.
+fn is_numbered_copy(candidate: &str, name: &str) -> bool {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    };
+    let rest = match ext {
+        Some(ext) => candidate
+            .strip_suffix(ext)
+            .and_then(|c| c.strip_suffix('.')),
+        None => Some(candidate),
+    };
+    rest.and_then(|r| r.strip_prefix(stem))
+        .and_then(|r| r.strip_prefix(" ("))
+        .and_then(|r| r.strip_suffix(')'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The upload `want` among `items` (its folder's files): uploaded since
+/// `since_ms` (server time), with its name, size and the date it was sent
+/// with; the oldest if several. Both dates must be there to tell.
+fn landed(items: &[crate::api::MediaItem], want: &LandedWant, since_ms: u64) -> Option<u64> {
+    items
+        .iter()
+        .filter(|m| !want.not_these.contains(&m.id))
+        .filter(|m| m.folderid == Some(want.folder) && m.size == Some(want.size))
+        .filter(|m| {
+            m.name.as_deref().is_some_and(|n| {
+                n == want.name || (want.renamed_too && is_numbered_copy(n, &want.name))
+            })
+        })
+        .filter(|m| {
+            m.modificationdate
+                .is_some_and(|d| d.abs_diff(want.sent_ms) <= MODIFY_WINDOW_MS)
+        })
+        .filter(|m| m.date.is_some_and(|d| d >= since_ms))
+        .map(|m| m.id)
+        .min()
+}
+
+/// How long to wait for an unanswered upload of `size` bytes to show up:
+/// 2 min, and 4 more per GB (O2 Cloud listed a 4 GB part over 10 min
+/// after a `504`), up to 20 min. `O2CLOUD_LANDED_WAIT` (seconds) sets it.
+fn landed_patience(size: u64) -> std::time::Duration {
+    if let Some(secs) = std::env::var("O2CLOUD_LANDED_WAIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return std::time::Duration::from_secs(secs);
+    }
+    let gb = size as f64 / 1e9;
+    std::time::Duration::from_secs((120.0 + 240.0 * gb).min(1200.0) as u64)
+}
+
+/// Unanswered uploads waited for in vain this run: after two, an outage is
+/// more likely than a slow answer, and the rest aren't waited for.
+static LANDED_MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const LANDED_MAX_MISSES: usize = 2;
+
+/// Call `probe` until it finds the upload or `patience` is over: after
+/// 10 s, then 20, 40 and every 60 s. A lost session stops it (and is
+/// returned); other errors are tried again.
+async fn poll_landed<F, Fut>(
+    patience: std::time::Duration,
+    mut probe: F,
+) -> Result<Option<u64>, O2Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<u64>, O2Error>>,
+{
+    let start = tokio::time::Instant::now();
+    let mut every = std::time::Duration::from_secs(10);
+    loop {
+        let left = patience.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        tokio::time::sleep(every.min(left)).await;
+        match probe().await {
+            Ok(Some(id)) => return Ok(Some(id)),
+            Ok(None) => {}
+            Err(e @ (O2Error::SessionExpired | O2Error::NotLoggedIn)) => return Err(e),
+            Err(_) => {}
+        }
+        every = (every * 2).min(std::time::Duration::from_secs(60));
+    }
+}
+
+/// Wait for an upload that wasn't answered (`why`) to show up in its
+/// folder, as O2 Cloud may store it all the same. Its ID if it does.
+async fn await_landed(
+    client: &O2Client,
+    auth: &AuthConfig,
+    want: &LandedWant,
+    started: tokio::time::Instant,
+    why: &O2Error,
+) -> Result<Option<u64>, O2Error> {
+    use std::sync::atomic::Ordering;
+    let misses = LANDED_MISSES.load(Ordering::Relaxed);
+    if misses >= LANDED_MAX_MISSES {
+        crate::log::info(
+            "upload",
+            "unanswered; not waiting (several in vain)",
+            serde_json::json!({ "name": want.name }),
+        );
+        return Ok(None);
+    }
+    // Uploaded since this piece started, in the server's time (one
+    // request, only here): the local clock may be off.
+    let since_ms = match client.change_cursor(auth).await {
+        Ok(now) => now.saturating_sub(started.elapsed().as_millis() as u64 + 5_000),
+        Err(e @ (O2Error::SessionExpired | O2Error::NotLoggedIn)) => return Err(e),
+        Err(_) => (mtime_ms(std::time::SystemTime::now()))
+            .saturating_sub(started.elapsed().as_millis() as u64 + 300_000),
+    };
+    let patience = landed_patience(want.size);
+    crate::info!(
+        "  … O2 Cloud didn't answer for {} ({}), but it may have stored it: \
+         waiting for it to show up (up to {} min)",
+        want.name,
+        crate::redact::text(&why.to_string()),
+        patience.as_secs().div_ceil(60)
+    );
+    crate::events::emit(
+        "waiting",
+        serde_json::json!({
+            "name": want.name, "reason": "unanswered", "patience_s": patience.as_secs(),
+        }),
+    );
+    let found = poll_landed(patience, || async {
+        let items = client.get_folder_media(want.folder, auth).await?;
+        Ok(landed(&items, want, since_ms))
+    })
+    .await?;
+    match found {
+        Some(id) => {
+            crate::info!("  ✓ {} showed up (id: {})", want.name, id);
+            crate::log::info(
+                "upload",
+                "unanswered upload found",
+                serde_json::json!({ "name": want.name, "id": id }),
+            );
+        }
+        None => {
+            LANDED_MISSES.fetch_add(1, Ordering::Relaxed);
+            crate::warn!(
+                "  ⚠ {} didn't show up in {} min. O2 Cloud may still be storing it: wait a \
+                 while before running the command again, or it may be sent twice (the extra \
+                 copy of a part goes to the trash on a later run)",
+                want.name,
+                patience.as_secs().div_ceil(60)
+            );
+        }
+    }
+    Ok(found)
 }
 
 /// What became of one file in `upload-dir`.
@@ -2241,6 +2444,7 @@ async fn replace_stepping_aside(
 
     let fresh = UploadOptions {
         skip_existing: false,
+        not_these: aside.iter().map(|(id, _, _)| *id).collect(),
         ..opts.clone()
     };
     let mut done = Vec::new();
@@ -2375,6 +2579,7 @@ async fn replace_then_rename(
 ) -> Result<Uploaded, O2Error> {
     let fresh = UploadOptions {
         skip_existing: false,
+        not_these: old.to_vec(),
         ..opts.clone()
     };
     // What has gone up so far, to take it back if the upload fails
@@ -7334,6 +7539,134 @@ mod tests {
         );
     }
 
+    fn media(
+        id: u64,
+        name: &str,
+        folder: u64,
+        size: u64,
+        md: u64,
+        date: u64,
+    ) -> crate::api::MediaItem {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "folderid": folder, "size": size,
+            "modificationdate": md, "date": date,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_is_numbered_copy() {
+        assert!(is_numbered_copy("a (1).txt", "a.txt"));
+        assert!(is_numbered_copy("a (12).txt", "a.txt"));
+        assert!(is_numbered_copy("p.zip (2).001", "p.zip.001"));
+        assert!(is_numbered_copy("noext (3)", "noext"));
+        for c in [
+            "a.txt",
+            "a (x).txt",
+            "a ().txt",
+            "a(1).txt",
+            "b (1).txt",
+            "a (1).jpg",
+        ] {
+            assert!(!is_numbered_copy(c, "a.txt"), "{c}");
+        }
+    }
+
+    #[test]
+    fn test_landed() {
+        let want = LandedWant {
+            folder: 7,
+            name: "x.zip.003".into(),
+            renamed_too: false,
+            size: 100,
+            sent_ms: 50_000,
+            not_these: [9].into_iter().collect(),
+        };
+        let since = 1_000;
+        let good = media(20, "x.zip.003", 7, 100, 50_000, 2_000);
+        assert_eq!(landed(std::slice::from_ref(&good), &want, since), Some(20));
+        // The date sent within 2 s; the oldest of two.
+        let near = media(15, "x.zip.003", 7, 100, 51_500, 3_000);
+        assert_eq!(landed(&[good.clone(), near], &want, since), Some(15));
+        for wrong in [
+            media(21, "x.zip.004", 7, 100, 50_000, 2_000),
+            media(21, "x.zip.003", 8, 100, 50_000, 2_000),
+            media(21, "x.zip.003", 7, 99, 50_000, 2_000),
+            media(21, "x.zip.003", 7, 100, 53_000, 2_000),
+            // Uploaded before this piece started: an earlier copy.
+            media(21, "x.zip.003", 7, 100, 50_000, 999),
+            // An old copy being replaced: never.
+            media(9, "x.zip.003", 7, 100, 50_000, 2_000),
+            // Renamed by the server, when that isn't expected.
+            media(21, "x.zip (1).003", 7, 100, 50_000, 2_000),
+        ] {
+            assert_eq!(
+                landed(std::slice::from_ref(&wrong), &want, since),
+                None,
+                "{wrong:?}"
+            );
+        }
+        // Without its dates it can't be told: not taken.
+        let mut no_dates = good.clone();
+        no_dates.date = None;
+        assert_eq!(landed(&[no_dates], &want, since), None);
+        let mut no_md = good;
+        no_md.modificationdate = None;
+        assert_eq!(landed(&[no_md], &want, since), None);
+        // A numbered copy when the server may name it so.
+        let renamed = LandedWant {
+            renamed_too: true,
+            name: "a.jpg".into(),
+            ..want
+        };
+        assert_eq!(
+            landed(
+                &[media(30, "a (1).jpg", 7, 100, 50_000, 2_000)],
+                &renamed,
+                since
+            ),
+            Some(30)
+        );
+    }
+
+    #[test]
+    fn test_landed_patience() {
+        let p = |b: u64| landed_patience(b).as_secs();
+        assert_eq!(p(0), 120);
+        assert_eq!(p(1_000_000_000), 360);
+        assert_eq!(p(4_000_000_000), 1080);
+        assert_eq!(p(10_000_000_000), 1200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_poll_landed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let patience = std::time::Duration::from_secs(300);
+        // Found on the 3rd try (after 10 + 20 + 40 s).
+        let tries = AtomicUsize::new(0);
+        let start = tokio::time::Instant::now();
+        let found = poll_landed(patience, || async {
+            let n = tries.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok((n == 3).then_some(42))
+        })
+        .await
+        .unwrap();
+        assert_eq!(found, Some(42));
+        assert_eq!(start.elapsed().as_secs(), 70);
+        // Never: None once the patience is over, errors tried again.
+        let start = tokio::time::Instant::now();
+        let found = poll_landed(patience, || async { Err(O2Error::Api("busy".into())) })
+            .await
+            .unwrap();
+        assert_eq!(found, None);
+        assert_eq!(start.elapsed().as_secs(), 300);
+        // A lost session stops it at once.
+        let start = tokio::time::Instant::now();
+        let lost = poll_landed(patience, || async { Err(O2Error::SessionExpired) }).await;
+        assert!(matches!(lost, Err(O2Error::SessionExpired)));
+        assert_eq!(start.elapsed().as_secs(), 10);
+    }
+
     #[test]
     fn test_folders_to_create() {
         let f = |id, name: &str, parentid| crate::api::FolderEntry {
@@ -8219,6 +8552,7 @@ mod tests {
             dry_run: false,
             on_conflict: OnConflict::Skip,
             trash_duplicates: false,
+            not_these: Vec::new(),
         };
         let t = 1_600_000_000_000u64;
         let pieces = upload_pieces("big", 250, 100).unwrap(); // 100, 100, 50
@@ -8303,6 +8637,7 @@ mod tests {
             dry_run: false,
             on_conflict: OnConflict::Fail,
             trash_duplicates: false,
+            not_these: Vec::new(),
         };
         let t = 1_600_000_000_000u64;
         let mut existing = ExistingFiles::new();
@@ -8770,6 +9105,7 @@ mod tests {
             dry_run: false,
             on_conflict: OnConflict::Skip,
             trash_duplicates: false,
+            not_these: Vec::new(),
         };
         let t = 1_600_000_000_000u64;
         let mut existing = ExistingFiles::new();
@@ -8817,6 +9153,7 @@ mod tests {
             dry_run: false,
             on_conflict: OnConflict::Skip,
             trash_duplicates: false,
+            not_these: Vec::new(),
         };
         let mut existing = ExistingFiles::new();
         existing.insert((1, "same.txt".into()), vec![(10, 11)]);

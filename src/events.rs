@@ -8,6 +8,9 @@
 //! - `file`: a file done, as its `--json` entry (`action`, `ids`…) plus,
 //!   for an upload sent whole in this run, its `sha256`.
 //! - `retry`: the server was busy or failing and the request goes again.
+//! - `waiting`: a file waited for: `name`, `reason` (`validating`: O2
+//!   Cloud still checks it; `unanswered`: an upload sent whole but not
+//!   answered, waited for to show up, with `patience_s`).
 //! - `summary`: the counts at the end.
 //! - `zipping` (`upload-zip`): `files`, `bytes`, when it starts zipping;
 //!   `zipped`: `path`, `size`, when the zip is made; `zip_kept`: `path`,
