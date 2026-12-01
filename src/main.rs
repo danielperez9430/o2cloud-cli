@@ -348,6 +348,12 @@ enum Commands {
         #[command(flatten)]
         upload: UploadFlags,
 
+        /// Delete the zip kept from a failed upload of this directory
+        /// (it's kept so the next run carries on with it), and upload
+        /// nothing
+        #[arg(long)]
+        discard: bool,
+
         /// Print JSON instead of messages
         #[arg(long)]
         json: bool,
@@ -1019,23 +1025,42 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             path,
             folder,
             upload,
+            discard,
             json,
         } => {
-            let (client, auth) = require_client_and_auth().await?;
             let local_path = PathBuf::from(&path);
             if !local_path.is_dir() {
                 return Err(O2Error::Invalid(format!("not a directory: {}", path)));
             }
+            if discard {
+                let gone = ops::discard_zip(&local_path)?;
+                if json {
+                    ops::print_json(&serde_json::json!({
+                        "discarded": gone.is_some(), "size": gone,
+                    }));
+                } else if let Some(size) = gone {
+                    println!(
+                        "✓ Deleted the zip kept for {} ({})",
+                        path,
+                        util::format_size(size)
+                    );
+                } else {
+                    println!("No zip is kept for {}", path);
+                }
+                return Ok(());
+            }
+            let (client, auth) = require_client_and_auth().await?;
             let folder = ops::folder_arg(&client, &auth, folder.as_deref()).await?;
-            ops::upload_zip(
-                &client,
-                &auth,
-                &local_path,
-                folder,
-                &upload.options(1),
-                json,
-            )
-            .await?;
+            let prepared = ops::prepare_zip(&local_path).await?;
+            // Zipping can take long enough for the session to lapse: it's
+            // checked (and renewed, if it can be) before the upload.
+            let (client, auth) = if prepared.built {
+                require_client_and_auth().await?
+            } else {
+                (client, auth)
+            };
+            ops::upload_prepared_zip(&client, &auth, prepared, folder, &upload.options(1), json)
+                .await?;
         }
 
         Commands::Rm {
