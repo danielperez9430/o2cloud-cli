@@ -2,6 +2,30 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.8.2] — 2026-12-03
+
+### Fixed
+- Local names are matched with the cloud's however their accents are
+  encoded (#84). macOS gives some disks' names decomposed (`e` + U+0301),
+  Windows, phones and the website send them composed (`é`), and O2 Cloud
+  keeps each as it came, so `upload-dir --update` took a decomposed local
+  tree for a new one and would have uploaded it all again next to the
+  cloud's. Now folders and files are found under either form (case still
+  counts), and what is already there is skipped, replaced and resumed
+  under its cloud name; new ones are named composed. Where the cloud has
+  both forms, the very one is taken, else the composed one, else the
+  oldest. Two local names that differ only so (Linux, Windows) are each
+  matched and uploaded as they are, and stop `--delete`, as names O2
+  Cloud stores as one do.
+- `upload-dir --delete` compares names the same way. Before, a composed
+  cloud folder against a decomposed local one was kept on macOS only
+  because the disk finds either form, and what was inside it wasn't
+  mirrored; on Linux and Windows it would have gone to the trash.
+- Renaming a file to a name with accents or `ñ` garbled it (`maÃ±ana`
+  for `mañana`), in `rename` and in the replacements of `upload --update`
+  and `upload-dir --update`: O2 Cloud read that request as Latin-1. It is
+  now sent as plain ASCII. Folders were not affected.
+
 ## [1.8.1] — 2026-12-02
 
 ### Fixed
