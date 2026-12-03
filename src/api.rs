@@ -2950,7 +2950,9 @@ impl O2Client {
         if let (Some(obj), Some(changes)) = (data.as_object_mut(), changes.as_object()) {
             obj.extend(changes.clone());
         }
-        let form_value = serde_json::json!({ "data": data }).to_string();
+        // As ASCII: the server reads this form's bytes as Latin-1, so a
+        // name sent as UTF-8 came out garbled ("Ã±" for "ñ").
+        let form_value = ascii_json(&serde_json::json!({ "data": data }).to_string());
 
         let url = format!("{}/sapi/upload/{}", BASE_URL, kind);
         let req = self
@@ -3392,6 +3394,24 @@ pub enum UploadEnd {
 
 /// Whether an upload that ended in `e` (with `status`, if one came) may
 /// have been stored all the same: only once the whole body was sent.
+/// JSON text with every non-ASCII character written as a `\uXXXX`
+/// escape (a surrogate pair above U+FFFF), which any JSON reader takes as
+/// the same text. Outside strings, serde_json's output is ASCII already.
+fn ascii_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{:04x}", unit));
+            }
+        }
+    }
+    out
+}
+
 fn may_have_landed(status: Option<u16>, sent_all: bool, e: &O2Error) -> bool {
     if !sent_all {
         return false;
@@ -4056,6 +4076,19 @@ struct UploadResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_ascii_json() {
+        let json = serde_json::json!({ "data": { "id": 5, "name": "ma\u{f1}ana \"\u{e9}\" \u{1F600}.txt" } })
+            .to_string();
+        let sent = super::ascii_json(&json);
+        assert!(sent.is_ascii());
+        assert!(sent.contains("\\u00f1"));
+        assert!(sent.contains("\\ud83d\\ude00"));
+        // The same JSON to whoever reads it.
+        let back: serde_json::Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(back.to_string(), json);
+        assert_eq!(super::ascii_json("{\"a\":1}"), "{\"a\":1}");
+    }
 
     #[test]
     fn test_may_have_landed() {

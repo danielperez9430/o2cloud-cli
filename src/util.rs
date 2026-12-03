@@ -179,6 +179,27 @@ pub fn o2_name(name: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The key a local name and a cloud one are matched by: the name O2 Cloud
+/// keeps (`o2_name`) with its accents composed (NFC). macOS gives some
+/// names decomposed (`e` + U+0301), Windows, phones and the website send
+/// them composed, and O2 Cloud keeps each as it came: the same name to a
+/// person, two to a byte comparison (#84). Case still counts, as it does
+/// to O2 Cloud.
+pub fn match_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    o2_name(name).nfc().collect()
+}
+
+/// `name` with its accents composed (NFC), as a new file or folder is
+/// named in the cloud.
+pub fn composed(name: &str) -> std::borrow::Cow<'_, str> {
+    use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
+    match is_nfc_quick(name.chars()) {
+        IsNormalized::Yes => std::borrow::Cow::Borrowed(name),
+        _ => std::borrow::Cow::Owned(name.nfc().collect()),
+    }
+}
+
 /// `arg` as it can be pasted into a shell: as it is if it has nothing a
 /// shell would read, else in quotes (single on Unix, `'` itself as
 /// `'\''`; double on Windows, which can't have `"` in a path).
@@ -371,5 +392,37 @@ mod o2_name_tests {
             "a \u{200d}\u{200d}.txt"
         );
         assert_eq!(o2_name("viaje 🇪🇸"), "viaje ");
+    }
+}
+
+#[cfg(test)]
+mod match_key_tests {
+    use super::{composed, match_key};
+
+    #[test]
+    fn test_match_key() {
+        let nfc = "canci\u{f3}n.txt";
+        let nfd = "cancio\u{301}n.txt";
+        assert_ne!(nfc, nfd);
+        assert_eq!(match_key(nfd), nfc);
+        assert_eq!(match_key(nfc), nfc);
+        // Without what O2 Cloud drops, and case kept.
+        assert_eq!(match_key("Cafe\u{301} \u{1F600}.txt"), "Caf\u{e9} .txt");
+        assert_ne!(match_key("Docs"), match_key("docs"));
+    }
+
+    #[test]
+    fn test_composed() {
+        assert!(matches!(
+            composed("plain.txt"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            composed("canci\u{f3}n"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(composed("cancio\u{301}n"), "canci\u{f3}n");
+        // Emoji kept: O2 Cloud drops them itself.
+        assert_eq!(composed("e\u{301} \u{1F600}"), "\u{e9} \u{1F600}");
     }
 }

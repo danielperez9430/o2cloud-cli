@@ -700,11 +700,12 @@ fn resolve_target(
         match found {
             Some(id) => current = id,
             None => {
-                // Try case-insensitive match
-                let lower = part.to_lowercase();
+                // Try case-insensitive match, accents however encoded
+                // (#84)
+                let lower = crate::util::match_key(part).to_lowercase();
                 let fuzzy = kids.iter().find_map(|kid| {
                     folder_name.get(kid).and_then(|name| {
-                        if name.to_lowercase() == lower {
+                        if crate::util::match_key(name).to_lowercase() == lower {
                             Some(*kid)
                         } else {
                             None
@@ -985,7 +986,7 @@ fn decide(
     let parts: Vec<(usize, &Vec<(u64, u64)>)> = existing
         .parts_of(folder, name)
         .into_iter()
-        .filter(|(n, _)| !local_names.contains(&part_name(name, *n)))
+        .filter(|(n, _)| !local_names.contains(&crate::util::match_key(&part_name(name, *n))))
         .collect();
     if whole.is_empty() && parts.is_empty() {
         return Decision::New;
@@ -1104,6 +1105,10 @@ struct ExistingFiles {
     parts: HashMap<(u64, String), std::collections::BTreeSet<usize>>,
     /// Each file's `modificationdate` (Unix ms), where O2 gave it.
     dates: HashMap<u64, u64>,
+    /// The names in each folder (a whole file's, a set of parts' base) by
+    /// `match_key`, each with its lowest ID: those that differ only in how
+    /// their accents are encoded (#84).
+    spellings: HashMap<(u64, String), HashMap<String, u64>>,
 }
 
 /// What the server calls a second upload of `name`: `a (1).txt`.
@@ -1135,7 +1140,18 @@ impl ExistingFiles {
 
     fn add(&mut self, folder: u64, name: String, size: u64, id: u64) {
         let name = o2_name(&name).into_owned();
+        let mut spelled = |spelling: &str| {
+            let lowest = self
+                .spellings
+                .entry((folder, crate::util::match_key(spelling)))
+                .or_default()
+                .entry(spelling.to_string())
+                .or_insert(id);
+            *lowest = (*lowest).min(id);
+        };
+        spelled(&name);
         if let Some((base, n)) = split_part_name(&name) {
+            spelled(base);
             self.parts
                 .entry((folder, base.to_string()))
                 .or_default()
@@ -1176,6 +1192,33 @@ impl ExistingFiles {
             (Some(local), Some(&cloud)) => local.abs_diff(cloud) <= MODIFY_WINDOW_MS,
             _ => true,
         }
+    }
+
+    /// The name to give the local file `name` in `folder` (`None`: a
+    /// folder not there yet): the cloud's, if it has the file (whole or in
+    /// parts) under a name that differs only in how its accents are encoded
+    /// (macOS's decomposed `é` against a composed one, #84), so it is
+    /// matched, replaced and resumed under that name; else its own,
+    /// composed, as Windows, phones and the website send it. If the cloud
+    /// has it under its very name, that one; if under several spellings,
+    /// the composed one, then the oldest. With `exact` (a local sibling's
+    /// name differs from it only so), its own, as it is.
+    fn spelling(&self, folder: Option<u64>, name: &str, exact: bool) -> String {
+        if exact {
+            return name.to_string();
+        }
+        let found = folder.and_then(|f| self.spellings.get(&(f, crate::util::match_key(name))));
+        let Some(found) = found else {
+            return crate::util::composed(name).into_owned();
+        };
+        if found.contains_key(&*o2_name(name)) {
+            return name.to_string();
+        }
+        found
+            .iter()
+            .min_by_key(|(s, id)| (crate::util::composed(s) != s.as_str(), **id, s.as_str()))
+            .map(|(s, _)| s.clone())
+            .unwrap_or_else(|| name.to_string())
     }
 
     /// The parts of `name` in `folder`, by part number.
@@ -2718,11 +2761,66 @@ async fn replace_then_rename(
 
 /// The folder `name` inside `parent`, if it exists.
 fn find_folder(folders: &[crate::api::FolderEntry], name: &str, parent: u64) -> Option<u64> {
-    let name = o2_name(name);
-    folders
-        .iter()
-        .find(|f| f.name == name && f.parentid == parent)
-        .map(|f| f.id)
+    find_folder_entry(folders, name, parent, false).map(|f| f.id)
+}
+
+/// The folder `name` inside `parent`, if it exists: the one of that very
+/// name, else one whose name differs only in how its accents are encoded
+/// (see `match_key`, #84), the composed one first, then the oldest. With
+/// `exact` (a local sibling's name differs from it only so), only the
+/// first.
+fn find_folder_entry<'a>(
+    folders: &'a [crate::api::FolderEntry],
+    name: &str,
+    parent: u64,
+    exact: bool,
+) -> Option<&'a crate::api::FolderEntry> {
+    let stored = o2_name(name);
+    let in_parent = || {
+        folders
+            .iter()
+            .filter(|f| f.parentid == parent && f.id != f.parentid)
+    };
+    if let Some(f) = in_parent().find(|f| f.name == stored) {
+        return Some(f);
+    }
+    if exact {
+        return None;
+    }
+    let key = crate::util::match_key(name);
+    in_parent()
+        .filter(|f| crate::util::match_key(&f.name) == key)
+        .min_by_key(|f| (crate::util::composed(&f.name) != f.name.as_str(), f.id))
+}
+
+/// The local entries (files and directories apart) whose name differs
+/// from a sibling's only in how its accents are encoded: two names on
+/// disk (Linux, Windows) that the cloud would take as one. They are
+/// matched and uploaded by their very name, as they are.
+fn accent_twins(entries: &[(PathBuf, bool)]) -> HashSet<PathBuf> {
+    let mut groups: HashMap<(&Path, bool, String), Vec<&PathBuf>> = HashMap::new();
+    for (path, is_dir) in entries {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            let name = name.to_string_lossy();
+            groups
+                .entry((parent, *is_dir, crate::util::match_key(&name)))
+                .or_default()
+                .push(path);
+        }
+    }
+    groups
+        .into_values()
+        .filter(|paths| {
+            let names: HashSet<String> = paths
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| o2_name(&n.to_string_lossy()).into_owned())
+                .collect();
+            names.len() > 1
+        })
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 /// How many folders an upload of `entries` (the local directory's, itself
@@ -2734,6 +2832,7 @@ fn folders_to_create(
     top_name: Option<&str>,
     folders: &[crate::api::FolderEntry],
     root_parent: u64,
+    twins: &HashSet<PathBuf>,
 ) -> usize {
     /// A folder: one the cloud has, or the n-th to be created.
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -2744,21 +2843,23 @@ fn folders_to_create(
     // New folders by parent and the name O2 Cloud keeps (two local names
     // it keeps as one, `trip 📷` and `trip 🎉`, are one folder there).
     let mut created: HashMap<(Node, String), usize> = HashMap::new();
-    let mut place = |parent: Node, name: &str| -> Node {
+    let mut place = |parent: Node, name: &str, exact: bool| -> Node {
         if let Node::Known(p) = parent {
-            if let Some(id) = find_folder(folders, name, p) {
-                return Node::Known(id);
+            if let Some(f) = find_folder_entry(folders, name, p, exact) {
+                return Node::Known(f.id);
             }
         }
         let next = created.len();
-        Node::New(
-            *created
-                .entry((parent, o2_name(name).into_owned()))
-                .or_insert(next),
-        )
+        let stored = o2_name(name);
+        let made = if exact {
+            stored.into_owned()
+        } else {
+            crate::util::composed(&stored).into_owned()
+        };
+        Node::New(*created.entry((parent, made)).or_insert(next))
     };
     let top = match top_name {
-        Some(name) => place(Node::Known(root_parent), name),
+        Some(name) => place(Node::Known(root_parent), name, false),
         None => Node::Known(root_parent),
     };
     let mut map: HashMap<&Path, Node> = HashMap::new();
@@ -2778,7 +2879,7 @@ fn folders_to_create(
             .file_name()
             .map(|n| n.to_string_lossy())
             .unwrap_or_default();
-        let node = place(parent, &name);
+        let node = place(parent, &name, twins.contains(dir));
         map.insert(dir, node);
     }
     created.len()
@@ -3447,6 +3548,9 @@ pub async fn upload_file(
     } else {
         (ExistingFiles::new(), HashMap::new())
     };
+    // The cloud's name for it, if it differs only in how its accents are
+    // encoded; else its own, composed (#84).
+    let name = existing.spelling(Some(folder_id), &name, false);
     let modified = metadata.modified().ok();
     let local_ms = modified.map(mtime_ms).unwrap_or(0);
     let decide_with = |opts: &UploadOptions| {
@@ -3969,6 +4073,9 @@ pub async fn upload_dir(
             crate::warn!("⚠ {}", message);
         }
     }
+    // Local names that differ from a sibling's only in how their accents
+    // are encoded: matched and uploaded as they are (see `accent_twins`).
+    let twins = accent_twins(&entries);
     // O2 Cloud's folder limit: an upload that needs more folders than the
     // account has room for would stop at the last one it could create.
     // The trash counts too (only the folders it lists are known: what is
@@ -3979,6 +4086,7 @@ pub async fn upload_dir(
         top_name.as_deref(),
         &existing_folders,
         root_parent,
+        &twins,
     );
     if new_folders > 0 {
         let live = existing_folders.iter().filter(|f| f.name != "/").count();
@@ -4042,7 +4150,7 @@ pub async fn upload_dir(
     let top_id = match top_name {
         Some(name) if opts.dry_run => find_folder(&existing_folders, &name, root_parent),
         Some(name) => {
-            Some(ensure_folder(client, auth, &existing_folders, &name, root_parent).await?)
+            Some(ensure_folder(client, auth, &existing_folders, &name, root_parent, false).await?)
         }
         // A root (`/`, a drive, a network share) has no name: its
         // contents go straight into the target.
@@ -4062,10 +4170,14 @@ pub async fn upload_dir(
         let parent_o2 = folder_map.get(parent_local).copied().unwrap_or(top_id);
         let name = dir_path.file_name().unwrap().to_string_lossy().into_owned();
         let folder_id = if opts.dry_run {
-            parent_o2.and_then(|p| find_folder(&existing_folders, &name, p))
+            parent_o2.and_then(|p| {
+                find_folder_entry(&existing_folders, &name, p, twins.contains(dir_path))
+                    .map(|f| f.id)
+            })
         } else {
             let parent = parent_o2.unwrap_or(root_parent);
-            Some(ensure_folder(client, auth, &existing_folders, &name, parent).await?)
+            let exact = twins.contains(dir_path);
+            Some(ensure_folder(client, auth, &existing_folders, &name, parent, exact).await?)
         };
         folder_map.insert(dir_path.clone(), folder_id);
     }
@@ -4081,7 +4193,7 @@ pub async fn upload_dir(
             (i, file_path, parent_o2)
         })
         .collect();
-    let (existing, mdates) = (&existing, &mdates);
+    let (existing, mdates, twins) = (&existing, &mdates, &twins);
     // The local files of each folder, by name (see `decide`).
     let mut local_names: HashMap<&Path, HashSet<String>> = HashMap::new();
     for (path, is_dir) in &entries {
@@ -4089,7 +4201,7 @@ pub async fn upload_dir(
             local_names
                 .entry(parent)
                 .or_default()
-                .insert(name.to_string_lossy().into_owned());
+                .insert(crate::util::match_key(&name.to_string_lossy()));
         }
     }
     let local_names = &local_names;
@@ -4106,6 +4218,7 @@ pub async fn upload_dir(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let name = existing.spelling(*parent_o2, &name, twins.contains(*file_path));
             if is_empty_image(&name, meta.len()) {
                 continue;
             }
@@ -4170,6 +4283,8 @@ pub async fn upload_dir(
                         .unwrap()
                         .to_string_lossy()
                         .into_owned();
+                    // The cloud's name for it (#84).
+                    let name = existing.spelling(parent_o2, &name, twins.contains(file_path));
                     if expired.load(std::sync::atomic::Ordering::Relaxed) {
                         let result = serde_json::json!({
                             "local": local_path_in(local_dir, file_path),
@@ -4997,17 +5112,17 @@ fn target_holds_its_copy(
         .iter()
         .filter(|(p, _)| p.parent() == Some(local_dir))
         .filter_map(|(p, _)| p.file_name())
-        .map(|n| o2_name(&n.to_string_lossy()).to_lowercase())
+        .map(|n| crate::util::match_key(&n.to_string_lossy()).to_lowercase())
         .collect();
     let mut cloud_top = folders
         .iter()
         .filter(|f| f.parentid == target && f.id != target)
-        .map(|f| f.name.to_lowercase())
+        .map(|f| crate::util::match_key(&f.name).to_lowercase())
         .chain(
             files
                 .iter()
                 .filter(|f| f.folder == target)
-                .map(|f| f.name.to_lowercase()),
+                .map(|f| crate::util::match_key(&f.name).to_lowercase()),
         )
         .peekable();
     cloud_top.peek().is_none() || cloud_top.any(|n| local_top.contains(&n))
@@ -5274,17 +5389,22 @@ async fn ensure_folder(
     existing_folders: &[crate::api::FolderEntry],
     name: &str,
     parent: u64,
+    exact: bool,
 ) -> Result<u64, O2Error> {
-    // As O2 Cloud stores it: a local `viaje 📷` is the cloud's `viaje `.
-    let stored = o2_name(name);
-    if let Some(f) = existing_folders
-        .iter()
-        .find(|f| f.name == stored && f.parentid == parent)
-    {
+    // As O2 Cloud stores it: a local `viaje 📷` is the cloud's `viaje `,
+    // and a decomposed `é` its composed one (#84).
+    if let Some(f) = find_folder_entry(existing_folders, name, parent, exact) {
         crate::detail!("  📁 {}/ (exists id:{})", name, f.id);
         return Ok(f.id);
     }
-    let id = client.create_folder(name, parent, auth).await?;
+    // New: composed, as the website and phones name it, unless a local
+    // sibling differs from it only so.
+    let made = if exact {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        crate::util::composed(name)
+    };
+    let id = client.create_folder(&made, parent, auth).await?;
     crate::detail!("  📁 {}/ (created id:{})", name, id);
     Ok(id)
 }
@@ -7757,6 +7877,214 @@ mod tests {
     }
 
     #[test]
+    fn test_find_folder_accents() {
+        let f = |id, name: &str, parentid| crate::api::FolderEntry {
+            id,
+            name: name.into(),
+            parentid,
+        };
+        let (nfc, nfd) = ("canci\u{f3}n", "cancio\u{301}n");
+        let folders = vec![f(1, "/", 0), f(5, nfc, 1), f(6, "otra", 1)];
+        // A decomposed local name finds the composed folder, and the other
+        // way round; not in another parent, and not with `exact`.
+        assert_eq!(find_folder(&folders, nfd, 1), Some(5));
+        assert_eq!(find_folder(&folders, nfc, 1), Some(5));
+        assert_eq!(find_folder(&folders, nfd, 6), None);
+        assert!(find_folder_entry(&folders, nfd, 1, true).is_none());
+        assert_eq!(
+            find_folder_entry(&folders, nfc, 1, true).map(|f| f.id),
+            Some(5)
+        );
+        // Case still counts.
+        assert_eq!(find_folder(&folders, "Canci\u{f3}n", 1), None);
+        // Both in the cloud: the very name first, else the composed one,
+        // else the oldest.
+        let twins = vec![f(1, "/", 0), f(7, nfd, 1), f(9, nfc, 1)];
+        assert_eq!(find_folder(&twins, nfd, 1), Some(7));
+        assert_eq!(find_folder(&twins, nfc, 1), Some(9));
+        let other = "cancio\u{301}n\u{1F600}";
+        assert_eq!(find_folder(&twins, other, 1), Some(7));
+        let decomposed = vec![
+            f(1, "/", 0),
+            f(8, "e\u{301}e\u{301}", 1),
+            f(4, "e\u{301}\u{e9}", 1),
+        ];
+        assert_eq!(find_folder(&decomposed, "\u{e9}\u{e9}", 1), Some(4));
+    }
+
+    #[test]
+    fn test_accent_twins() {
+        let e = |p: &str, d| (PathBuf::from(p), d);
+        let entries = vec![
+            e("/l/a", true),
+            e("/l/a/cancio\u{301}n.txt", false),
+            e("/l/a/canci\u{f3}n.txt", false),
+            // A folder of that name isn't a file's twin.
+            e("/l/a/canci\u{f3}n", true),
+            e("/l/a/sub", true),
+            e("/l/a/sub/canci\u{f3}n.txt", false),
+            // Kept as one by O2 Cloud (emoji): not this, said elsewhere.
+            e("/l/a/x \u{1F600}.txt", false),
+            e("/l/a/x \u{1F389}.txt", false),
+        ];
+        let twins = accent_twins(&entries);
+        let mut got: Vec<_> = twins
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec!["/l/a/cancio\u{301}n.txt", "/l/a/canci\u{f3}n.txt"]
+        );
+    }
+
+    #[test]
+    fn test_spelling() {
+        let (nfc, nfd) = ("canci\u{f3}n.txt", "cancio\u{301}n.txt");
+        let mut existing = ExistingFiles::new();
+        existing.add(1, nfc.into(), 4, 10);
+        // Matched under the cloud's name, from either side.
+        assert_eq!(existing.spelling(Some(1), nfd, false), nfc);
+        assert_eq!(existing.spelling(Some(1), nfc, false), nfc);
+        // A sibling twin locally: as it is.
+        assert_eq!(existing.spelling(Some(1), nfd, true), nfd);
+        // Not there: composed, emoji kept (O2 Cloud drops them itself).
+        assert_eq!(existing.spelling(Some(2), nfd, false), nfc);
+        assert_eq!(existing.spelling(None, nfd, false), nfc);
+        assert_eq!(
+            existing.spelling(None, "e\u{301} \u{1F600}.txt", false),
+            "\u{e9} \u{1F600}.txt"
+        );
+        // Its very name with emoji: as it is, as before.
+        assert_eq!(
+            existing.spelling(Some(1), "canci\u{f3}n\u{1F600}.txt", false),
+            "canci\u{f3}n\u{1F600}.txt"
+        );
+        // In parts: the parts' base name counts.
+        existing.add(1, "big\u{e9}.iso.001".into(), 9, 20);
+        existing.add(1, "big\u{e9}.iso.002".into(), 9, 21);
+        assert_eq!(
+            existing.spelling(Some(1), "bige\u{301}.iso", false),
+            "big\u{e9}.iso"
+        );
+        // Both spellings in the cloud: the very one, else the composed,
+        // else the oldest.
+        let mut twins = ExistingFiles::new();
+        twins.add(1, nfd.into(), 4, 30);
+        twins.add(1, nfc.into(), 4, 31);
+        assert_eq!(twins.spelling(Some(1), nfd, false), nfd);
+        assert_eq!(twins.spelling(Some(1), nfc, false), nfc);
+        // Its very name but for emoji: as it is, as before.
+        assert_eq!(
+            twins.spelling(Some(1), "canci\u{f3}n\u{1F600}.txt", false),
+            "canci\u{f3}n\u{1F600}.txt"
+        );
+        assert_eq!(
+            twins.spelling(Some(1), "canci\u{f3}n.TXT", false),
+            "canci\u{f3}n.TXT"
+        );
+        let mut old = ExistingFiles::new();
+        old.add(1, "e\u{301}e\u{301}".into(), 1, 50);
+        old.add(1, "e\u{301}\u{e9}".into(), 1, 40);
+        old.add(1, "e\u{301}\u{e9}".into(), 1, 60);
+        assert_eq!(
+            old.spelling(Some(1), "\u{e9}\u{e9}", false),
+            "e\u{301}\u{e9}"
+        );
+        // The twins' files are not merged under one name.
+        assert_eq!(twins.get(&(1, nfd.into())), Some(&vec![(4, 30)]));
+        assert_eq!(twins.get(&(1, nfc.into())), Some(&vec![(4, 31)]));
+    }
+
+    #[test]
+    fn test_folders_to_create_accents() {
+        let f = |id, name: &str, parentid| crate::api::FolderEntry {
+            id,
+            name: name.into(),
+            parentid,
+        };
+        // The cloud has /bk/canción/sub composed; locally decomposed.
+        let folders = vec![
+            f(1, "/", 0),
+            f(2, "bk", 1),
+            f(3, "canci\u{f3}n", 2),
+            f(4, "sub", 3),
+        ];
+        let d = |p: &str| (PathBuf::from(p), true);
+        let entries = vec![
+            d("/l/bk"),
+            d("/l/bk/cancio\u{301}n"),
+            d("/l/bk/cancio\u{301}n/sub"),
+            d("/l/bk/cancio\u{301}n/nueva"),
+        ];
+        let dir = Path::new("/l/bk");
+        let none = HashSet::new();
+        assert_eq!(
+            folders_to_create(dir, &entries, Some("bk"), &folders, 1, &none),
+            1
+        );
+        // Two new local folders differing only so: one, composed...
+        let mut both = entries.clone();
+        both.push(d("/l/bk/nu\u{e9}vo"));
+        both.push(d("/l/bk/nue\u{301}vo"));
+        assert_eq!(
+            folders_to_create(dir, &both, Some("bk"), &folders, 1, &none),
+            2
+        );
+        // ...but as twins, each its own.
+        let twins = accent_twins(&both);
+        assert_eq!(
+            folders_to_create(dir, &both, Some("bk"), &folders, 1, &twins),
+            3
+        );
+        // A twin matches only its very name in the cloud.
+        let mut with_cloud = both.clone();
+        with_cloud.push(d("/l/bk/canci\u{f3}n"));
+        let twins = accent_twins(&with_cloud);
+        assert_eq!(
+            folders_to_create(dir, &with_cloud, Some("bk"), &folders, 1, &twins),
+            5
+        );
+    }
+
+    #[test]
+    fn test_decide_accents() {
+        // A local decomposed name, matched by its cloud spelling: the same
+        // file, and a local `name.001` next to it is still not its part.
+        let (nfc, nfd) = ("canci\u{f3}n.bin", "cancio\u{301}n.bin");
+        let mut existing = ExistingFiles::new();
+        existing.add(1, nfc.into(), 5, 10);
+        existing.add(1, format!("{}.001", nfc), 3, 11);
+        let mdates = HashMap::new();
+        let name = existing.spelling(Some(1), nfd, false);
+        let opts = UploadOptions {
+            skip_existing: true,
+            jobs: 1,
+            part_size: 100,
+            update: true,
+            dry_run: false,
+            on_conflict: OnConflict::Skip,
+            trash_duplicates: false,
+            not_these: Vec::new(),
+        };
+        let siblings: HashSet<String> = [nfd.to_string(), format!("{}.001", nfd)]
+            .iter()
+            .map(|n| crate::util::match_key(n))
+            .collect();
+        assert!(matches!(
+            decide(&name, 5, 0, Some(1), &existing, &mdates, &siblings, &opts),
+            Decision::Unchanged
+        ));
+        // Without the local `name.001`, the cloud's is a part of it.
+        let alone: HashSet<String> = [crate::util::match_key(nfd)].into();
+        assert!(!matches!(
+            decide(&name, 5, 0, Some(1), &existing, &mdates, &alone, &opts),
+            Decision::Unchanged
+        ));
+    }
+
+    #[test]
     fn test_folders_to_create() {
         let f = |id, name: &str, parentid| crate::api::FolderEntry {
             id,
@@ -7777,16 +8105,22 @@ mod tests {
         ];
         let dir = Path::new("/l/bk");
         // a/x, b, b/y, b/y/z.
-        assert_eq!(folders_to_create(dir, &entries, Some("bk"), &folders, 1), 4);
+        assert_eq!(
+            folders_to_create(dir, &entries, Some("bk"), &folders, 1, &HashSet::new()),
+            4
+        );
         // Into a new top folder: everything, itself included.
         assert_eq!(
-            folders_to_create(dir, &entries, Some("new"), &folders, 1),
+            folders_to_create(dir, &entries, Some("new"), &folders, 1, &HashSet::new()),
             6
         );
         // A root's contents go straight into the target (here /bk).
-        assert_eq!(folders_to_create(dir, &entries, None, &folders, 2), 4);
         assert_eq!(
-            folders_to_create(dir, &entries[..1], Some("bk"), &folders, 1),
+            folders_to_create(dir, &entries, None, &folders, 2, &HashSet::new()),
+            4
+        );
+        assert_eq!(
+            folders_to_create(dir, &entries[..1], Some("bk"), &folders, 1, &HashSet::new()),
             0
         );
         // Two local names O2 Cloud keeps as one folder count once, and so
@@ -7798,7 +8132,10 @@ mod tests {
             d("/l/bk/trip 📷/day"),
             d("/l/bk/trip 🎉/day"),
         ];
-        assert_eq!(folders_to_create(dir, &twins, Some("bk"), &folders, 1), 2);
+        assert_eq!(
+            folders_to_create(dir, &twins, Some("bk"), &folders, 1, &HashSet::new()),
+            2
+        );
     }
 
     #[test]
