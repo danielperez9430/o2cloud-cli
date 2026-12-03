@@ -191,12 +191,20 @@ pub fn match_key(name: &str) -> String {
 }
 
 /// `name` with its accents composed (NFC), as a new file or folder is
-/// named in the cloud.
+/// named in the cloud; as it is if composing would change what O2 Cloud
+/// keeps of it (a few characters outside the Basic Multilingual Plane,
+/// which it drops, compose into ones inside it it keeps), so it is still
+/// found by `match_key`.
 pub fn composed(name: &str) -> std::borrow::Cow<'_, str> {
     use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
-    match is_nfc_quick(name.chars()) {
-        IsNormalized::Yes => std::borrow::Cow::Borrowed(name),
-        _ => std::borrow::Cow::Owned(name.nfc().collect()),
+    if is_nfc_quick(name.chars()) == IsNormalized::Yes {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let nfc: String = name.nfc().collect();
+    if match_key(&nfc) == match_key(name) {
+        std::borrow::Cow::Owned(nfc)
+    } else {
+        std::borrow::Cow::Borrowed(name)
     }
 }
 
@@ -424,5 +432,10 @@ mod match_key_tests {
         assert_eq!(composed("cancio\u{301}n"), "canci\u{f3}n");
         // Emoji kept: O2 Cloud drops them itself.
         assert_eq!(composed("e\u{301} \u{1F600}"), "\u{e9} \u{1F600}");
+        // A character O2 Cloud drops that NFC would turn into one it
+        // keeps: left as it is, so it matches itself again.
+        let astral = "\u{2F800}e\u{301}.txt";
+        assert_eq!(composed(astral), astral);
+        assert_eq!(match_key(&composed(astral)), match_key(astral));
     }
 }

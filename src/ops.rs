@@ -700,16 +700,27 @@ fn resolve_target(
         match found {
             Some(id) => current = id,
             None => {
-                // Try case-insensitive match, accents however encoded
-                // (#84)
-                let lower = crate::util::match_key(part).to_lowercase();
-                let fuzzy = kids.iter().find_map(|kid| {
-                    folder_name.get(kid).and_then(|name| {
-                        if crate::util::match_key(name).to_lowercase() == lower {
-                            Some(*kid)
-                        } else {
-                            None
-                        }
+                // The same name with its accents encoded otherwise (#84):
+                // the composed one first, then the oldest; else one that
+                // differs in case too.
+                let key = crate::util::match_key(part);
+                let named = |kid: &&u64| folder_name.get(*kid).map(|n| (**kid, n));
+                let same_key = kids
+                    .iter()
+                    .filter_map(|kid| named(&kid))
+                    .filter(|(_, n)| crate::util::match_key(n) == key)
+                    .min_by_key(|(id, n)| (crate::util::composed(n) != n.as_str(), *id))
+                    .map(|(id, _)| id);
+                let lower = key.to_lowercase();
+                let fuzzy = same_key.or_else(|| {
+                    kids.iter().find_map(|kid| {
+                        folder_name.get(kid).and_then(|name| {
+                            if crate::util::match_key(name).to_lowercase() == lower {
+                                Some(*kid)
+                            } else {
+                                None
+                            }
+                        })
                     })
                 });
                 match fuzzy {
@@ -3527,7 +3538,10 @@ pub async fn upload_file(
         Some(id) => id,
         None => root_folder_id(client, auth).await?,
     };
-    let (existing, mdates) = if needs_listing(opts, size) {
+    // A name with its accents decomposed needs the listing too: the cloud
+    // may have it composed, or decomposed (#84).
+    let decomposed = crate::util::composed(&name) != name.as_str();
+    let (existing, mdates) = if needs_listing(opts, size) || decomposed {
         // Uploads of the last minutes may not be in the folder's listing
         // yet: then the account's (from the cache), once they show up, so
         // a file sent a moment ago isn't sent again as `name (1)`.
@@ -3549,7 +3563,9 @@ pub async fn upload_file(
         (ExistingFiles::new(), HashMap::new())
     };
     // The cloud's name for it, if it differs only in how its accents are
-    // encoded; else its own, composed (#84).
+    // encoded; else its own, composed (#84). Output and events keep the
+    // local one, as before.
+    let local_name = name.clone();
     let name = existing.spelling(Some(folder_id), &name, false);
     let modified = metadata.modified().ok();
     let local_ms = modified.map(mtime_ms).unwrap_or(0);
@@ -3575,7 +3591,7 @@ pub async fn upload_file(
                 entries,
                 serde_json::json!({
                     "local": local_path.display().to_string(),
-                    "name": name,
+                    "name": local_name,
                     "folderid": folder_id,
                     "size": size,
                     "skipped": true,
@@ -3607,7 +3623,7 @@ pub async fn upload_file(
         };
         let mut out = serde_json::json!({
             "local": local_path.display().to_string(),
-            "name": name,
+            "name": local_name,
             "folderid": folder_id,
             "size": size,
             "skipped": true,
@@ -3662,7 +3678,7 @@ pub async fn upload_file(
     }
 
     let bar = crate::ui::start("Uploading", 1, size);
-    let key = serde_json::json!({ "name": name });
+    let key = serde_json::json!({ "name": local_name });
     let (uploaded, replaced, sha256) = crate::events::track(key, size, async {
         let mut replaced = None;
         let uploaded = if let Decision::Changed { old } = decision {
@@ -3725,7 +3741,7 @@ pub async fn upload_file(
     {
         let mut out = serde_json::json!({
             "local": local_path.display().to_string(),
-            "name": name,
+            "name": local_name,
             "folderid": folder_id,
             "size": size,
             "skipped": all_skipped,
@@ -4283,12 +4299,14 @@ pub async fn upload_dir(
                         .unwrap()
                         .to_string_lossy()
                         .into_owned();
-                    // The cloud's name for it (#84).
+                    // The cloud's name for it (#84); output keeps the local
+                    // one, as before.
+                    let local_name = name.clone();
                     let name = existing.spelling(parent_o2, &name, twins.contains(file_path));
                     if expired.load(std::sync::atomic::Ordering::Relaxed) {
                         let result = serde_json::json!({
                             "local": local_path_in(local_dir, file_path),
-                            "name": name,
+                            "name": local_name,
                             "folderid": parent_o2,
                         });
                         return (i, result, Err(O2Error::SessionExpired));
@@ -4311,7 +4329,7 @@ pub async fn upload_dir(
 
                     let mut result = serde_json::json!({
                         "local": local_path_in(local_dir, file_path),
-                        "name": name,
+                        "name": local_name,
                         "folderid": parent_o2,
                         "size": size,
                     });
@@ -5616,9 +5634,14 @@ pub async fn upload_files(
     // sent a moment ago isn't sent again as `name (1)`. Once for all.
     // Two files with the same name in one command: the second must see the
     // first, which the folder's listing won't show yet.
+    // By `match_key`: an `é` composed and one decomposed are one name to
+    // the cloud now (#84).
     let names: Vec<String> = files
         .iter()
-        .filter_map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter_map(|f| {
+            f.file_name()
+                .map(|n| crate::util::match_key(&n.to_string_lossy()))
+        })
         .collect();
     let repeated = names
         .iter()
@@ -7231,12 +7254,10 @@ pub async fn make_folder(
         shown.push('/');
         shown.push_str(part);
         let last = i == parts.len() - 1;
-        // Exact name match only: the server treats `Docs` and `docs` as
-        // different folders
-        match folders
-            .iter()
-            .find(|f| f.parentid == current && f.name == *part)
-        {
+        // The server treats `Docs` and `docs` as different folders, but
+        // the same name with its accents encoded otherwise is the same to
+        // a person (#84): found as such, and a new one is made composed.
+        match find_folder_entry(&folders, part, current, false) {
             Some(f) if last && !parents => {
                 return Err(O2Error::Conflict(format!(
                     "{}/ already exists (id:{})",
@@ -7251,7 +7272,9 @@ pub async fn make_folder(
                 )));
             }
             None => {
-                current = client.create_folder(part, current, auth).await?;
+                current = client
+                    .create_folder(&crate::util::composed(part), current, auth)
+                    .await?;
                 crate::info!("✓ Created folder {}/ (id:{})", shown, current);
             }
         }
@@ -7326,21 +7349,31 @@ fn find_file<'a>(
         ))
     };
 
-    let matches: Vec<&crate::api::MediaItem> = match target.rsplit_once('/') {
+    let (folder, name) = match target.rsplit_once('/') {
         Some((dir, name)) => {
             let dir = if dir.is_empty() { "/" } else { dir };
             let folder_id = resolve_target(Some(dir.to_string()), folders, folder_name)
                 .map_err(|_| not_found())?;
-            media
-                .iter()
-                .filter(|m| m.folderid == Some(folder_id) && m.name.as_deref() == Some(name))
-                .collect()
+            (Some(folder_id), name)
         }
-        None => media
-            .iter()
-            .filter(|m| m.name.as_deref() == Some(target))
-            .collect(),
+        None => (None, target),
     };
+    let in_place = |m: &&crate::api::MediaItem| folder.is_none() || m.folderid == folder;
+    let mut matches: Vec<&crate::api::MediaItem> = media
+        .iter()
+        .filter(in_place)
+        .filter(|m| m.name.as_deref() == Some(name))
+        .collect();
+    // Else the name with its accents encoded otherwise (a path pasted
+    // from macOS, #84); more than one is ambiguous, as below.
+    if matches.is_empty() {
+        let key = crate::util::match_key(name);
+        matches = media
+            .iter()
+            .filter(in_place)
+            .filter(|m| m.name.as_deref().map(crate::util::match_key) == Some(key.clone()))
+            .collect();
+    }
 
     match matches.as_slice() {
         [] => Err(not_found()),
@@ -8352,6 +8385,51 @@ mod tests {
         assert!(find("missing.txt").is_err());
         assert!(find("/nope/a.txt").is_err());
         assert!(find("/2024/a.txt").is_err());
+    }
+
+    #[test]
+    fn test_paths_with_accents() {
+        let f = |id, name: &str, parentid| crate::api::FolderEntry {
+            id,
+            name: name.into(),
+            parentid,
+        };
+        let (nfc, nfd) = ("canci\u{f3}n", "cancio\u{301}n");
+        let folders = vec![
+            f(1, "/", 0),
+            f(2, nfc, 1),
+            f(3, "D\u{fa}o", 1),
+            f(4, "Due\u{301}", 1),
+            f(5, "du\u{301}o", 1),
+            f(6, "a\u{301}a\u{301}", 1),
+            f(7, "\u{e1}\u{e1}", 1),
+        ];
+        let names: HashMap<u64, String> = folders.iter().map(|f| (f.id, f.name.clone())).collect();
+        let at = |p: &str| resolve_target(Some(p.into()), &folders, &names).unwrap();
+        // Either encoding finds the folder; case only after that.
+        assert_eq!(at(&format!("/{}", nfd)), 2);
+        assert_eq!(at(&format!("/{}", nfc)), 2);
+        assert_eq!(at("/d\u{fa}o"), 5);
+        // Twins: the composed one, though newer.
+        assert_eq!(at("/a\u{301}\u{e1}"), 7);
+        let files = vec![
+            media(100, "a\u{f1}o.txt", 2, 1, 0, 0),
+            media(101, "x\u{e9}.txt", 2, 1, 0, 0),
+            media(102, "xe\u{301}.txt", 2, 1, 0, 0),
+        ];
+        let find = |t: &str| find_file(t, &folders, &names, &files).map(|m| m.id);
+        // A path pasted from macOS, decomposed.
+        assert_eq!(find(&format!("/{}/an\u{303}o.txt", nfd)).unwrap(), 100);
+        assert_eq!(find("an\u{303}o.txt").unwrap(), 100);
+        // The very name first; twins otherwise ambiguous.
+        assert_eq!(find("xe\u{301}.txt").unwrap(), 102);
+        assert_eq!(find("x\u{e9}.txt").unwrap(), 101);
+        let mixed = vec![
+            media(103, "\u{e1}\u{e1}", 2, 1, 0, 0),
+            media(104, "a\u{301}a\u{301}", 2, 1, 0, 0),
+        ];
+        let err = find_file("a\u{301}\u{e1}", &folders, &names, &mixed).unwrap_err();
+        assert!(err.to_string().contains("ambiguous"), "{err}");
     }
 
     #[test]
