@@ -3,7 +3,8 @@
 //! so the cloud folder mirrors the local one.
 //!
 //! Only inside the folder the directory is uploaded to, never above it.
-//! Names are compared as O2 Cloud stores them (see `o2_name`). It errs on
+//! Names are compared as O2 Cloud stores them (see `o2_name`), accents
+//! however they are encoded (see `match_key`). It errs on
 //! the side of keeping: never planned are hidden and system names (`.git`,
 //! `Thumbs.db`…, which `upload-dir` skips), the parts of a file uploaded in
 //! parts, a replacement's temporary copy (`*.o2-replacing-<id>*`), anything
@@ -19,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use super::{is_skipped_name, split_part_name};
 use crate::api::FolderEntry;
-use crate::util::{o2_name, o2_renamed};
+use crate::util::{match_key, o2_renamed};
 
 /// How many files and folders `--delete` moves to the trash at most unless
 /// `--delete-max` says otherwise: more is likely a mistake (the wrong
@@ -90,14 +91,16 @@ impl LocalDir {
     }
 }
 
-/// A name as O2 Cloud would store it; one made only of characters it
-/// drops keeps them (it couldn't be stored, so it can't match).
+/// A name as O2 Cloud would store it, its accents composed (a local
+/// decomposed `é` is the cloud's composed one, #84); one made only of
+/// characters it drops keeps them (it couldn't be stored, so it can't
+/// match).
 fn stored(name: &str) -> String {
-    let s = o2_name(name);
+    let s = match_key(name);
     if s.is_empty() {
         name.to_string()
     } else {
-        s.into_owned()
+        s
     }
 }
 
@@ -105,7 +108,7 @@ fn stored(name: &str) -> String {
 /// whitespace as one space, trimmed: two names equal so are too close to
 /// tell apart safely.
 fn loose(name: &str) -> String {
-    o2_name(name)
+    match_key(name)
         .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -182,7 +185,9 @@ pub fn plan(
             let mut by_stored: HashMap<String, Vec<String>> = HashMap::new();
             for (key, raw) in names {
                 for n in raw {
-                    let kept = o2_renamed(n, is_dir).unwrap_or_else(|| key.clone());
+                    let kept = o2_renamed(n, is_dir)
+                        .map(|r| match_key(&r))
+                        .unwrap_or_else(|| key.clone());
                     by_stored.entry(kept).or_default().push(n.clone());
                 }
             }
@@ -208,10 +213,10 @@ pub fn plan(
     if !clashes.is_empty() {
         clashes.sort();
         return Err(format!(
-            "O2 Cloud stores these names as one (it drops emoji and similar characters, \
-             and takes off the quotes around a name and a final dot), so --delete can't \
-             tell their copies apart: {}. Rename them so they differ in more than that, \
-             then run again",
+            "O2 Cloud stores these names as one, or they differ only in how their accents \
+             are encoded (it drops emoji and similar characters, and takes off the quotes \
+             around a name and a final dot), so --delete can't tell their copies apart: \
+             {}. Rename them so they differ in more than that, then run again",
             clashes.join("; ")
         ));
     }
@@ -236,7 +241,7 @@ pub fn plan(
         children: &children,
         in_folder: &in_folder,
     };
-    tree.visit(top, "", &mut plan);
+    tree.visit(top, "", "", &mut plan);
     plan.deletions.sort_by(|a, b| a.path.cmp(&b.path));
     plan.kept.sort();
     plan.kept_renamed.sort();
@@ -260,7 +265,9 @@ enum Keep {
 }
 
 impl Tree<'_> {
-    fn visit(&self, folder: u64, rel: &str, plan: &mut Plan) {
+    /// `key`: the folder's path by `stored` names, as the local ones are
+    /// kept; `rel`: by the cloud's names, as said.
+    fn visit(&self, folder: u64, key: &str, rel: &str, plan: &mut Plan) {
         let join = |name: &str| {
             if rel.is_empty() {
                 name.to_string()
@@ -274,7 +281,7 @@ impl Tree<'_> {
         // A local directory with no file anywhere below it (not the top
         // one: that is refused before), perhaps a disk not mounted or a
         // copy that didn't finish: its cloud contents stay.
-        if !rel.is_empty() && !self.with_files.contains(rel) {
+        if !rel.is_empty() && !self.with_files.contains(key) {
             let (n, _) = count(folder, self.children, self.in_folder);
             // Only empty folders in the cloud too: nothing to keep, nothing
             // to say.
@@ -288,7 +295,7 @@ impl Tree<'_> {
             return;
         }
         let empty = LocalDir::default();
-        let here = self.local.get(rel).unwrap_or(&empty);
+        let here = self.local.get(key).unwrap_or(&empty);
         let loose_here = here.loose_names();
         // What O2 Cloud made of local names it changes: their copy, kept.
         let renamed = |is_dir: bool| -> HashSet<String> {
@@ -297,10 +304,11 @@ impl Tree<'_> {
                 .values()
                 .flatten()
                 .filter_map(|n| o2_renamed(n, is_dir))
+                .map(|n| match_key(&n))
                 .collect()
         };
         let (renamed_dirs, renamed_files) = (renamed(true), renamed(false));
-        let real_dir = self.real.get(rel);
+        let real_dir = self.real.get(key);
         // Kept although not local by name, or `None` to delete.
         let keep = |name: &str, path: &str| -> Option<Keep> {
             if is_skipped_name(name) {
@@ -359,11 +367,17 @@ impl Tree<'_> {
                 continue;
             }
             let path = join(&sub.name);
-            if here.dirs.contains_key(&sub.name) {
-                self.visit(sub.id, &path, plan);
+            let sub_key = stored(&sub.name);
+            if here.dirs.contains_key(&sub_key) {
+                let sub_key = if key.is_empty() {
+                    sub_key
+                } else {
+                    format!("{}/{}", key, sub_key)
+                };
+                self.visit(sub.id, &sub_key, &path, plan);
                 continue;
             }
-            if renamed_dirs.contains(&sub.name) {
+            if renamed_dirs.contains(&match_key(&sub.name)) {
                 plan.kept_renamed.push(format!("{}/", path));
                 continue;
             }
@@ -392,7 +406,7 @@ impl Tree<'_> {
             }
         }
         for file in files {
-            let local_file = |name: &str| here.files.contains_key(name);
+            let local_file = |name: &str| here.files.contains_key(&stored(name));
             // A part (`name.001`…) of a local file uploaded in parts.
             let part_of_local =
                 split_part_name(&file.name).is_some_and(|(base, _)| local_file(base));
@@ -400,7 +414,7 @@ impl Tree<'_> {
                 continue;
             }
             let path = join(&file.name);
-            if renamed_files.contains(&file.name) {
+            if renamed_files.contains(&match_key(&file.name)) {
                 plan.kept_renamed.push(path);
                 continue;
             }
@@ -497,6 +511,58 @@ mod tests {
             .iter()
             .map(|d| (d.path.as_str(), d.files, d.folders))
             .collect()
+    }
+
+    #[test]
+    fn test_plan_accents() {
+        // Locally decomposed (as macOS gives some disks' names), in the
+        // cloud composed: the same names, so the folder is mirrored and
+        // only what is really gone is deleted (#84).
+        let nfd = "cancio\u{301}n";
+        let nfc = "canci\u{f3}n";
+        let (local, entries) = local_tree(
+            "accents",
+            &[
+                &format!("{}/a.txt", nfd),
+                &format!("{}/pa\u{301}gina.txt", nfd),
+            ],
+            &[nfd],
+        );
+        let folders = vec![
+            folder(1, "/", 0),
+            folder(10, "ALBUM", 1),
+            folder(11, nfc, 10),
+        ];
+        let files = vec![
+            file(100, 11, "a.txt"),
+            file(101, 11, "p\u{e1}gina.txt"),
+            file(102, 11, "gone.txt"),
+        ];
+        let plan = plan(&local, &entries, &[], 10, &folders, &files).unwrap();
+        assert_eq!(paths(&plan), vec![(&*format!("{}/gone.txt", nfc), 1, 0)]);
+        assert!(plan.kept.is_empty(), "{:?}", plan.kept);
+        let _ = std::fs::remove_dir_all(local.parent().unwrap());
+    }
+
+    #[test]
+    fn test_accent_twins_stop_the_plan() {
+        // Two local names that differ only in how their accents are
+        // encoded (possible on Linux and Windows): which cloud copy is
+        // which can't be told.
+        let local = PathBuf::from("/nowhere/ALBUM");
+        let entries = vec![
+            (local.clone(), true),
+            (local.join("canci\u{f3}n.txt"), false),
+            (local.join("cancio\u{301}n.txt"), false),
+        ];
+        let folders = vec![folder(1, "/", 0), folder(10, "ALBUM", 1)];
+        let err = plan(&local, &entries, &[], 10, &folders, &[]).unwrap_err();
+        assert!(err.contains("accents"), "{}", err);
+    }
+
+    #[test]
+    fn test_loose_accents() {
+        assert_eq!(loose("Cancio\u{301}n  X"), loose("canci\u{f3}n x"));
     }
 
     #[test]
