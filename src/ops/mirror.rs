@@ -545,6 +545,54 @@ mod tests {
     }
 
     #[test]
+    fn test_plan_accents_the_other_way() {
+        // Locally composed, in the cloud decomposed (uploaded from a Mac).
+        let nfd = "cancio\u{301}n";
+        let nfc = "canci\u{f3}n";
+        let (local, entries) = local_tree(
+            "accents2",
+            &[
+                &format!("{}/p\u{e1}gina.txt", nfc),
+                &format!("{}/b.txt", nfc),
+                "fin",
+            ],
+            &[nfc],
+        );
+        let folders = vec![
+            folder(1, "/", 0),
+            folder(10, "ALBUM", 1),
+            folder(11, nfd, 10),
+        ];
+        let files = vec![
+            file(100, 11, "pa\u{301}gina.txt"),
+            file(101, 11, "b.txt"),
+            file(102, 11, "gone.txt"),
+            // Not local in any form.
+            file(103, 10, "a\u{301}"),
+        ];
+        let first = plan(&local, &entries, &[], 10, &folders, &files).unwrap();
+        assert_eq!(
+            paths(&first),
+            vec![("a\u{301}", 1, 0), (&*format!("{}/gone.txt", nfd), 1, 0)]
+        );
+        // Matched by name, not kept only because macOS finds either
+        // encoding on disk.
+        assert!(first.kept.is_empty(), "{:?}", first.kept);
+        let _ = std::fs::remove_dir_all(local.parent().unwrap());
+
+        // What O2 Cloud makes of a name it changes (a final dot), with the
+        // accents encoded the other way: its copy, kept.
+        let (local, entries) = local_tree("accents3", &["a\u{301}."], &[]);
+        let folders = vec![folder(1, "/", 0), folder(10, "ALBUM", 1)];
+        let files = vec![file(104, 10, "\u{e1}")];
+        let kept = plan(&local, &entries, &[], 10, &folders, &files).unwrap();
+        assert!(kept.deletions.is_empty(), "{:?}", paths(&kept));
+        assert_eq!(kept.kept_renamed, vec!["\u{e1}".to_string()]);
+        assert!(kept.kept.is_empty(), "{:?}", kept.kept);
+        let _ = std::fs::remove_dir_all(local.parent().unwrap());
+    }
+
+    #[test]
     fn test_accent_twins_stop_the_plan() {
         // Two local names that differ only in how their accents are
         // encoded (possible on Linux and Windows): which cloud copy is
@@ -558,6 +606,14 @@ mod tests {
         let folders = vec![folder(1, "/", 0), folder(10, "ALBUM", 1)];
         let err = plan(&local, &entries, &[], 10, &folders, &[]).unwrap_err();
         assert!(err.contains("accents"), "{}", err);
+        // So too a name O2 Cloud changes (the quotes off) into another's
+        // with its accents encoded the other way.
+        let entries = vec![
+            (local.clone(), true),
+            (local.join("\"cancio\u{301}n.txt\""), false),
+            (local.join("canci\u{f3}n.txt"), false),
+        ];
+        assert!(plan(&local, &entries, &[], 10, &folders, &[]).is_err());
     }
 
     #[test]

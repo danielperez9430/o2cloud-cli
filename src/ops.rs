@@ -7904,6 +7904,12 @@ mod tests {
         assert_eq!(find_folder(&twins, nfc, 1), Some(9));
         let other = "cancio\u{301}n\u{1F600}";
         assert_eq!(find_folder(&twins, other, 1), Some(7));
+        let three = vec![
+            f(1, "/", 0),
+            f(5, "e\u{301}e\u{301}", 1),
+            f(9, "\u{e9}\u{e9}", 1),
+        ];
+        assert_eq!(find_folder(&three, "e\u{301}\u{e9}", 1), Some(9));
         let decomposed = vec![
             f(1, "/", 0),
             f(8, "e\u{301}e\u{301}", 1),
@@ -7923,6 +7929,8 @@ mod tests {
             e("/l/a/canci\u{f3}n", true),
             e("/l/a/sub", true),
             e("/l/a/sub/canci\u{f3}n.txt", false),
+            // A folder and a file are apart in the cloud.
+            e("/l/a/sub/cancio\u{301}n.txt", true),
             // Kept as one by O2 Cloud (emoji): not this, said elsewhere.
             e("/l/a/x \u{1F600}.txt", false),
             e("/l/a/x \u{1F389}.txt", false),
@@ -7961,13 +7969,19 @@ mod tests {
             existing.spelling(Some(1), "canci\u{f3}n\u{1F600}.txt", false),
             "canci\u{f3}n\u{1F600}.txt"
         );
-        // In parts: the parts' base name counts.
-        existing.add(1, "big\u{e9}.iso.001".into(), 9, 20);
-        existing.add(1, "big\u{e9}.iso.002".into(), 9, 21);
+        // In parts: the parts' base name counts (decomposed in the cloud).
+        existing.add(1, "bige\u{301}.iso.001".into(), 9, 20);
+        existing.add(1, "bige\u{301}.iso.002".into(), 9, 21);
         assert_eq!(
-            existing.spelling(Some(1), "bige\u{301}.iso", false),
-            "big\u{e9}.iso"
+            existing.spelling(Some(1), "big\u{e9}.iso", false),
+            "bige\u{301}.iso"
         );
+        // A third spelling locally: the composed one, though newer.
+        let (nfd2, mixed, nfc2) = ("e\u{301}e\u{301}", "e\u{301}\u{e9}", "\u{e9}\u{e9}");
+        let mut three = ExistingFiles::new();
+        three.add(1, nfd2.into(), 1, 5);
+        three.add(1, nfc2.into(), 1, 9);
+        assert_eq!(three.spelling(Some(1), mixed, false), nfc2);
         // Both spellings in the cloud: the very one, else the composed,
         // else the oldest.
         let mut twins = ExistingFiles::new();
@@ -8052,12 +8066,14 @@ mod tests {
     fn test_decide_accents() {
         // A local decomposed name, matched by its cloud spelling: the same
         // file, and a local `name.001` next to it is still not its part.
-        let (nfc, nfd) = ("canci\u{f3}n.bin", "cancio\u{301}n.bin");
+        // Here the cloud's is decomposed, the local one composed.
+        let (nfd, nfc) = ("canci\u{f3}n.bin", "cancio\u{301}n.bin");
         let mut existing = ExistingFiles::new();
         existing.add(1, nfc.into(), 5, 10);
         existing.add(1, format!("{}.001", nfc), 3, 11);
         let mdates = HashMap::new();
         let name = existing.spelling(Some(1), nfd, false);
+        assert_eq!(name, nfc);
         let opts = UploadOptions {
             skip_existing: true,
             jobs: 1,
