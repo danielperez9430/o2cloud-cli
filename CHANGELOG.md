@@ -17,6 +17,11 @@ All notable changes to o2cloud-cli will be documented in this file.
   oldest. Two local names that differ only so (Linux, Windows) are each
   matched and uploaded as they are, and stop `--delete`, as names O2
   Cloud stores as one do.
+- Cloud paths given to `download`, `rm`, `mv`, `rename`, `share`, `ls`
+  and `-f` find a file or folder whatever the encoding of their accents
+  (a path pasted from macOS); `mkdir -p` reuses a folder so, and names
+  new ones composed. Two files in one `upload` that differ only so are
+  one name to the cloud, as they are.
 - `upload-dir --delete` compares names the same way. Before, a composed
   cloud folder against a decomposed local one was kept on macOS only
   because the disk finds either form, and what was inside it wasn't
