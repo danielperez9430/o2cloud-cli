@@ -34,7 +34,7 @@ impl MediaKind {
 
     /// Whether a file named `name` is of this kind, by its extension (for
     /// files O2 hasn't classified yet).
-    pub(super) fn matches(self, name: &str) -> bool {
+    fn matches(self, name: &str) -> bool {
         let mime = super::mime_type_from_name(name);
         match self {
             MediaKind::Photos => mime.starts_with("image/"),

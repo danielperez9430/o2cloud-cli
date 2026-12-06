@@ -166,17 +166,23 @@ async fn du_says_sizes_and_the_folder_limit() {
     assert_eq!(
         rows,
         [
-            ("/Fotos".into(), 3_000_900, 2, 2, 1),
-            ("/Fotos/2024".into(), 3_000_000, 1, 1, 2),
-            ("/Docs".into(), 50_000, 1, 1, 1),
+            ("/Fotos".into(), 3_000_900, 2, 1, 1),
+            ("/Fotos/2024".into(), 3_000_000, 1, 0, 2),
+            ("/Docs".into(), 50_000, 1, 0, 1),
         ]
     );
     let s = &v["summary"];
-    // The phone photo is in the root's total.
+    // The phone photo is in the root's total; `folders` are those under it.
     assert_eq!(
-        (s["path"].as_str(), s["size"].as_u64(), s["files"].as_u64()),
-        (Some("/"), Some(3_050_910), Some(4))
+        (
+            s["path"].as_str(),
+            s["bytes"].as_u64(),
+            s["files"].as_u64(),
+            s["folders"].as_u64()
+        ),
+        (Some("/"), Some(3_050_910), Some(4), Some(3))
     );
+    assert_eq!(s["folder_limit"]["at_least"], true);
     let limit = &s["folder_limit"];
     assert_eq!(
         (
@@ -196,7 +202,8 @@ async fn du_says_sizes_and_the_folder_limit() {
         .unwrap();
     let v = json_out(&out);
     assert!(v["items"].as_array().unwrap().is_empty());
-    assert_eq!(v["summary"]["size"], 3_000_900);
+    assert_eq!(v["summary"]["bytes"], 3_000_900);
+    assert_eq!(v["summary"]["folders"], 1);
 
     let out = o2.cmd().args(["du"]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -205,7 +212,7 @@ async fn du_says_sizes_and_the_folder_limit() {
         "{text}"
     );
     assert!(
-        text.contains("Folders: 4 of the 10000") && text.contains("1 in the trash"),
+        text.contains("Folders: at least 4 of the 10000") && text.contains("1 in the trash"),
         "{text}"
     );
 }
@@ -226,4 +233,111 @@ fn completions_for_each_shell() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
+
+#[tokio::test]
+async fn find_in_a_folder_by_id_or_missing() {
+    let o2 = O2::start().await;
+    an_account(&o2).await;
+    // By ID, as by path: what is under it, itself left out.
+    assert_eq!(
+        paths(&find(&o2, &["--in", "2"])),
+        ["/Fotos/2024", "/Fotos/2024/IMG_1.jpg", "/Fotos/img_2.HEIC"]
+    );
+    // The root's own files, the phone's, are under `/`.
+    assert!(
+        paths(&find(&o2, &["--in", "/", "--type", "photo"])).contains(&"/phone.jpg".to_string())
+    );
+    let out = o2
+        .cmd()
+        .args(["find", "--in", "/Nope", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    // Only folders, with a size: nothing could match.
+    let out = o2
+        .cmd()
+        .args(["find", "--type", "folder", "--min-size", "1", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    // A huge top size still takes everything; past the largest, refused.
+    assert_eq!(
+        find(&o2, &["--max-size", "16000000T"])["summary"]["total"],
+        4
+    );
+    let out = o2
+        .cmd()
+        .args(["find", "--max-size", "16777216T"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[tokio::test]
+async fn du_when_the_trash_cant_be_listed() {
+    let o2 = O2::start().await;
+    o2.folders(&[(1, "/", 0), (2, "Fotos", 1)]).await;
+    o2.media(json!([])).await;
+    o2.changes().await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/trash"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&o2.server)
+        .await;
+    let out = o2.cmd().args(["du", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let limit = &json_out(&out)["summary"]["folder_limit"];
+    assert_eq!(
+        (limit["account"].as_u64(), limit["used"].as_u64()),
+        (Some(1), Some(1))
+    );
+    assert!(limit["trash"].is_null());
+    assert_eq!(limit["at_least"], true);
+    let out = o2.cmd().args(["du"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("at least 1 of") && text.contains("couldn't be listed"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn find_orders_folders_by_path_and_ignores_case() {
+    let o2 = O2::start().await;
+    o2.folders(&[
+        (1, "/", 0),
+        (2, "Fotos", 1),
+        (3, "2024", 2),
+        (4, "Fotos 2", 1),
+    ])
+    .await;
+    o2.media(json!([
+        {"id": "10", "name": "img_1.jpg", "folder": 3, "size": 5, "creationdate": Y2024},
+        {"id": "11", "name": "IMG_2.jpg", "folder": 4, "size": 7, "creationdate": Y2024}
+    ]))
+    .await;
+    o2.changes().await;
+    // Each folder's subfolders right after it: `/Fotos 2` after `/Fotos/2024`.
+    assert_eq!(
+        paths(&find(&o2, &["--type", "folder"])),
+        ["/Fotos", "/Fotos/2024", "/Fotos 2"]
+    );
+    // The text in any case.
+    assert_eq!(paths(&find(&o2, &["IMG", "--type", "photo"])).len(), 2);
+    // `ls -a --limit`: `bytes` and `total` of everything that matches.
+    let out = o2
+        .cmd()
+        .args(["ls", "-a", "--limit", "1", "--json"])
+        .output()
+        .unwrap();
+    let s = &json_out(&out)["summary"];
+    assert_eq!(
+        (
+            s["files"].as_u64(),
+            s["total"].as_u64(),
+            s["bytes"].as_u64()
+        ),
+        (Some(1), Some(2), Some(12))
+    );
 }

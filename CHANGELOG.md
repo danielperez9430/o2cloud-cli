@@ -37,6 +37,16 @@ All notable changes to o2cloud-cli will be documented in this file.
 ### Added
 - `o2cloud capabilities`: the version, JSON schema, formats and commands
   of the binary, for apps.
+- `find` filters: `-n` pattern, `--type` (folder, photo, video, music,
+  document), `--min-size`/`--max-size`, `--after`/`--before` (date taken)
+  and `--added-after`/`--added-before` (`2024`, `2024-06` or
+  `2024-06-15`), `--in <folder>`, and `-s`, `-r`, `-l`, `--limit` as in
+  `ls`. The text is now optional; results are sorted (folders by path).
+- `o2cloud du [folder]`: what each folder holds (size, files, folders),
+  biggest first, `-d` levels deep, and how many folders the account has
+  of the 10,000 O2 Cloud allows, counting those in the trash.
+- `o2cloud completions <shell>`: completion scripts for bash, zsh, fish,
+  PowerShell and elvish.
 
 ### Changed
 - Faster and lighter on large accounts: the file list cache is now two

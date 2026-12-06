@@ -109,6 +109,8 @@ pub(super) struct Tree<'a> {
     pub(super) files: HashMap<u64, Vec<&'a crate::api::MediaItem>>,
     /// Paths of the folders asked for so far (see `path`).
     pub(super) paths: std::cell::RefCell<HashMap<u64, String>>,
+    /// Each folder's parent, made the first time a path is asked for.
+    pub(super) parents: std::cell::OnceCell<HashMap<u64, u64>>,
 }
 
 impl<'a> Tree<'a> {
@@ -140,6 +142,7 @@ impl<'a> Tree<'a> {
             shown_in,
             files,
             paths: Default::default(),
+            parents: Default::default(),
         }
     }
 
@@ -198,7 +201,28 @@ impl<'a> Tree<'a> {
         if let Some(path) = self.paths.borrow().get(&folder) {
             return path.clone();
         }
-        let path = resolve_path(folder, self.folder_name, self.folders);
+        // As `resolve_path`, with each parent looked up in a map rather
+        // than in the list (10k folders, each a few levels deep).
+        let parents = self
+            .parents
+            .get_or_init(|| self.folders.iter().map(|f| (f.id, f.parentid)).collect());
+        let mut parts: Vec<&str> = Vec::new();
+        let mut cur = folder;
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert(cur) {
+            if let Some(name) = self.folder_name.get(&cur) {
+                if name == "/" {
+                    break;
+                }
+                parts.push(name);
+            }
+            cur = parents.get(&cur).copied().unwrap_or(0);
+            if cur == 0 {
+                break;
+            }
+        }
+        parts.reverse();
+        let path = format!("/{}", parts.join("/"));
         self.paths.borrow_mut().insert(folder, path.clone());
         path
     }
@@ -564,8 +588,10 @@ pub(super) fn print_flat_all(tree: &Tree, target: u64, opts: &ListOptions) {
             crate::output::item(&file_item(m, full_path(m)));
         }
         crate::output::summary(serde_json::json!({
+            // `bytes` and `total` of every file that matches, as `ls` of
+            // one folder and `find`; `files` those shown (`--limit`).
             "files": files.len(),
-            "bytes": files.iter().map(|m| m.size.unwrap_or(0)).sum::<u64>(),
+            "bytes": total_size,
             "total": total,
         }));
         return;

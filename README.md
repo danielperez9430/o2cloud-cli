@@ -16,7 +16,7 @@
 ## ✨ Features
 
 - 🔐 **Log in** with your phone number and SMS code, in the same login window the O2 Cloud website uses
-- 📂 **Browse** folders as a list or a tree, and **search** by name
+- 📂 **Browse** folders as a list or a tree, **search** by name, type, size, date or folder, and see what each folder takes up (`du`)
 - ⬆️ **Upload** files, whole folders or a folder as a `.zip`. Files over 4 GB go up in parts, and cut uploads resume
 - 🔁 **Keep a folder in sync** with `upload-dir --update`, or mirror it with `--delete`, with safety checks
 - ⬇️ **Download** a file, a folder or the whole account, resuming where it stopped
@@ -59,6 +59,20 @@ To build with `cargo install`, you also need the `-dev` packages (`libwebkit2gtk
 
 - **No display** (a server, SSH): log in from the terminal [with a browser's cookies](#️-logging-in-without-a-login-window). If the window can't open, `login` says so and tells you how.
 - **The window opens blank** (some NVIDIA setups): run `WEBKIT_DISABLE_DMABUF_RENDERER=1 o2cloud login`.
+
+</details>
+
+<details>
+<summary>⌨️ Shell completions</summary>
+
+`o2cloud completions <shell>` prints the script for `bash`, `zsh`, `fish`, `powershell` or `elvish`:
+
+```bash
+o2cloud completions bash > ~/.local/share/bash-completion/completions/o2cloud
+o2cloud completions zsh > ~/.zfunc/_o2cloud      # with fpath+=(~/.zfunc) before compinit in ~/.zshrc
+o2cloud completions fish > ~/.config/fish/completions/o2cloud.fish
+o2cloud completions powershell >> $PROFILE
+```
 
 </details>
 
@@ -107,7 +121,8 @@ $ o2cloud upload-dir ./holidays --folder 12345678
 | ℹ️ `status` | Show the account and whether the session is still active |
 | 🚪 `logout` | Remove the stored session |
 | 📂 `ls [folder]` | List a folder (`-t` tree, `-a` every file, `-l` dates, `-s` sort, `-n` filter, `--folder-only`, `--no-folder`) |
-| 🔍 `find <text>` | Search files and folders by name |
+| 🔍 `find [text]` | Search files and folders by name, type, size, date or folder (`-n`, `--type`, `--min-size`, `--after`, `--in`, `-s`, `--limit`) |
+| 📏 `du [folder]` | How much each folder holds, biggest first, and how many folders the account has of the 10,000 allowed (`-d` levels) |
 | ⬆️ `upload <file>… [/folder]` | Upload files to a folder (an ID or a path like `/Photos/2024`, which must exist) |
 | 📁 `upload-dir <dir>` | Upload a folder and everything in it (`-j` files at a time, `--ext jpg,mp4`, `--update`, `--update --delete` to mirror, `--dry-run`) |
 | 🗜️ `upload-zip <dir>` | Zip a folder and upload the `.zip` |
@@ -128,6 +143,7 @@ $ o2cloud upload-dir ./holidays --folder 12345678
 | ♻️ `trash` | List what is in the trash; `trash restore <id>…`, `trash rm <id>…` (delete for good), `trash empty` |
 | 📊 `quota` | Show storage used, free and in the trash |
 | 🐞 `debug-report` | Write a report to attach to an issue ([more](#-reporting-a-problem)) |
+| ⌨️ `completions <shell>` | Print the shell completion script (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 
 Run `o2cloud <command> --help` for all the options.
 
@@ -171,6 +187,12 @@ o2cloud ls --json | jq '.items[].ids[0]'   # JSON for scripts
 o2cloud ls /Photos --folder-only      # fast on a large account (no subfolder totals)
 o2cloud ls --no-folder                # only the photos and videos the phone app uploaded
 o2cloud find invoice           # case-insensitive search
+o2cloud find --type photo --after 2024-06 --before 2024-08   # photos taken in June and July 2024
+o2cloud find --min-size 1G -s size -r     # files of 1 GB or more, biggest first
+o2cloud find -n 'IMG_*.heic' --in /Photos  # by pattern, only under /Photos
+o2cloud find --added-after 2025-01-01 --type video   # videos added since New Year
+o2cloud du                     # what each top folder holds, biggest first
+o2cloud du /Photos -d 2        # two levels under /Photos
 ```
 
 </details>
@@ -454,8 +476,9 @@ When the session has expired, the login window only opens by itself at a termina
 
 Use the IDs in scripts: a new upload takes up to a minute to show up in `ls`, `find` and paths, but `rm`, `mv`, `rename`, `cp`, `share` and `download` accept its ID right away (waiting a few seconds for the server if needed).
 
-- `ls`: the folder's subfolders (`kind: "folder"`, with `files` and `size`, what they hold; `null` with `--folder-only`), then its files: `ids`, `name`, `path`, `folderid`, `size`, `date`, `added`. `date` is when the file was taken or created (else when it was uploaded), `added` when it was added to the account, as the web's "added date" (a rename or move doesn't change it; a copy is added when it's made). The summary has `path`, `folders`, `files`, `bytes` and `total` (how many match, before `--limit`). `ls -a`: every file under the folder. `--tree` is for people only.
-- `find`: the folders and files whose name has the text, as in `ls`; the summary has `query`.
+- `ls`: the folder's subfolders (`kind: "folder"`, with `files` and `size`, what they hold; `null` with `--folder-only`), then its files: `ids`, `name`, `path`, `folderid`, `size`, `date`, `added`. `date` is when the file was taken or created (else when it was uploaded), `added` when it was added to the account, as the web's "added date" (a rename or move doesn't change it; a copy is added when it's made). The summary has `path`, `folders`, `files`, `bytes` and `total` (`bytes` and `total` of all that match, before `--limit`). `ls -a`: every file under the folder. `--tree` is for people only.
+- `find`: the folders, by path, then the files, as in `ls` (folders only when no file filter is given: a size, a date, a file type). The summary has `query`, `folders`, `files`, `bytes` and `total` (the files that match, before `--limit`). `--type` goes by the file's extension (photos include HEIC, TIFF and camera raw files; anything not a photo, video or music is a document); `--type folder` doesn't go with a size or a date; `--after` takes from the start of a date (`2024`, `2024-06`, `2024-06-15`, UTC) and `--before` up to its end.
+- `du`: an item per folder shown (`kind: "folder"`, `ids`, `name`, `path`, `folderid`, `size` in bytes, the `files` and `folders` under it, and `depth`), biggest first, each one's subfolders after it. The summary has the folder's `path`, `bytes`, `files`, `folders` (under it), and `folder_limit`: `used` (`account` + `trash`) of `max`. `trash` is how many folders the trash lists (`null` if it couldn't be listed); they can hold others that count too, so `at_least` is `true` when there are any.
 - `upload`, `upload-zip`: an item per file, the same for one file as for several. `action` is `uploaded`, `updated` (with `replaced`, the IDs of the old version now in the trash), `skipped` (with `reason`), `conflict` (with `existing`: the cloud copy's `ids`, `size` and `modified`, and the local `modified`) or `failed` (with `error`). `upload-zip`'s `local` is the zip, and its summary has `zip` (`local`, `size`, `kept`).
 - `upload-dir`: as `upload`, with `rel` (the path inside the directory). `skipped` has `reason` `same`, `older` (with `--update`), `differs` (another size, left alone with `--on-conflict skip`) or `empty` (an empty image, not sent). A file beyond O2 Cloud's limits is `failed`. With `--dry-run`, what it would do (`ids` is empty for what isn't there yet, and `folderid` `null` for a folder that doesn't exist yet). With `--delete`, each file or folder moved to the trash is an item with `action` `deleted` (or `failed`), `name`, `path` (in the cloud), `files` (how many files it held) and `folders` (how many folders, itself included); the summary adds `deleted`, `deleted_folders`, `delete_failed` and `delete_withheld` (why deletions were held back, if they were). The summary also has `not_done` (files left when the session expired: `failed` items with code `session_expired`, not counted in `failed`), `beyond_limits` and `new_folders`; its `files` counts every file, those beyond the limits too. `resumed` is only a dry run's: a real run says `uploaded` for a file it resumed. A file there more than once (its parts, or under its very name, all alike) has `duplicates` (the extra copies' IDs) and `duplicates_trashed` when they went to the trash.
 - `download`: the file, `action: "downloaded"`, with `local` (where it was saved).

@@ -89,8 +89,9 @@ For commands that act on files, how many there were (`files`), a count for each 
 | `login`, `logout` | one `account`, `action` `logged_in`/`logged_out` | |
 | `quota` | none | `quota`, `used`, `free`, `trash`, `nolimit`, `limits` |
 | `ls` | its folders, then its files: `kind`, `ids`, `name`, `path`, `folderid`, `size`, `date`, `added`; a folder has `files` (how many under it) | `path`, `folders`, `files`, `bytes`, `total` (matching, before `--limit`) |
-| `ls -a` | every file under the folder, as `ls` | `files`, `bytes`, `total` |
-| `find` | the folders, then the files, whose name has the text | `query`, `folders`, `files`, `bytes` |
+| `ls -a` | every file under the folder, as `ls` | `files` (shown), `bytes` and `total` (all that match, before `--limit`) |
+| `find` | the folders (by path; none when a file filter is given), then the files, as `ls` | `query`, `folders`, `files`, `bytes`, `total` (before `--limit`) |
+| `du` | each folder shown, biggest first, its subfolders after it: `ids`, `name`, `path`, `folderid`, `size`, `files` and `folders` (under it), `depth` | `path`, `bytes`, `files`, `folders` (under it), `folder_limit` (`used`, `max`, `account`, `trash`: folders the trash lists, null if it couldn't be listed, `at_least`: they may hold more) |
 | `media` | files, with `type`, `url`, `thumbnail`, `preview`, `location`, `duration`; music adds `title`, `artist`, `album`, `track`, `genre` | `files`, `bytes`, `media` |
 | `thumbnails` | `file`: `ids`, `type`, `thumbnail`, `preview` | `requested`, `found` |
 | `labels` | `label`: `ids`, `name`, `label_kind`, `origin`, `count`, `date`, `cover`, `location`, `thumbnail`, `items` | `labels` |
