@@ -144,25 +144,25 @@ pub fn folder_name_problem(name: &str) -> Option<String> {
 pub const MAX_FOLDERS: usize = 10_000;
 
 /// What a folder or rename error means, for the codes that don't say.
-fn limit_hint(err: &str) -> String {
-    if err.contains("FOL-1015") {
+fn limit_hint(err: &SapiError) -> String {
+    if err.is("FOL-1015") {
         format!(
             " — O2 Cloud allows at most {} levels of folders below the root",
             MAX_FOLDER_LEVEL
         )
-    } else if err.contains("COM-1010") {
+    } else if err.is("COM-1010") {
         format!(
             " — the name may be too long: O2 Cloud takes file names of up to {} bytes",
             MAX_FILE_NAME_BYTES
         )
-    } else if err.contains("FOL-1035") {
+    } else if err.is("FOL-1035") {
         format!(
             " — the account has as many folders as O2 Cloud allows ({}), \
              counting those in the trash until they're deleted for good: \
              `o2cloud trash` lists them, `o2cloud trash empty` or `o2cloud trash rm <id>` frees them",
             MAX_FOLDERS
         )
-    } else if err.contains("FOL-1036") {
+    } else if err.is("FOL-1036") {
         " — too many items for one folder move or delete (O2 Cloud's limit is about 1,000; \
          `o2cloud quota --json` shows it): do it in smaller parts"
             .into()
@@ -175,34 +175,67 @@ fn limit_hint(err: &str) -> String {
 /// something else. The server checks the content, not just the name:
 /// tested with `.jpg` files, `MED-1050` is an empty file, one of zeros or
 /// random bytes, or a HEIC named `.jpg`, and `MED-1000` a damaged JPEG.
-fn rejection_hint(err: &str) -> &'static str {
-    if err.contains("MED-1050") {
+fn rejection_hint(err: &SapiError) -> &'static str {
+    if err.is("MED-1050") {
         " — the server checks the content: the file is empty or damaged, \
          or its format doesn't match its extension (e.g. a HEIC photo named .jpg); \
          retrying won't help"
-    } else if err.contains("MED-1000") {
+    } else if err.is("MED-1000") {
         " — the server couldn't read the file: it may be damaged or incomplete \
          (e.g. a leftover .tmp)"
-    } else if err.contains("COM-1010") {
+    } else if err.is("COM-1010") {
         " — the name may be too long: O2 Cloud takes file names of up to 255 bytes"
     } else {
         ""
     }
 }
 
+/// An error SAPI answered in its error envelope: its code, and the
+/// text shown for it (see `sapi_error`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SapiError {
+    pub code: Option<String>,
+    pub text: String,
+}
+
+impl std::fmt::Display for SapiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl SapiError {
+    fn is(&self, code: &str) -> bool {
+        self.code.as_deref() == Some(code)
+    }
+}
+
+/// An error the server answered with `status` and `body`: with the SAPI
+/// code its body carries, if it is an error envelope.
+fn status_error(status: reqwest::StatusCode, body: &str, message: String) -> O2Error {
+    match (O2Error::api_status(status, message), sapi_error(body)) {
+        (O2Error::Api(e), Some(sapi)) => O2Error::Api(crate::error::ApiError {
+            code: sapi.code,
+            ..e
+        }),
+        (e, _) => e,
+    }
+}
+
 /// Extract the error from a SAPI error envelope, which the server can
 /// send even with a 200 status:
 /// `{"error":{"code":"PAPI-0000","message":"Unknown exception","parameters":[...]}}`.
-/// Returns e.g. `Unknown exception (PAPI-0000)`, or `None` if `raw` is not
-/// an error envelope.
-fn sapi_error(raw: &str) -> Option<String> {
+/// Its text is e.g. `Unknown exception (PAPI-0000)`; `None` if `raw` is
+/// not an error envelope.
+fn sapi_error(raw: &str) -> Option<SapiError> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     let error = value.get("error")?;
     let message = error
         .get("message")
         .and_then(|m| m.as_str())
         .unwrap_or("unknown error");
-    let mut out = match error.get("code").and_then(|c| c.as_str()) {
+    let code = error.get("code").and_then(|c| c.as_str()).map(String::from);
+    let mut text = match &code {
         Some(code) => format!("{} ({})", message, code),
         None => message.to_string(),
     };
@@ -212,9 +245,9 @@ fn sapi_error(raw: &str) -> Option<String> {
         .map(|a| a.iter().filter_map(|p| p["param"].as_str()).collect())
         .unwrap_or_default();
     if !params.is_empty() {
-        out.push_str(&format!(" [params: {}]", params.join(", ")));
+        text.push_str(&format!(" [params: {}]", params.join(", ")));
     }
-    Some(out)
+    Some(SapiError { code, text })
 }
 
 /// Retries for a call SAPI answers with 429 (Too Many Requests) or 503
@@ -367,9 +400,15 @@ fn no_session_error(
     set_cookie_names: &[String],
     raw_body: &str,
 ) -> O2Error {
-    let what = sapi_error(raw_body).unwrap_or_else(|| truncate_utf8(raw_body, 300).into());
+    let what = sapi_error(raw_body)
+        .map(|e| e.text)
+        .unwrap_or_else(|| truncate_utf8(raw_body, 300).into());
     if status >= 500 || status == 429 {
-        return O2Error::Api(format!("SAPI login failed (status {}): {}", status, what));
+        return O2Error::Api(crate::error::ApiError {
+            status: Some(status),
+            code: sapi_error(raw_body).and_then(|e| e.code),
+            message: format!("SAPI login failed (status {}): {}", status, what),
+        });
     }
     O2Error::Auth(format!(
         "SAPI login returned no session (status {}, content-type {:?}, \
@@ -380,7 +419,7 @@ fn no_session_error(
 
 /// Whether `err` is SAPI's "media not validated yet" (`MED-1017`).
 pub(crate) fn is_validating(err: &O2Error) -> bool {
-    matches!(err, O2Error::Api(msg) if msg.contains("MED-1017"))
+    err.sapi_code() == Some("MED-1017")
 }
 
 /// Run `call`, retrying while SAPI is still validating a just-uploaded
@@ -573,11 +612,15 @@ fn parse_changes(raw: &str) -> Result<Changes, O2Error> {
 /// The folder list from a `/sapi/media/folder?action=get` response.
 fn parse_folders(status: reqwest::StatusCode, raw_body: &str) -> Result<Vec<FolderEntry>, O2Error> {
     if !status.is_success() {
-        return Err(O2Error::Api(format!(
-            "Get folders failed (status {}): {}",
+        return Err(status_error(
             status,
-            truncate_utf8(raw_body, 300)
-        )));
+            raw_body,
+            format!(
+                "Get folders failed (status {}): {}",
+                status,
+                truncate_utf8(raw_body, 300)
+            ),
+        ));
     }
 
     #[derive(Deserialize)]
@@ -1169,7 +1212,9 @@ impl O2Client {
             _ => Err(O2Error::Auth(format!(
                 "Could not start login (status {}): {}",
                 status,
-                sapi_error(&raw_body).unwrap_or_else(|| truncate_utf8(&raw_body, 300).into())
+                sapi_error(&raw_body)
+                    .map(|e| e.text)
+                    .unwrap_or_else(|| truncate_utf8(&raw_body, 300).into())
             ))),
         }
     }
@@ -1213,7 +1258,9 @@ impl O2Client {
             _ => Err(O2Error::Auth(format!(
                 "Login failed (status {}): {}",
                 status,
-                sapi_error(&raw_body).unwrap_or_else(|| "no session returned by O2 Cloud".into())
+                sapi_error(&raw_body)
+                    .map(|e| e.text)
+                    .unwrap_or_else(|| "no session returned by O2 Cloud".into())
             ))),
         }
     }
@@ -1507,8 +1554,7 @@ impl O2Client {
             let resp = self.send_sapi_any_status(req, auth).await?;
             let status = resp.status();
             let raw = resp.text().await?;
-            let outage =
-                status.is_success() && sapi_error(&raw).is_some_and(|e| e.contains("FOL-1000"));
+            let outage = status.is_success() && sapi_error(&raw).is_some_and(|e| e.is("FOL-1000"));
             if !outage || retry >= READ_RETRIES {
                 return Ok((status, raw));
             }
@@ -1662,7 +1708,7 @@ impl O2Client {
             .changes_since(cache.cursor.saturating_sub(CHANGES_OVERLAP_MS), auth)
             .await?;
         if let Some(kind) = changes.unknown {
-            return Err(O2Error::Api(format!("unknown kind of change '{kind}'")));
+            return Err(O2Error::api(format!("unknown kind of change '{kind}'")));
         }
         let now = crate::config::now_unix();
         let deleted: std::collections::HashSet<u64> = changes.deleted.iter().copied().collect();
@@ -1719,7 +1765,7 @@ impl O2Client {
             .iter()
             .find(|(_, first)| now.saturating_sub(*first) >= PENDING_FOR_SECS)
         {
-            return Err(O2Error::Api(format!("file {id} still not returned")));
+            return Err(O2Error::api(format!("file {id} still not returned")));
         }
         // Whether the list changed: a file in it gone, or back different.
         let mut list_changed = false;
@@ -1802,14 +1848,21 @@ impl O2Client {
         let status = resp.status();
         let raw = resp.text().await?;
         if !status.is_success() {
-            return Err(O2Error::Api(format!(
-                "Get changes failed (status {}): {}",
+            return Err(status_error(
                 status,
-                truncate_utf8(&raw, 300)
-            )));
+                &raw,
+                format!(
+                    "Get changes failed (status {}): {}",
+                    status,
+                    truncate_utf8(&raw, 300)
+                ),
+            ));
         }
         if let Some(err) = sapi_error(&raw) {
-            return Err(O2Error::Api(format!("Get changes failed: {}", err)));
+            return Err(O2Error::api_sapi(
+                &err,
+                format!("Get changes failed: {}", err),
+            ));
         }
         parse_changes(&raw)
     }
@@ -1910,11 +1963,15 @@ impl O2Client {
         let raw_body = resp.text().await?;
 
         if !status.is_success() {
-            return Err(O2Error::Api(format!(
-                "Get media failed (status {}): {}",
+            return Err(status_error(
                 status,
-                truncate_utf8(&raw_body, 300)
-            )));
+                &raw_body,
+                format!(
+                    "Get media failed (status {}): {}",
+                    status,
+                    truncate_utf8(&raw_body, 300)
+                ),
+            ));
         }
 
         let body: RawResponse<MediaData> = serde_json::from_str(&raw_body).map_err(|e| {
@@ -1990,14 +2047,21 @@ impl O2Client {
             let status = resp.status();
             let raw = resp.text().await?;
             if !status.is_success() {
-                return Err(O2Error::Api(format!(
-                    "Get media failed (status {}): {}",
+                return Err(status_error(
                     status,
-                    truncate_utf8(&raw, 300)
-                )));
+                    &raw,
+                    format!(
+                        "Get media failed (status {}): {}",
+                        status,
+                        truncate_utf8(&raw, 300)
+                    ),
+                ));
             }
             if let Some(err) = sapi_error(&raw) {
-                return Err(O2Error::Api(format!("Get media failed: {}", err)));
+                return Err(O2Error::api_sapi(
+                    &err,
+                    format!("Get media failed: {}", err),
+                ));
             }
             Ok(raw)
         };
@@ -2062,14 +2126,21 @@ impl O2Client {
             let status = resp.status();
             let raw = resp.text().await?;
             if !status.is_success() {
-                return Err(O2Error::Api(format!(
-                    "Get media failed (status {}): {}",
+                return Err(status_error(
                     status,
-                    truncate_utf8(&raw, 300)
-                )));
+                    &raw,
+                    format!(
+                        "Get media failed (status {}): {}",
+                        status,
+                        truncate_utf8(&raw, 300)
+                    ),
+                ));
             }
             if let Some(err) = sapi_error(&raw) {
-                return Err(O2Error::Api(format!("Get media failed: {}", err)));
+                return Err(O2Error::api_sapi(
+                    &err,
+                    format!("Get media failed: {}", err),
+                ));
             }
             Ok(raw)
         };
@@ -2116,15 +2187,22 @@ impl O2Client {
             let status = resp.status();
             let raw = resp.text().await?;
             if !status.is_success() {
-                return Err(O2Error::Api(format!(
-                    "Get {} failed (status {}): {}",
-                    key,
+                return Err(status_error(
                     status,
-                    truncate_utf8(&raw, 300)
-                )));
+                    &raw,
+                    format!(
+                        "Get {} failed (status {}): {}",
+                        key,
+                        status,
+                        truncate_utf8(&raw, 300)
+                    ),
+                ));
             }
             if let Some(err) = sapi_error(&raw) {
-                return Err(O2Error::Api(format!("Get {} failed: {}", key, err)));
+                return Err(O2Error::api_sapi(
+                    &err,
+                    format!("Get {} failed: {}", key, err),
+                ));
             }
             let data: RawResponse<serde_json::Value> = parse_json(&raw, key)?;
             let Some(list) = data.data.get(key) else {
@@ -2184,14 +2262,21 @@ impl O2Client {
             let status = resp.status();
             let raw = resp.text().await?;
             if !status.is_success() {
-                return Err(O2Error::Api(format!(
-                    "Get labels failed (status {}): {}",
+                return Err(status_error(
                     status,
-                    truncate_utf8(&raw, 300)
-                )));
+                    &raw,
+                    format!(
+                        "Get labels failed (status {}): {}",
+                        status,
+                        truncate_utf8(&raw, 300)
+                    ),
+                ));
             }
             if let Some(err) = sapi_error(&raw) {
-                return Err(O2Error::Api(format!("Get labels failed: {}", err)));
+                return Err(O2Error::api_sapi(
+                    &err,
+                    format!("Get labels failed: {}", err),
+                ));
             }
             let page: RawResponse<LabelData> = parse_json(&raw, "labels")?;
             let got = page.data.labels.len();
@@ -2291,18 +2376,21 @@ impl O2Client {
         let raw_body = resp.text().await?;
 
         if !status.is_success() {
-            return Err(O2Error::Api(format!(
-                "Create folder failed (status {}): {}",
+            return Err(status_error(
                 status,
-                truncate_utf8(&raw_body, 300)
-            )));
+                &raw_body,
+                format!(
+                    "Create folder failed (status {}): {}",
+                    status,
+                    truncate_utf8(&raw_body, 300)
+                ),
+            ));
         }
         if let Some(err) = sapi_error(&raw_body) {
-            return Err(O2Error::Api(format!(
-                "Create folder failed: {}{}",
-                err,
-                limit_hint(&err)
-            )));
+            return Err(O2Error::api_sapi(
+                &err,
+                format!("Create folder failed: {}{}", err, limit_hint(&err)),
+            ));
         }
 
         #[derive(Deserialize)]
@@ -2402,14 +2490,21 @@ impl O2Client {
         let status = resp.status();
         let raw_body = resp.text().await?;
         if !status.is_success() {
-            return Err(O2Error::Api(format!(
-                "Get storage space failed (status {}): {}",
+            return Err(status_error(
                 status,
-                truncate_utf8(&raw_body, 300)
-            )));
+                &raw_body,
+                format!(
+                    "Get storage space failed (status {}): {}",
+                    status,
+                    truncate_utf8(&raw_body, 300)
+                ),
+            ));
         }
         if let Some(err) = sapi_error(&raw_body) {
-            return Err(O2Error::Api(format!("Get storage space failed: {}", err)));
+            return Err(O2Error::api_sapi(
+                &err,
+                format!("Get storage space failed: {}", err),
+            ));
         }
         let body: RawResponse<StorageSpace> = serde_json::from_str(&raw_body).map_err(|e| {
             O2Error::Parse(format!(
@@ -2439,7 +2534,7 @@ impl O2Client {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(O2Error::Api(format!(
+            return Err(O2Error::api(format!(
                 "Delete folder failed ({}): {}",
                 status,
                 truncate_utf8(&body, 200)
@@ -2447,7 +2542,10 @@ impl O2Client {
         }
         // The server can refuse with a 200 and an error envelope.
         if let Some(err) = sapi_error(&body) {
-            return Err(O2Error::Api(format!("Delete folder failed: {}", err)));
+            return Err(O2Error::api_sapi(
+                &err,
+                format!("Delete folder failed: {}", err),
+            ));
         }
         Ok(())
     }
@@ -2482,14 +2580,18 @@ impl O2Client {
         let raw_body = resp.text().await?;
 
         if !status.is_success() {
-            return Err(O2Error::Api(format!(
-                "Delete failed (status {}): {}",
+            return Err(status_error(
                 status,
-                truncate_utf8(&raw_body, 300)
-            )));
+                &raw_body,
+                format!(
+                    "Delete failed (status {}): {}",
+                    status,
+                    truncate_utf8(&raw_body, 300)
+                ),
+            ));
         }
         if let Some(err) = sapi_error(&raw_body) {
-            return Err(O2Error::Api(format!("Delete failed: {}", err)));
+            return Err(O2Error::api_sapi(&err, format!("Delete failed: {}", err)));
         }
 
         Ok(())
@@ -2522,15 +2624,19 @@ impl O2Client {
         let status = resp.status();
         let raw = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(O2Error::Api(format!(
-                "{} failed (status {}): {}",
-                what,
+            return Err(status_error(
                 status,
-                truncate_utf8(&raw, 300)
-            )));
+                &raw,
+                format!(
+                    "{} failed (status {}): {}",
+                    what,
+                    status,
+                    truncate_utf8(&raw, 300)
+                ),
+            ));
         }
         if let Some(err) = sapi_error(&raw) {
-            return Err(O2Error::Api(format!("{} failed: {}", what, err)));
+            return Err(O2Error::api_sapi(&err, format!("{} failed: {}", what, err)));
         }
         Ok(raw)
     }
@@ -2698,10 +2804,10 @@ impl O2Client {
         let status = resp.status();
         let raw = resp.text().await?;
         if !status.is_success() {
-            return Err(O2Error::Api(format!(
-                "System information failed (status {})",
-                status
-            )));
+            return Err(O2Error::api_status(
+                status,
+                format!("System information failed (status {})", status),
+            ));
         }
         parse_limits(&raw)
     }
@@ -2742,7 +2848,7 @@ impl O2Client {
         let url = format!("{}/sapi/upload", upload_url());
 
         let metadata = serde_json::to_string(&RawRequest { data: meta })
-            .map_err(|e| O2Error::Api(format!("Failed to serialize upload metadata: {}", e)))?;
+            .map_err(|e| O2Error::api(format!("Failed to serialize upload metadata: {}", e)))?;
 
         // The streamed body can't be replayed, so a 429 or 503 is
         // retried here by reading the file again. Either status means the
@@ -2797,11 +2903,15 @@ impl O2Client {
         };
 
         if !status.is_success() {
-            let e = O2Error::Api(format!(
-                "Upload failed (status {}): {}",
+            let e = status_error(
                 status,
-                truncate_utf8(&raw_body, 300)
-            ));
+                &raw_body,
+                format!(
+                    "Upload failed (status {}): {}",
+                    status,
+                    truncate_utf8(&raw_body, 300)
+                ),
+            );
             return if may_have_landed(Some(status.as_u16()), sent_all, &e) {
                 Ok(UploadEnd::Unanswered(e))
             } else {
@@ -2809,11 +2919,10 @@ impl O2Client {
             };
         }
         if let Some(err) = sapi_error(&raw_body) {
-            return Err(O2Error::Api(format!(
-                "Upload rejected: {}{}",
-                err,
-                rejection_hint(&err)
-            )));
+            return Err(O2Error::api_sapi(
+                &err,
+                format!("Upload rejected: {}{}", err, rejection_hint(&err)),
+            ));
         }
 
         match serde_json::from_str::<UploadResponse>(&raw_body) {
@@ -2954,20 +3063,22 @@ impl O2Client {
         let status = resp.status();
         let raw_body = resp.text().await?;
         if !status.is_success() {
-            return Err(O2Error::Api(format!(
-                "{} failed (status {}): {}",
-                what,
+            return Err(status_error(
                 status,
-                truncate_utf8(&raw_body, 300)
-            )));
+                &raw_body,
+                format!(
+                    "{} failed (status {}): {}",
+                    what,
+                    status,
+                    truncate_utf8(&raw_body, 300)
+                ),
+            ));
         }
         if let Some(err) = sapi_error(&raw_body) {
-            return Err(O2Error::Api(format!(
-                "{} failed: {}{}",
-                what,
-                err,
-                limit_hint(&err)
-            )));
+            return Err(O2Error::api_sapi(
+                &err,
+                format!("{} failed: {}{}", what, err, limit_hint(&err)),
+            ));
         }
         Ok(raw_body)
     }
@@ -3078,13 +3189,11 @@ impl O2Client {
                 // MED-1005 ("Unable to retrieve media with given id") is
                 // the answer of a route for another kind of file: try the
                 // next. Any other error is the real one.
-                Err(e) if matches!(&e, O2Error::Api(msg) if msg.contains("MED-1005")) => {
-                    last_err = Some(e)
-                }
+                Err(e) if e.sapi_code() == Some("MED-1005") => last_err = Some(e),
                 Err(e) => return Err(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| O2Error::Api("Update file failed".into())))
+        Err(last_err.unwrap_or_else(|| O2Error::api("Update file failed")))
     }
 
     async fn update_file_once(
@@ -3116,18 +3225,21 @@ impl O2Client {
         let status = resp.status();
         let raw_body = resp.text().await?;
         if !status.is_success() {
-            return Err(O2Error::Api(format!(
-                "Update file failed (status {}): {}",
+            return Err(status_error(
                 status,
-                truncate_utf8(&raw_body, 300)
-            )));
+                &raw_body,
+                format!(
+                    "Update file failed (status {}): {}",
+                    status,
+                    truncate_utf8(&raw_body, 300)
+                ),
+            ));
         }
         if let Some(err) = sapi_error(&raw_body) {
-            return Err(O2Error::Api(format!(
-                "Update file failed: {}{}",
-                err,
-                limit_hint(&err)
-            )));
+            return Err(O2Error::api_sapi(
+                &err,
+                format!("Update file failed: {}{}", err, limit_hint(&err)),
+            ));
         }
         Ok(())
     }
@@ -3159,11 +3271,15 @@ impl O2Client {
             let raw_body = within(STALL_TIMEOUT, "download", async { Ok(resp.text().await?) })
                 .await
                 .unwrap_or_default();
-            return Err(O2Error::Api(format!(
-                "Download failed (status {}): {}",
+            return Err(status_error(
                 status,
-                truncate_utf8(&raw_body, 200)
-            )));
+                &raw_body,
+                format!(
+                    "Download failed (status {}): {}",
+                    status,
+                    truncate_utf8(&raw_body, 200)
+                ),
+            ));
         }
 
         // SAPI can answer a download with a 200 and a JSON error instead
@@ -3186,7 +3302,7 @@ impl O2Client {
                 .to_vec();
             if expected_size != Some(bytes.len() as u64) {
                 if let Some(err) = std::str::from_utf8(&bytes).ok().and_then(sapi_error) {
-                    return Err(O2Error::Api(format!("Download failed: {}", err)));
+                    return Err(O2Error::api_sapi(&err, format!("Download failed: {}", err)));
                 }
             }
             crate::throttle::take(bytes.len()).await;
@@ -3195,7 +3311,7 @@ impl O2Client {
             Self::stream_response_to_file(resp, file, path).await?
         };
         match expected_size {
-            Some(size) if size != total => Err(O2Error::Api(format!(
+            Some(size) if size != total => Err(O2Error::api(format!(
                 "Download incomplete: got {} of {} bytes",
                 total, size
             ))),
@@ -3254,14 +3370,18 @@ impl O2Client {
             let raw_body = within(STALL_TIMEOUT, "download", async { Ok(resp.text().await?) })
                 .await
                 .unwrap_or_default();
-            return Err(O2Error::Api(format!(
-                "Download failed (status {}): {}",
+            return Err(status_error(
                 status,
-                truncate_utf8(&raw_body, 200)
-            )));
+                &raw_body,
+                format!(
+                    "Download failed (status {}): {}",
+                    status,
+                    truncate_utf8(&raw_body, 200)
+                ),
+            ));
         };
         match expected_size {
-            Some(size) if size != total => Err(O2Error::Api(format!(
+            Some(size) if size != total => Err(O2Error::api(format!(
                 "Download incomplete: got {} of {} bytes",
                 total, size
             ))),
@@ -3601,8 +3721,9 @@ fn fake_unanswered(end: UploadEnd, meta: &UploadMeta) -> UploadEnd {
         "fake 504",
         serde_json::json!({ "name": meta.name, "id": id }),
     );
-    UploadEnd::Unanswered(O2Error::Api(
-        "Upload failed (status 504 Gateway Timeout): (faked for a test)".into(),
+    UploadEnd::Unanswered(O2Error::api_status(
+        reqwest::StatusCode::GATEWAY_TIMEOUT,
+        "Upload failed (status 504 Gateway Timeout): (faked for a test)",
     ))
 }
 
@@ -4267,7 +4388,7 @@ mod tests {
 
     #[test]
     fn test_may_have_landed() {
-        let api = O2Error::Api("x".into());
+        let api = O2Error::api("x");
         let stalled = O2Error::Stalled("x".into());
         // Sent whole: a gateway giving up, a 2xx that couldn't be read, a
         // connection that died waiting for the answer.
@@ -4438,10 +4559,10 @@ mod tests {
 
     #[test]
     fn test_folder_limit_hints() {
-        let h = limit_hint("Maximum folder count reached for user (FOL-1035)");
+        let h = limit_hint(&sapi("FOL-1035"));
         assert!(h.contains("trash") && h.contains("10000"), "{h}");
-        assert!(limit_hint("(FOL-1036)").contains("1,000"));
-        assert_eq!(limit_hint("(FOL-1000)"), "");
+        assert!(limit_hint(&sapi("FOL-1036")).contains("1,000"));
+        assert_eq!(limit_hint(&sapi("FOL-1000")), "");
     }
 
     #[test]
@@ -4799,14 +4920,9 @@ mod tests {
 
     #[test]
     fn test_rejection_hint() {
-        assert!(
-            rejection_hint("The file extension or the format is not supported. (MED-1050)")
-                .contains("checks the content")
-        );
-        assert!(
-            rejection_hint("Unknown exception in media handling (MED-1000)").contains("damaged")
-        );
-        assert_eq!(rejection_hint("Quota exceeded (MED-1004)"), "");
+        assert!(rejection_hint(&sapi("MED-1050")).contains("checks the content"));
+        assert!(rejection_hint(&sapi("MED-1000")).contains("damaged"));
+        assert_eq!(rejection_hint(&sapi("MED-1004")), "");
     }
 
     #[test]
@@ -4921,10 +5037,22 @@ mod tests {
     #[test]
     fn test_is_validating() {
         let raw = r#"{"error":{"code":"MED-1017","message":"Media not validated"}}"#;
-        let err = O2Error::Api(format!("Delete failed: {}", sapi_error(raw).unwrap()));
+        // In a 200's error envelope, as in a 4xx's body.
+        let sapi = sapi_error(raw).unwrap();
+        let err = O2Error::api_sapi(&sapi, format!("Delete failed: {}", sapi));
         assert!(is_validating(&err));
-        assert!(!is_validating(&O2Error::Api(
-            "Delete failed: (MED-1022)".into()
+        let err = status_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            raw,
+            "Delete failed".into(),
+        );
+        assert!(is_validating(&err));
+        assert_eq!(err.code(), "api_error");
+        // By its code only, not by what its message says.
+        assert!(!is_validating(&O2Error::api("Delete failed: (MED-1017)")));
+        assert!(!is_validating(&O2Error::api_coded(
+            "MED-1022",
+            "Delete failed: (MED-1022)"
         )));
         assert!(!is_validating(&O2Error::NotFound("MED-1017".into())));
     }
@@ -4934,22 +5062,38 @@ mod tests {
         let mut calls = 0;
         let result: Result<(), O2Error> = retry_while_validating(|| {
             calls += 1;
-            async { Err(O2Error::Api("Update file failed: (MED-1005)".into())) }
+            async {
+                Err(O2Error::api_coded(
+                    "MED-1005",
+                    "Update file failed: (MED-1005)",
+                ))
+            }
         })
         .await;
         assert!(result.is_err());
         assert_eq!(calls, 1);
     }
 
+    /// A SAPI error with `code`.
+    fn sapi(code: &str) -> SapiError {
+        SapiError {
+            code: Some(code.into()),
+            text: format!("an error ({code})"),
+        }
+    }
+
     #[test]
     fn test_sapi_error() {
         let raw = r#"{"error":{"code":"PAPI-0000","message":"Unknown exception","parameters":[],"cause":""},"responsetime":1784797653007}"#;
         assert_eq!(
-            sapi_error(raw).as_deref(),
+            sapi_error(raw).map(|e| e.text).as_deref(),
             Some("Unknown exception (PAPI-0000)")
         );
         let raw = r#"{"error":{"message":"bad","parameters":[{"param":"name"}]}}"#;
-        assert_eq!(sapi_error(raw).as_deref(), Some("bad [params: name]"));
+        assert_eq!(
+            sapi_error(raw).map(|e| e.text).as_deref(),
+            Some("bad [params: name]")
+        );
         assert_eq!(sapi_error(r#"{"data":{"authorizationurl":"x"}}"#), None);
         assert_eq!(sapi_error("not json"), None);
     }

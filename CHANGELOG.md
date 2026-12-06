@@ -23,6 +23,11 @@ All notable changes to o2cloud-cli will be documented in this file.
   as one that only reads, here and on a server error.
 
 ### Internal
+- API errors carry the HTTP status and SAPI code (e.g. `MED-1017`) the
+  server answered, taken from the response, including a 4xx's error
+  body: whether an error is the server's (`server_error`, exit 7) or a
+  file is still being validated is told by them, no longer by searching
+  the message's text. Messages are as before.
 - Integration tests (`tests/`) run the binary against a mock O2 Cloud:
   listings, quota, folders, uploads (a 504 that was stored all the
   same), retries, the folder limit, and every kind of login (app
