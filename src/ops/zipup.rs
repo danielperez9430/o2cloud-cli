@@ -227,7 +227,7 @@ pub(super) fn build_zip(local_dir: &Path, zip_path: &Path) -> Result<u64, O2Erro
 fn store() -> Result<PathBuf, O2Error> {
     match std::env::var_os("O2CLOUD_ZIP_DIR") {
         Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir)),
-        _ => dirs::cache_dir()
+        _ => crate::testing::cache_dir()
             .map(|d| d.join("o2cli").join("zips"))
             .ok_or_else(|| O2Error::Config("Could not determine the cache directory".into())),
     }

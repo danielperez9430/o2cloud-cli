@@ -1,0 +1,489 @@
+//! The binary against a mock O2 Cloud: what each command asks for, what
+//! it prints, and its exit code. See `common` for the harness.
+//!
+//! Debug builds only: a release build has no test switch, and would use
+//! the real session (the harness checks it too).
+#![cfg(debug_assertions)]
+
+mod common;
+
+use common::*;
+use serde_json::json;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, ResponseTemplate};
+
+const ROOT: u64 = 1;
+const FOTOS: u64 = 2;
+
+async fn account(o2: &O2) {
+    o2.folders(&[(ROOT, "/", 0), (FOTOS, "Fotos", ROOT)]).await;
+}
+
+#[tokio::test]
+async fn ls_folder_json() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([
+        {"id": "10", "name": "b.jpg", "folder": FOTOS, "size": 30,
+         "date": 1_700_000_300_000u64, "uploaded": 1_700_000_100_000u64,
+         "creationdate": 1_600_000_000_000u64},
+        {"id": "11", "name": "a.jpg", "folder": FOTOS, "size": 10,
+         "date": 1_700_000_200_000u64, "uploaded": 1_700_000_200_000u64},
+        {"id": "12", "name": "root.txt", "folder": ROOT, "size": 1, "date": 1u64}
+    ]))
+    .await;
+
+    let out = o2.cmd().args(["ls", "/Fotos", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    assert_eq!(v["path"], "/Fotos");
+    let names: Vec<_> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("a.jpg"), json!("b.jpg")]);
+    let b = &v["files"][1];
+    assert_eq!(b["id"], 10);
+    assert_eq!(b["size"], 30);
+    assert_eq!(b["date"], "2020-09-13T12:26:40Z");
+    assert_eq!(b["added"], "2023-11-14T22:15:00Z");
+
+    // Every request carries the session's key, and only goes to the mock.
+    for r in o2.requests().await {
+        assert!(r.contains("validationkey=KEY"), "{r}");
+    }
+}
+
+#[tokio::test]
+async fn ls_sorted_by_added_newest_first() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([
+        {"id": "10", "name": "renamed-later.jpg", "folder": FOTOS, "size": 1,
+         "date": 1_700_000_900_000u64, "uploaded": 1_700_000_000_000u64},
+        {"id": "11", "name": "newest.jpg", "folder": FOTOS, "size": 1,
+         "date": 1_700_000_500_000u64, "uploaded": 1_700_000_500_000u64},
+        {"id": "12", "name": "middle.jpg", "folder": ROOT, "size": 1,
+         "date": 1_700_000_300_000u64, "uploaded": 1_700_000_300_000u64}
+    ]))
+    .await;
+    let out = o2
+        .cmd()
+        .args(["ls", "-a", "-s", "added", "-r", "--limit", "2", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    let paths: Vec<_> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].clone())
+        .collect();
+    assert_eq!(paths, [json!("/Fotos/newest.jpg"), json!("/middle.jpg")]);
+}
+
+#[tokio::test]
+async fn quota_json() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    Mock::given(method("GET"))
+        .and(path("/sapi/media"))
+        .and(query_param("action", "get-storage-space"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"quota": 1000, "used": 400, "free": 600, "softdeleted": 50}
+        })))
+        .mount(&o2.server)
+        .await;
+    let out = o2.cmd().args(["quota", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    assert_eq!(
+        (v["quota"].as_u64(), v["used"].as_u64(), v["free"].as_u64()),
+        (Some(1000), Some(400), Some(600))
+    );
+}
+
+#[tokio::test]
+async fn mkdir_creates_under_root() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .and(query_param("action", "save"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 77})))
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    let out = o2.cmd().args(["mkdir", "Nueva"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let reqs = o2.server.received_requests().await.unwrap();
+    let save = reqs
+        .iter()
+        .find(|r| r.url.query().unwrap_or("").contains("action=save"))
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&save.body).unwrap();
+    assert_eq!(body["data"]["name"], "Nueva");
+    assert_eq!(body["data"]["parentid"], ROOT);
+}
+
+#[tokio::test]
+async fn mkdir_over_the_folder_limit() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .and(query_param("action", "save"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "error": {"code": "FOL-1035", "message": "Max number of folders reached"}
+        })))
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args(["mkdir", "Nueva", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out) + &String::from_utf8_lossy(&out.stdout);
+    assert!(err.contains("FOL-1035"), "{err}");
+    assert!(err.contains("10,000") || err.contains("10000"), "{err}");
+}
+
+#[tokio::test]
+async fn upload_small_file() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([])).await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/upload"))
+        .and(query_param("action", "save"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "555"})))
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    write(&o2.local(), "a.txt", b"hey");
+    let out = o2
+        .cmd()
+        .args(["upload", "a.txt", "-f", "Fotos", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    assert_eq!(v["action"], "uploaded");
+    assert_eq!(v["id"], 555);
+    assert_eq!(v["folderid"], FOTOS);
+
+    // Sent as multipart, with the file's bytes and its name and folder.
+    let reqs = o2.server.received_requests().await.unwrap();
+    let up = reqs
+        .iter()
+        .find(|r| r.url.path() == "/sapi/upload")
+        .unwrap();
+    let body = String::from_utf8_lossy(&up.body);
+    assert!(body.contains("hey"), "{body}");
+    assert!(body.contains("\"name\":\"a.txt\""), "{body}");
+    assert!(body.contains(&format!("\"folderid\":{FOTOS}")), "{body}");
+}
+
+#[tokio::test]
+async fn upload_answered_504_then_listed_is_found() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    // Before the upload the folder is empty; once the 504 came, the file
+    // shows up (stored all the same), uploaded after the run started.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media"))
+        .and(query_param("action", "get"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"media": []}})))
+        .up_to_n_times(1)
+        .mount(&o2.server)
+        .await;
+    o2.changes().await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/upload"))
+        .respond_with(ResponseTemplate::new(504).set_body_string("Gateway Timeout"))
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    let local = o2.local();
+    let file = write(&local, "big.bin", &[7u8; 2048]);
+    let mtime = std::fs::metadata(&file)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    o2.media(json!([
+        {"id": "900", "name": "big.bin", "folder": FOTOS, "size": 2048,
+         "date": now_ms + 5_000, "uploaded": now_ms + 5_000,
+         "modificationdate": mtime, "creationdate": mtime}
+    ]))
+    .await;
+
+    let out = o2
+        .cmd()
+        .env("O2CLOUD_LANDED_WAIT", "60")
+        .args(["upload", "big.bin", "-f", "Fotos", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    assert_eq!(v["action"], "uploaded");
+    assert_eq!(v["id"], 900);
+}
+
+#[tokio::test]
+async fn expired_session_without_renewal() {
+    let o2 = O2::start().await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&o2.server)
+        .await;
+    let out = o2.cmd().args(["ls", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let v = json_out(&out);
+    assert_eq!(v["error"]["exit_code"], 4);
+}
+
+#[tokio::test]
+async fn rm_waits_while_validating() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([{"id": "10", "name": "a.jpg", "folder": FOTOS, "size": 3, "date": 1u64}]))
+        .await;
+    // The file was just uploaded: SAPI says MED-1017 twice, then deletes.
+    Mock::given(method("POST"))
+        .and(query_param("action", "delete"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "error": {"code": "MED-1017", "message": "Media not validated"}
+        })))
+        .up_to_n_times(2)
+        .mount(&o2.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(query_param("action", "delete"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"success": "ok"})))
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args(["rm", "/Fotos/a.jpg", "-y"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let deletes = o2
+        .requests()
+        .await
+        .into_iter()
+        .filter(|r| r.contains("action=delete"))
+        .count();
+    assert_eq!(deletes, 3);
+}
+
+#[test]
+fn test_variables_go_together() {
+    // A test server without a test folder would use the real session.
+    let mut cmd = assert_cmd::Command::cargo_bin("o2cloud").unwrap();
+    cmd.env_clear()
+        .env("O2CLOUD_TEST_SERVER", "http://127.0.0.1:9")
+        .args(["ls"]);
+    if let Some(p) = std::env::var_os("PATH") {
+        cmd.env("PATH", p);
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("go together"));
+
+    // Nor a server that isn't this machine.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = assert_cmd::Command::cargo_bin("o2cloud").unwrap();
+    cmd.env_clear()
+        .env("O2CLOUD_TEST_SERVER", "http://example.com:80")
+        .env("O2CLOUD_TEST_DIR", dir.path())
+        .args(["ls"]);
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+/// The token the mobile-app login keeps: it carries a refresh token, so
+/// the session renews itself.
+fn app_token() -> String {
+    use base64::Engine;
+    let token = json!({"data": {"refreshtoken": "test-refresh", "pat": "x"}});
+    base64::engine::general_purpose::STANDARD.encode(token.to_string())
+}
+
+async fn app_session() -> O2 {
+    O2::start_with(Some(json!({
+        "validationkey": KEY,
+        "jsessionid": "test-jsessionid",
+        "access_token": app_token(),
+        "platform": "app",
+        "msisdn": "600000000",
+        "device_id": "test-device",
+        "logged_in_at": 1_700_000_000u64,
+    })))
+    .await
+}
+
+#[tokio::test]
+async fn app_session_renews_itself() {
+    let o2 = app_session().await;
+    // The old key is refused; the renewal gives a new one, which works.
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .and(query_param("validationkey", KEY))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&o2.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/login/oauth"))
+        .and(query_param("action", "login"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            format!("oauth {}", app_token()).as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"jsessionid": "renewed-jsessionid", "validationkey": "renewed-key"}
+        })))
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .and(query_param("validationkey", "renewed-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"folders": [{"id": ROOT, "name": "/", "parentid": 0}]}
+        })))
+        .mount(&o2.server)
+        .await;
+    o2.media(json!([])).await;
+
+    let out = o2.cmd().args(["ls", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let saved = o2.saved_session().unwrap();
+    assert_eq!(saved["validationkey"], "renewed-key");
+    assert_eq!(saved["jsessionid"], "renewed-jsessionid");
+    // The refresh token is kept, for the next renewal.
+    assert_eq!(saved["access_token"], app_token());
+}
+
+#[tokio::test]
+async fn app_session_renewal_refused() {
+    let o2 = app_session().await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&o2.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/login/oauth"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&o2.server)
+        .await;
+    let out = o2.cmd().args(["ls", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert_eq!(json_out(&out)["error"]["exit_code"], 4);
+    // The stored session isn't replaced by anything.
+    assert_eq!(o2.saved_session().unwrap()["validationkey"], KEY);
+}
+
+#[tokio::test]
+async fn login_with_session_cookies() {
+    let o2 = O2::start_with(None).await;
+    // The login checks the cookies against the profile.
+    Mock::given(method("GET"))
+        .and(path("/sapi/profile/role"))
+        .and(query_param("validationkey", "pasted-key"))
+        .and(wiremock::matchers::header(
+            "cookie",
+            "JSESSIONID=pasted-jsessionid",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {}})))
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args([
+            "login",
+            "--jsessionid",
+            "pasted-jsessionid",
+            "--validationkey",
+            "pasted-key",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let saved = o2.saved_session().unwrap();
+    assert_eq!(saved["jsessionid"], "pasted-jsessionid");
+    assert_eq!(saved["validationkey"], "pasted-key");
+    assert_eq!(saved["platform"], "web");
+}
+
+#[tokio::test]
+async fn login_with_rejected_cookies() {
+    let o2 = O2::start_with(None).await;
+    Mock::given(method("GET"))
+        .and(path("/sapi/profile/role"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args(["login", "--jsessionid", "old", "--validationkey", "old"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert!(o2.saved_session().is_none());
+}
+
+#[tokio::test]
+async fn web_login_never_opens_a_window_in_a_test() {
+    let o2 = O2::start_with(None).await;
+    let out = o2
+        .cmd()
+        .env("O2CLOUD_LOGIN_WINDOW", "1")
+        .args(["login"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(o2.saved_session().is_none());
+}
+
+#[tokio::test]
+async fn a_url_elsewhere_is_refused() {
+    // The server hands out a download link on the real host: a test run
+    // must not follow it.
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(
+        json!([{"id": "10", "name": "a.txt", "folder": FOTOS, "size": 3, "date": 1u64,
+                     "url": "https://dl.o2online.es/secret/a.txt"}]),
+    )
+    .await;
+    let out = o2
+        .cmd()
+        .args(["download", "/Fotos/a.txt", "-o", "a.txt"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("a test run tried to reach dl.o2online.es"),
+        "{err}"
+    );
+    // Nothing came from it (the run stopped before sending).
+    let got = std::fs::read(o2.local().join("a.txt")).unwrap_or_default();
+    assert!(got.is_empty());
+}

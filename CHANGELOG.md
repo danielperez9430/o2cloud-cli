@@ -2,6 +2,18 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [Unreleased]
+
+### Internal
+- Integration tests (`tests/`) run the binary against a mock O2 Cloud:
+  listings, quota, folders, uploads (a 504 that was stored all the
+  same), retries, the folder limit, and every kind of login (app
+  renewal, session cookies; no login window in a test). In debug builds
+  only, `O2CLOUD_TEST_SERVER` (loopback only) and `O2CLOUD_TEST_DIR`
+  point the binary at the mock and a temporary session; together or not
+  at all, and a request anywhere else stops the run. Release builds
+  ignore them.
+
 ## [1.9.0] — 2026-12-06
 
 ### Added

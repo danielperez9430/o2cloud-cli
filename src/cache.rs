@@ -80,7 +80,7 @@ pub fn enabled() -> bool {
 
 /// `<cache dir>/o2cli/media-cache.json`
 fn path() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| d.join("o2cli").join("media-cache.json"))
+    crate::testing::cache_dir().map(|d| d.join("o2cli").join("media-cache.json"))
 }
 
 /// The cache of `account`, unless there is none, it is unreadable, from
@@ -190,7 +190,7 @@ struct Recent {
 
 /// `<cache dir>/o2cli/recent-uploads.json`
 fn recent_path() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| d.join("o2cli").join("recent-uploads.json"))
+    crate::testing::cache_dir().map(|d| d.join("o2cli").join("recent-uploads.json"))
 }
 
 fn load_recent(now: u64) -> Vec<Recent> {

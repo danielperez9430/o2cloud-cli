@@ -237,6 +237,10 @@ const NO_WINDOW_HINT: &str = "Log in from the terminal instead, with a browser's
 /// panicking), the error says so and how to log in from the terminal,
 /// rather than the CLI crashing.
 pub fn intercept_oauth_code_sync(auth_url: &str, title: &str) -> Result<(String, String), O2Error> {
+    // A test run never opens a login window (see `crate::testing`).
+    if crate::testing::active() {
+        return Err(O2Error::Auth("no login window in a test run".into()));
+    }
     guarded(|| open_login_window(auth_url, title))
 }
 

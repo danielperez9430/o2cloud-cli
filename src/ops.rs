@@ -2323,7 +2323,7 @@ where
         if left.is_zero() {
             return Ok(None);
         }
-        tokio::time::sleep(every.min(left)).await;
+        tokio::time::sleep(crate::testing::wait(every.min(left))).await;
         match probe().await {
             Ok(Some(id)) => return Ok(Some(id)),
             Ok(None) => {}
@@ -2497,7 +2497,7 @@ where
                     "waiting",
                     serde_json::json!({ "name": name, "reason": "validating", "code": "MED-1017" }),
                 );
-                tokio::time::sleep(every).await;
+                tokio::time::sleep(crate::testing::wait(every)).await;
             }
             result => return result,
         }
@@ -4845,7 +4845,10 @@ pub async fn upload_dir(
                             crate::detail!(
                                 "  … checking the account for changes before deleting folders"
                             );
-                            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                            tokio::time::sleep(crate::testing::wait(
+                                std::time::Duration::from_secs(10),
+                            ))
+                            .await;
                         }
                         let ours: HashSet<u64> = uploaded_ids
                             .iter()
@@ -6676,7 +6679,7 @@ async fn listed_media(
                 NEW_UPLOAD_WAIT.as_secs()
             );
         }
-        tokio::time::sleep(delay).await;
+        tokio::time::sleep(crate::testing::wait(delay)).await;
         delay = (delay * 3 / 2).min(NEW_UPLOAD_LONGEST_POLL);
     }
 }

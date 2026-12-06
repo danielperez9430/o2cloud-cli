@@ -10,6 +10,7 @@ mod log;
 mod ops;
 mod redact;
 mod report;
+mod testing;
 mod throttle;
 mod ui;
 mod util;
@@ -1337,6 +1338,10 @@ async fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
+    if let Err(e) = testing::check() {
+        eprintln!("✗ {e}");
+        std::process::exit(2);
+    }
     let cli = Cli::parse();
     // Commands that only look don't keep a log (unless --debug): they'd
     // push the logs of transfers out of the last ten.

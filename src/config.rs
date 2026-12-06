@@ -179,7 +179,7 @@ impl AuthConfig {
 
 /// Returns the configuration directory: `~/.config/o2cli/`
 pub fn config_dir() -> Result<PathBuf, O2Error> {
-    dirs::config_dir()
+    crate::testing::config_dir()
         .map(|d| d.join("o2cli"))
         .ok_or_else(|| O2Error::Config("Could not determine config directory".into()))
 }
