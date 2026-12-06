@@ -1,0 +1,202 @@
+use super::*;
+
+// ------------------------------------------------------------------
+// Zip & Upload
+// ------------------------------------------------------------------
+
+/// Run synchronous filesystem work on tokio's blocking thread pool.
+pub(super) async fn spawn_blocking_io<T, F>(f: F) -> Result<T, O2Error>
+where
+    F: FnOnce() -> Result<T, O2Error> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        O2Error::Io(std::io::Error::other(format!(
+            "Background task failed: {}",
+            e
+        )))
+    })?
+}
+
+/// Upload `files` to `folder_id` one after another (`upload`, and the zip
+/// of `upload-zip`), going on past a failure. With `--json` the result is
+/// one entry for one file, a list for more; with `--json-lines`, events.
+/// Ends with the first conflict or failure's error if there were any:
+/// a failure as `Partial` when some files went up.
+pub async fn upload_files(
+    client: &O2Client,
+    auth: &AuthConfig,
+    files: &[PathBuf],
+    folder_id: Option<u64>,
+    opts: &UploadOptions,
+    json: bool,
+    command: &str,
+) -> Result<(), O2Error> {
+    let bytes: u64 = files
+        .iter()
+        .filter_map(|f| std::fs::metadata(f).ok())
+        .map(|m| m.len())
+        .sum();
+    crate::events::emit(
+        "start",
+        serde_json::json!({
+            "command": command, "files": files.len(), "bytes": bytes,
+            "schema": crate::events::SCHEMA, "run": crate::log::run_id(),
+        }),
+    );
+    let mut entries = Vec::new();
+    let (mut failed, mut conflicts, mut first_error) = (0usize, 0usize, None);
+    let single = files.len() == 1;
+    // Uploads of the last minutes may not be in a folder's listing yet:
+    // then the account's (from the cache), once they show up, so a file
+    // sent a moment ago isn't sent again as `name (1)`. Once for all.
+    // Two files with the same name in one command: the second must see the
+    // first, which the folder's listing won't show yet.
+    // By `match_key`: an `é` composed and one decomposed are one name to
+    // the cloud now (#84).
+    let names: Vec<String> = files
+        .iter()
+        .filter_map(|f| {
+            f.file_name()
+                .map(|n| crate::util::match_key(&n.to_string_lossy()))
+        })
+        .collect();
+    let repeated = names
+        .iter()
+        .enumerate()
+        .any(|(i, n)| names[..i].contains(n));
+    let largest = files
+        .iter()
+        .filter_map(|f| std::fs::metadata(f).ok())
+        .map(|m| m.len())
+        .max()
+        .unwrap_or(0);
+    let mut listing = if !needs_listing(opts, largest) {
+        None
+    } else if crate::cache::pending_count(&auth.msisdn) > 0 {
+        let (all, unsettled) = client.get_all_media_settled(auth, SETTLE_WAIT).await?;
+        if unsettled > 0 {
+            crate::warn!(
+                "⚠ {} file(s) uploaded moments ago still aren't listed; if any of them is \
+                 one of these, it may be uploaded again as `name (1)`",
+                unsettled
+            );
+        }
+        Some(all)
+    } else if repeated || !crate::cache::provisional_ids(&auth.msisdn).is_empty() {
+        // Files uploaded moments ago aren't in the folder's own listing
+        // yet, only in the full one (as uploaded): checked against it, a
+        // second upload of one is a conflict, not a twin.
+        Some(client.get_all_media(auth).await?)
+    } else {
+        None
+    };
+    for (n, file) in files.iter().enumerate() {
+        let before = entries.len();
+        match upload_file(
+            client,
+            auth,
+            file,
+            folder_id,
+            opts,
+            &mut entries,
+            listing.as_deref(),
+        )
+        .await
+        {
+            Ok(()) => {
+                // What went up, for the next files of this command.
+                if let (Some(listing), Some(entry)) = (listing.as_mut(), entries.last()) {
+                    let local_ms = std::fs::metadata(file)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .map(mtime_ms);
+                    let item = serde_json::json!({
+                        "id": entry["id"], "name": entry["name"], "folder": entry["folderid"],
+                        "size": entry["size"], "modificationdate": local_ms,
+                    });
+                    if let Ok(item) = serde_json::from_value::<crate::api::MediaItem>(item) {
+                        listing.push(item);
+                    }
+                }
+            }
+            Err(O2Error::SessionExpired) => {
+                // This one and the rest weren't uploaded.
+                if !single {
+                    for rest in &files[n..] {
+                        let entry = failed_entry(rest, "not uploaded: the session expired");
+                        crate::events::emit("file", entry.clone());
+                        entries.push(entry);
+                    }
+                }
+                first_error = Some(O2Error::SessionExpired);
+                break;
+            }
+            Err(e) => {
+                let message = crate::redact::text(&e.to_string());
+                if matches!(e, O2Error::Conflict(_)) {
+                    conflicts += 1;
+                } else {
+                    failed += 1;
+                    if !single {
+                        crate::warn!("  ⚠ {}: {}", file.display(), message);
+                    }
+                }
+                // A conflict has its entry already; a failure of one of
+                // several gets one. A single file's failure is the error
+                // itself (`{"error": …}` with --json).
+                if entries.len() == before && !single {
+                    let entry = failed_entry(file, &message);
+                    crate::events::emit("file", entry.clone());
+                    entries.push(entry);
+                }
+                crate::log::warn(
+                    "upload",
+                    "file failed",
+                    serde_json::json!({ "local": file.display().to_string(), "error": message }),
+                );
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if json && !crate::events::on() {
+        match (single, entries.first()) {
+            (true, Some(one)) => print_json(one),
+            (true, None) => {}
+            (false, _) => print_json(&serde_json::Value::Array(entries.clone())),
+        }
+    }
+    let count = |action: &str| entries.iter().filter(|e| e["action"] == action).count();
+    crate::events::emit(
+        "summary",
+        serde_json::json!({
+            "files": files.len(), "uploaded": count("uploaded"), "updated": count("updated"),
+            "skipped": count("skipped"), "differs": count("differs"),
+            "conflicts": conflicts, "failed": failed,
+        }),
+    );
+    match first_error {
+        None => Ok(()),
+        Some(e) if single || matches!(e, O2Error::SessionExpired) => Err(e),
+        Some(e) if failed == files.len() => Err(e),
+        Some(_) if failed > 0 => Err(O2Error::Partial(format!(
+            "{} of {} files failed to upload",
+            failed,
+            files.len()
+        ))),
+        Some(_) => Err(O2Error::Conflict(format!(
+            "{} file(s) have another size than in the cloud and weren't uploaded",
+            conflicts
+        ))),
+    }
+}
+
+/// The `--json` entry of a file that wasn't uploaded, with why.
+pub(super) fn failed_entry(file: &Path, error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "local": file.display().to_string(),
+        "name": file.file_name().map(|n| n.to_string_lossy().into_owned()),
+        "action": "failed",
+        "error": error,
+    })
+}
