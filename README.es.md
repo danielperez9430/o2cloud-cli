@@ -137,7 +137,7 @@ $ o2cloud upload-dir ./vacaciones --folder 12345678
 | 📁 `upload-dir <dir>` | Sube una carpeta con todo su contenido (`-j` archivos a la vez, `--ext jpg,mp4`, `--update`, `--update --delete` para hacer espejo, `--dry-run`) |
 | 🗜️ `upload-zip <dir>` | Comprime una carpeta y sube el `.zip` |
 | ⬇️ `download <archivo>` | Descarga un archivo (`-o` para elegir la ruta local) |
-| 📥 `download-dir <carpeta>` | Descarga una carpeta, o `/` para la cuenta entera (`-o <dir>`, `-j`, `--ext`, `--label`, `--dry-run`) |
+| 📥 `download-dir <carpeta>` | Descarga una carpeta, o `/` para la cuenta entera (`-o <dir>`, `-j`, `--ext`, `--label`, `--update`, `--update --delete` para hacer espejo, `--dry-run`) |
 | 🗑️ `rm <archivo o carpeta>…` | Mueve a la papelera (`-r` para carpetas, `-y` para no pedir confirmación) |
 | 🔗 `share <archivo o carpeta>` | Crea un enlace público y muestra su URL |
 | 📋 `shares` | Lista las carpetas compartidas |
@@ -237,6 +237,7 @@ o2cloud download /disco.iso                      # une disco.iso.001, .002, … 
 o2cloud download-dir /Fotos -o ~/copia           # ~/copia/Fotos con todas sus subcarpetas
 o2cloud download-dir / -o ~/cuenta-o2            # la cuenta entera (por ejemplo, antes de darte de baja)
 o2cloud download-dir / -o ~/cuenta-o2            # otra vez: reanuda tras un corte
+o2cloud download-dir /Fotos -o ~/copia --update --delete   # un espejo local (ver abajo)
 o2cloud download-dir --label 78778466 -o ~/Momentos  # las fotos de un momento, por ID o nombre
 ```
 
@@ -369,9 +370,27 @@ Cuando terminan las subidas, lo que tiene la carpeta de la nube y ya no tiene el
 </details>
 
 <details>
+<summary><b>🔁 Espejo local con <code>download-dir --update --delete</code></b></summary>
+
+Lo contrario de `upload-dir --update --delete`: la carpeta local queda como la de la nube.
+
+- **`--update`**: un archivo local de otro tamaño, o más antiguo que la copia de la nube (por más de 2 s), se sustituye por el de la nube. Uno de otro tamaño pero más nuevo aquí se deja (`skipped`, `reason: "older"`): puede ser un cambio tuyo aún sin subir. Si falta una fecha y los tamaños difieren, también se deja (`reason: "differs"`). La copia nueva se escribe primero a su lado y solo ocupa su sitio si el archivo local no ha cambiado mientras tanto; la sustituida va a `.o2cloud-trash/<fecha>/` (abajo), no se pierde.
+- **`--delete`** (con `--update`): lo que la carpeta local tiene y la de la nube no **se aparta, no se borra**: va a `.o2cloud-trash/<fecha>/` dentro de la carpeta, con su ruta, para poder recuperarlo; borra esa carpeta cuando estés seguro. Las carpetas que la nube no tiene se quitan cuando quedan vacías (una con algo que se deja dentro, como `.DS_Store`, se queda). Solo dentro de la carpeta descargada (para `/`, la propia carpeta de `-o`).
+- **Nunca se tocan**: los archivos y carpetas ocultos y de sistema (`.git`, `.DS_Store`, `Thumbs.db`…, una descarga en curso), ni lo que hay bajo una carpeta enlazada (symlink). `.o2cloud-trash` también es oculta, así que ni `upload-dir` ni `upload-zip` la suben.
+
+**Protecciones**, como en `upload-dir --delete`:
+- Lo que se aparta se calcula antes de descargar nada, con el listado de la cuenta (esperando a lo subido en los últimos minutos; si algo aún no aparece, se para y pide repetir), y otra vez tras las descargas, con el listado del propio servidor (no la caché) y la carpeta tal como esté entonces: solo se aparta lo que coincide en los dos, y solo si no ha cambiado desde entonces.
+- No se aparta nada si falló alguna descarga.
+- Más de 1.000 archivos, o sin `--delete-max` más de la mitad de los archivos de la carpeta local (y más de 20), para la ejecución antes de descargar nada; `--delete-max <n>` permite hasta `n`. Una carpeta de la nube sin archivos nunca vacía la local.
+- Lo que se retiene se dice, y la ejecución termina como parcial (código 6), con los motivos en `delete_withheld`.
+- `--delete` no va con `--ext`. `--dry-run -v` lista lo que actualizaría y apartaría.
+
+</details>
+
+<details>
 <summary><b>⬇️ Descargar</b></summary>
 
-- **`download-dir`** recrea la carpeta dentro de `-o` (la cuenta entera, `/`, va directamente dentro, con las fotos de la app del móvil), con sus subcarpetas vacías, y une los archivos que este CLI subió en partes (los volúmenes `x.001`, `x.002`… propios de alguien, subidos como archivos, se descargan tal cual). Cada archivo se escribe en un `.<id>.o2part` oculto a su lado y se renombra al terminar, con la fecha que tenía al subirse. Los archivos que ya están con el mismo tamaño se saltan, y una descarga cortada se reanuda donde se quedó. `--dry-run` dice qué descargaría, reanudaría, saltaría o dejaría como está, sin una petición por archivo.
+- **`download-dir`** recrea la carpeta dentro de `-o` (la cuenta entera, `/`, va directamente dentro, con las fotos de la app del móvil), con sus subcarpetas vacías, y une los archivos que este CLI subió en partes (los volúmenes `x.001`, `x.002`… propios de alguien, subidos como archivos, se descargan tal cual). Cada archivo se escribe en un `.<id>.o2part` oculto a su lado y se renombra al terminar, con la fecha que tenía al subirse. Los archivos que ya están con el mismo tamaño se saltan, y una descarga cortada se reanuda donde se quedó; uno de otro tamaño se deja como está, salvo con `--update` (ver el espejo local arriba). `--dry-run` dice qué descargaría, reanudaría, saltaría o dejaría como está, sin una petición por archivo.
 - **Nombres** que tu sistema no admite se ajustan (caracteres de control; en Windows también `<>:"|?*`, puntos y espacios finales, y `CON`…). Dos nombres que solo se diferencian en mayúsculas o en cómo están codificadas sus tildes reciben el ID del archivo, para que no se pierda nada en un disco que no distingue mayúsculas; `--json` los marca como `renamed`. Una carpeta subida desde aquí con emoji en el nombre se encuentra con su propio nombre, sin volver a descargarla al lado.
 - **`download`** nunca sobrescribe un archivo local. Sin `-o`, solo usa el nombre del archivo, nunca un directorio enviado por el servidor. Escribe el archivo en su sitio con un `.<nombre>.o2dl` oculto al lado mientras está incompleto: si se corta, el mismo comando lo reanuda. El archivo terminado recibe la fecha que tenía al subirse.
 - **Una conexión que se queda muerta** (un portátil que se suspende, un cambio de wifi) se abandona tras 2 minutos sin datos, con el código 7; al volver a ejecutar el comando sigue donde se quedó.
@@ -492,7 +511,7 @@ Usa los IDs en los scripts: una subida nueva tarda hasta un minuto en aparecer e
 - `upload`, `upload-zip`: un elemento por archivo, igual para uno que para varios. `action` es `uploaded`, `updated` (con `replaced`, los IDs de la versión antigua, ya en la papelera), `skipped` (con `reason`), `conflict` (con `existing`: los `ids`, `size` y `modified` de la copia de la nube, y el `modified` local) o `failed` (con `error`). En `upload-zip`, `local` es el zip, y el resumen lleva `zip` (`local`, `size`, `kept`).
 - `upload-dir`: como `upload`, con `rel` (la ruta dentro del directorio). `skipped` lleva `reason` `same`, `older` (con `--update`), `differs` (otro tamaño, dejado como está con `--on-conflict skip`) o `empty` (una imagen vacía, que no se envía). Un archivo que supera los límites de O2 Cloud es `failed`. Con `--dry-run`, lo que haría (`ids` va vacío para lo que aún no está, y `folderid` es `null` para una carpeta que aún no existe). Con `--delete`, cada archivo o carpeta mandado a la papelera es un elemento con `action` `deleted` (o `failed`), `name`, `path` (en la nube), `files` (cuántos archivos tenía) y `folders` (cuántas carpetas, ella incluida); el resumen añade `deleted`, `deleted_folders`, `delete_failed` y `delete_withheld` (por qué se retuvieron los borrados, si se retuvieron). El resumen lleva también `not_done` (archivos que quedaron al caducar la sesión: elementos `failed` con el código `session_expired`, no contados en `failed`), `beyond_limits` y `new_folders`; su `files` cuenta todos los archivos, también los que superan los límites. `resumed` es solo de una simulación: una ejecución real dice `uploaded` para un archivo que continuó. Un archivo que está más de una vez (sus partes, o con su nombre exacto, todas iguales) lleva `duplicates` (los IDs de las copias sobrantes) y `duplicates_trashed` cuando han ido a la papelera.
 - `download`: el archivo, `action: "downloaded"`, con `local` (dónde se guardó).
-- `download-dir`: un elemento por archivo: `action` `downloaded`, `skipped` (`reason: "same"`, ya estaba) o `failed` (un archivo local con ese nombre que no sobrescribe, o un error), `path`, `local`, `rel`, y `renamed: true` si su nombre local difiere del de la nube. Con `--label`, `path` es el sitio del propio archivo en la nube (`null` para uno aún sin listar). Un archivo al que no llegó, porque la ejecución se paró, es `failed` con el código `not_done`. Con `--dry-run`, lo que haría con lo que hay en el disco, `resumed` para una descarga cortada que continuaría.
+- `download-dir`: un elemento por archivo: `action` `downloaded`, `updated` (`--update`), `skipped` (`reason: "same"`, ya estaba; `"older"`, la copia de la nube es más antigua que la de aquí; `"differs"`, otro tamaño sin fecha para comparar) o `failed` (un archivo local con ese nombre que no sobrescribe, o un error), `path`, `local`, `rel`, y `renamed: true` si su nombre local difiere del de la nube. Con `--label`, `path` es el sitio del propio archivo en la nube (`null` para uno aún sin listar). Un archivo al que no llegó, porque la ejecución se paró, es `failed` con el código `not_done`. Con `--dry-run`, lo que haría con lo que hay en el disco, `resumed` para una descarga cortada que continuaría. Con `--delete`, un elemento por archivo o carpeta local apartado (`action: "deleted"`, `local`, `rel`, `path: null`), y en el resumen `deleted`, `deleted_folders`, `delete_failed`, `delete_withheld` y `trash` (dónde han ido; también con `--update`, para las copias sustituidas).
 - `labels`: un elemento por etiqueta: `kind: "label"`, `ids`, `name`, `label_kind` (`moment`, `place`, `person`, `album`), `origin` (el de O2 Cloud: `flashback`, `event`, `geolocalized`, `face`, `omh`, `shared_label`), `count`, `date`, `cover` (el ID de su foto de portada), `thumbnail` (la de su portada, o la de su primera foto), `location` (`{"lat", "lon"}`, dónde se hizo esa foto, si tiene datos GPS; si no, `null`) e `items` (los IDs de sus fotos y vídeos). `labels <etiqueta>`: sus archivos (`path` es `/nombre` para archivos sin carpeta, como las fotos de la app del móvil, y `null` solo para uno aún sin listar; `type` `picture` o `video`, `location`, `thumbnail` de unos 320 px y `preview` de unos 1440 px), con la etiqueta en el resumen.
 - `media <tipo>`: sus archivos, con `type` (`picture`, `video`, `audio`, `file`), `location`, `thumbnail`, `preview`, `url` (abre o reproduce el archivo; firmada como las miniaturas) y, para la música, `duration` en segundos y las etiquetas de la canción: `title`, `artist`, `album`, `track` (un número) y `genre` (`null` donde el archivo no las tiene).
 - `thumbnails`: un elemento por ID que existe, en el orden dado: `ids`, `type`, `thumbnail` (unos 320 px) y `preview` (unos 1440 px), `null` para archivos sin ellas (audio, documentos que no son PDF, y archivos que O2 guarda como archivos normales, como `.bmp` o `.3gp`). Un archivo subido hace unos segundos puede faltar mientras O2 lo procesa (un documento, unos 5–10 s); vuelve a pedirlo más tarde.
@@ -533,7 +552,7 @@ o2cloud login
 
 Las cookies se comprueban contra O2 Cloud antes de guardarlas. Trátalas como una contraseña: quien las tenga puede entrar en tu cuenta hasta que caduque la sesión. Como cualquier sesión, esta termina cuando no se usa durante un rato; después, copia cookies nuevas y vuelve a iniciar sesión.
 
-**Un binario sin ventana de acceso** (las descargas `-musl`, o `--no-default-features`) solo inicia sesión así. O inicia sesión en un ordenador con ventana, mejor con [el acceso de la app](#-avanzado-mantener-la-sesión-sin-sms), y copia su `auth.json` al mismo sitio en la otra máquina (`~/.config/o2cli/` en Linux): una sesión de la app se sigue renovando sola ahí.
+**Un binario sin ventana de acceso** (las descargas `-musl`, o `--no-default-features`) solo inicia sesión así. O inicia sesión en un ordenador con ventana, mejor con [el acceso de la app](#-avanzado-mantener-la-sesión-sin-sms), con `O2CLOUD_KEYCHAIN=0` para que toda la sesión quede en su `auth.json` (no en el llavero), y copia ese archivo al mismo sitio en la otra máquina (`~/.config/o2cli/` en Linux): una sesión de la app se sigue renovando sola ahí.
 
 ## 🧪 Avanzado: mantener la sesión sin SMS
 
@@ -561,7 +580,7 @@ $ o2cloud ls
 ...
 ```
 
-El client id y el secret se guardan con la sesión en `auth.json` (que solo puedes leer tú; `logout` los borra), así que si alguna vez falla una renovación, la ventana de acceso que se abre usa este mismo login y la sesión sigue renovándose sola. `o2cloud login` también, hasta que hagas `logout`. `o2cloud status` muestra si tu sesión se renueva sola. Mantén el client secret fuera del repositorio y del historial de la shell: usa las variables de entorno en vez de las opciones `--oauth-client-id` / `--oauth-client-secret`, y no lo subas nunca a git.
+El client id y el secret se guardan con la sesión (el secret en el llavero del sistema, o en `auth.json`, que solo puedes leer tú; `logout` los borra), así que si alguna vez falla una renovación, la ventana de acceso que se abre usa este mismo login y la sesión sigue renovándose sola. `o2cloud login` también, hasta que hagas `logout`. `o2cloud status` muestra si tu sesión se renueva sola. Mantén el client secret fuera del repositorio y del historial de la shell: usa las variables de entorno en vez de las opciones `--oauth-client-id` / `--oauth-client-secret`, y no lo subas nunca a git.
 
 </details>
 
@@ -584,6 +603,26 @@ Las transferencias largas muestran una barra de progreso (archivos, bytes, veloc
 
 </details>
 
+<details>
+<summary>⚙️ <code>config.toml</code> y varias cuentas con <code>--profile</code></summary>
+
+Las opciones que siempre das pueden ir en `config.toml`, junto a la sesión (`~/Library/Application Support/o2cli/` en macOS, `~/.config/o2cli/` en Linux, `%APPDATA%\o2cli\` en Windows):
+
+```toml
+jobs = 6                 # -j, para subidas y descargas (de 1 a 8)
+bwlimit = "10M"          # --bwlimit
+on_conflict = "skip"     # --on-conflict: ask, skip, overwrite, fail, duplicate
+
+[profiles.trabajo]       # con --profile trabajo
+bwlimit = "2M"
+```
+
+Una opción en la línea de comandos gana a la del perfil, y la del perfil a las de arriba. Una clave que no conoce, o un valor fuera de rango, para la ejecución (código 2) y dice cuál.
+
+`--profile <nombre>` (o `O2CLOUD_PROFILE=<nombre>`) usa otra cuenta: su propia sesión (inicia sesión con `o2cloud --profile trabajo login`), su propia caché y sus opciones de `[profiles.<nombre>]`; `logout` con él deja las demás. Un nombre lleva letras, dígitos, `-` y `_`. `o2cloud status` dice qué perfil es.
+
+</details>
+
 ## ⚙️ Cómo funciona
 
 O2 Cloud funciona sobre **Synchronoss OneMediaHub**. `o2cloud` habla con la misma API que la web de O2 Cloud y, por defecto, inicia sesión igual: el login OAuth2 / OpenID Connect de Telefónica, con el PKCE gestionado por el servidor de O2 Cloud, así que el login por defecto no necesita ningún client secret. Escribes tu número y el código SMS en la ventana de acceso, nunca en la terminal.
@@ -591,7 +630,7 @@ O2 Cloud funciona sobre **Synchronoss OneMediaHub**. `o2cloud` habla con la mism
 <details>
 <summary>Dónde guarda la sesión y la lista de archivos, y velocidad en cuentas grandes</summary>
 
-La sesión se guarda en `auth.json`, y una caché de la lista de archivos de la cuenta (nombres, tamaños, fechas y carpetas) en `media-cache.json` (su estado) y `media-list.json` (los archivos):
+Los secretos de la sesión se guardan en el llavero del sistema (Llavero de macOS, Administrador de credenciales de Windows, el Secret Service en Linux) y el resto en `auth.json`; donde no hay llavero (un NAS, un servidor, `O2CLOUD_KEYCHAIN=0`, un binario `--no-default-features`), todo en `auth.json`, que solo puedes leer tú. Una sesión de 1.x pasa sola al llavero en la primera ejecución, y `o2cloud status` dice dónde está. `O2CLOUD_KEYCHAIN=0` la deja en `auth.json` (y devuelve ahí una que esté en el llavero): úsalo para tareas sin escritorio (cron por SSH) en un ordenador donde también usas `o2cloud` tú, porque puede que no puedan abrir el llavero. La caché de la lista de archivos de la cuenta (nombres, tamaños, fechas y carpetas) está en `media-cache.json` (su estado) y `media-list.json` (los archivos):
 
 | Sistema | Sesión | Caché de la lista de archivos |
 |---|---|---|

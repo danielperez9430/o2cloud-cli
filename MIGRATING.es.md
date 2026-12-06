@@ -22,6 +22,7 @@ La 2.0 cambia poco para quien la usa en una terminal: comandos, opciones, mensaj
 | [Eventos](#eventos) | `start`, `file`, `summary`, `error`, eventos del zip | `start`, `item`, `end` (siempre el último), `phase`; `retry` con una sola forma | Renombrar los eventos que lees |
 | [Cancelar](#cancelar) | Ctrl-C cortaba sin salida; responder que no salía con `0` o `2` | `cancelled`, código `130`, y la salida se cierra | Tratar `130` como cancelado |
 | [Archivos a la vez](#archivos-a-la-vez) | `-j 2` en `upload-dir` y `download-dir`; `upload` de uno en uno | `-j 4`, y `upload` tiene `-j` | Los items de `upload` llegan según acaba cada archivo: emparéjalos por `local` |
+| [Dónde está la sesión](#dónde-está-la-sesión) | Toda en `auth.json` | Los secretos en el llavero del sistema, el resto en `auth.json` (se mueve sola) | Para copiar una sesión a otra máquina, inicia sesión con `O2CLOUD_KEYCHAIN=0`; tareas sin escritorio, igual |
 | [Quitado](#quitado) | `--skip-existing`, `fix-jpeg`, `ls -s uploaded`, `login --phone` | Ya no existen (código `2`) | Usar `--on-conflict skip`, `fix`, `-s added` |
 | [Salida bonita](#una-forma-para-todos-los-comandos) | `--json` iba sangrado | Compacto | Pásalo por `jq` |
 
@@ -109,6 +110,10 @@ Ctrl-C o SIGTERM terminan ahora la ejecución con `cancelled`: el objeto JSON (o
 ## Archivos a la vez
 
 `upload-dir` y `download-dir` transfieren 4 archivos a la vez por defecto (2 en la 1.x), y `upload` también tiene `-j` (4 por defecto; antes iba de uno en uno). Los items de `upload` llegan en el orden en que acaban los archivos, no en el que se dieron: emparéjalos por `local`. Con `-j 1` vuelven el orden y el ritmo de antes. `upload` sigue yendo de uno en uno cuando dos archivos tendrían el mismo nombre en la nube y, en una terminal, cuando la carpeta ya tiene uno de sus nombres (para preguntar).
+
+## Dónde está la sesión
+
+La 2.0 guarda los secretos de la sesión en el llavero del sistema (Llavero de macOS, Administrador de credenciales de Windows, el Secret Service en Linux) y el resto en `auth.json`; la primera ejecución mueve ahí sola una sesión de la 1.x. Donde no hay llavero (un NAS, un servidor, un binario `--no-default-features`) todo sigue en `auth.json`, como antes. `auth.json` solo ya no es toda la sesión: para copiar una a otra máquina, inicia sesión con `O2CLOUD_KEYCHAIN=0`. Las tareas sin escritorio (cron por SSH) en un ordenador donde también usas `o2cloud` tú pueden no poder abrir el llavero: pon `O2CLOUD_KEYCHAIN=0` en los dos, que deja (y devuelve) la sesión en `auth.json`. Un binario de la 1.x no puede leer una sesión movida al llavero. `status` dice dónde está (`stored`). También nuevo: `config.toml` con valores por defecto para `-j`, `--bwlimit` y `--on-conflict`, y `--profile` para varias cuentas (ver el README).
 
 ## Quitado
 

@@ -55,8 +55,9 @@ pub fn intercept_oauth_code_sync(auth_url: &str, title: &str) -> Result<(String,
 fn no_window_in_this_build() -> O2Error {
     O2Error::WebView(format!(
         "this build of o2cloud has no login window (it was built without the \
-         `login-window` feature). {}, or log in on a computer with a login window and \
-         copy its `auth.json` into {} here (an app login keeps renewing itself)",
+         `login-window` feature). {}, or log in on a computer with a login window, with \
+         O2CLOUD_KEYCHAIN=0 so that the session is all in its `auth.json`, and copy that \
+         file into {} here (an app login keeps renewing itself)",
         NO_WINDOW_HINT,
         crate::config::config_dir()
             .map(|d| d.display().to_string())

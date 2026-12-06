@@ -8,13 +8,14 @@
 //! once complete, with its original modification date, so a cut download
 //! never looks finished: run the same command again with
 //! (it's the default since 1.0) to resume it (from where it stopped, with a Range
-//! request). Nothing local is ever overwritten.
+//! request). Nothing local is overwritten, except with `--update`, and
+//! nothing deleted: `--delete` moves aside (see `local_mirror`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{file_parts, made_by_cli, resolve_target, Tree};
+use super::{file_parts, local_mirror, made_by_cli, resolve_target, Tree};
 use crate::api::{MediaItem, O2Client};
 use crate::config::AuthConfig;
 use crate::error::O2Error;
@@ -34,6 +35,13 @@ pub struct DownloadDirOptions {
     pub extensions: Vec<String>,
     /// Only say what would be downloaded.
     pub dry_run: bool,
+    /// `--update`: a local file of another size, or older than the
+    /// cloud's, is replaced by it (one newer here is kept).
+    pub update: bool,
+    /// `--delete` (with `--update`): `(--delete-max, whether it was
+    /// given)`. What the local folder has and the cloud folder doesn't
+    /// is moved into its `.o2cloud-trash`.
+    pub delete: Option<(usize, bool)>,
 }
 
 /// One local file to write: from one cloud file, or from the parts of a
@@ -54,7 +62,10 @@ struct Job<'a> {
 /// What became of one job.
 enum Outcome {
     Downloaded(u64),
-    Skipped,
+    /// Downloaded over an older or different local copy (`--update`).
+    Updated(u64),
+    /// Not downloaded, and why (`same`, `older`).
+    Skipped(&'static str),
     Failed(O2Error),
     /// Not started: the run stopped first.
     NotStarted,
@@ -83,9 +94,33 @@ pub async fn download_dir(
             ))
         }
     };
-    let media = client.get_all_media(auth).await?;
+    let media = if opts.delete.is_some() {
+        // Uploads of the last minutes may not be listed yet: waited for,
+        // so their local copies aren't taken for files the cloud lacks.
+        let (media, unsettled) = client
+            .get_all_media_settled(auth, super::SETTLE_WAIT)
+            .await?;
+        if unsettled > 0 {
+            return Err(O2Error::Invalid(format!(
+                "--delete: {} file(s) uploaded moments ago still aren't listed; run again in a \
+                 few minutes",
+                unsettled
+            )));
+        }
+        media
+    } else {
+        client.get_all_media(auth).await?
+    };
     let tree = Tree::new(&folders, &folder_name, &media);
     let top = (!is_root).then(|| folder_name.get(&folder).cloned().unwrap_or_default());
+    let mirror = opts.update.then(|| MirrorOf {
+        folder,
+        top: top.clone(),
+        local: match &top {
+            Some(name) => PathBuf::from(local_name(name, folder, true, cfg!(windows))),
+            None => PathBuf::new(),
+        },
+    });
     let (dirs, jobs) = plan(
         &tree,
         folder,
@@ -93,7 +128,17 @@ pub async fn download_dir(
         &opts.extensions,
         cfg!(windows),
     );
-    run_jobs(client, auth, &tree.path(folder), dirs, jobs, out_root, opts).await
+    run_jobs(
+        client,
+        auth,
+        &tree.path(folder),
+        dirs,
+        jobs,
+        out_root,
+        opts,
+        mirror,
+    )
+    .await
 }
 
 /// Download the photos and videos of a label (`media`, named `name`: a
@@ -115,7 +160,7 @@ pub async fn download_label(
         let paths = super::labels::Paths::new(client, auth).await?;
         with_cloud_paths(&mut jobs, |m| paths.of(m));
     }
-    run_jobs(client, auth, name, dirs, jobs, out_root, opts).await
+    run_jobs(client, auth, name, dirs, jobs, out_root, opts, None).await
 }
 
 /// Each job's path in the cloud, as `path_of` gives it (a file it doesn't
@@ -178,6 +223,7 @@ async fn run_jobs(
     mut jobs: Vec<Job<'_>>,
     out_root: PathBuf,
     opts: &DownloadDirOptions,
+    mirror: Option<MirrorOf>,
 ) -> Result<(), O2Error> {
     let total: u64 = jobs.iter().filter_map(|j| j.size).sum();
     crate::output::start(Some(jobs.len() as u64), Some(total));
@@ -194,33 +240,40 @@ async fn run_jobs(
         dirs.len(),
         out_root.display()
     );
-    // Folders already here under a name O2 Cloud stores differently (with
-    // emoji) are used as they are, rather than made again next to them.
     let aliases = Aliases::default();
-    let on_disk = |rel: &Path| {
-        aliases
-            .existing(&out_root, rel)
+    as_on_disk(&aliases, &out_root, &mut dirs, &mut jobs);
+    // The mirrored folder as it is here (a name with emoji, say).
+    let mirror = mirror.map(|mut m| {
+        if let Some(real) = aliases
+            .existing(&out_root, &m.local)
             .and_then(|p| p.strip_prefix(&out_root).ok().map(Path::to_path_buf))
+        {
+            m.local = real;
+        }
+        m
+    });
+    // Where what `--update` replaces and `--delete` takes away goes.
+    let trash = mirror
+        .as_ref()
+        .map(|m| local_mirror::trash_dir(&out_root, &m.local));
+    // `--delete`: what the local folder has and the cloud's doesn't, found
+    // before anything is downloaded, so a plan beyond the limits stops the
+    // run with nothing changed.
+    let local_plan = match (opts.delete, &mirror) {
+        (Some((max, explicit)), Some(m)) => {
+            let expected = expected_paths(&out_root, &dirs, &jobs, &aliases);
+            let found = local_mirror::plan(&out_root, &m.local, expected)?;
+            if let Some(why) = local_mirror::limit(&found, max, explicit, jobs.len()) {
+                return Err(O2Error::Invalid(why));
+            }
+            Some(found)
+        }
+        _ => None,
     };
-    for dir in &mut dirs {
-        if let Some(real) = on_disk(dir) {
-            *dir = real;
-        }
-    }
-    for job in &mut jobs {
-        let (Some(parent), Some(name)) = (job.local.parent(), job.local.file_name()) else {
-            continue;
-        };
-        if parent.as_os_str().is_empty() {
-            continue;
-        }
-        if let Some(real) = on_disk(parent) {
-            job.local = real.join(name);
-        }
-    }
     if opts.dry_run {
         // What the real run would do with what's on disk now.
-        let (mut new, mut resume, mut there, mut in_the_way) = (0usize, 0usize, 0usize, 0usize);
+        let (mut new, mut resume, mut there, mut in_the_way, mut update) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
         let mut to_get = 0u64;
         for job in &jobs {
             let mut entry = job_json(job, &out_root);
@@ -238,9 +291,25 @@ async fn run_jobs(
                     to_get += size.saturating_sub(have);
                     "resumed"
                 }
+                Local::Stale { .. } => {
+                    crate::detail!("  ↻ {}", job.cloud);
+                    update += 1;
+                    to_get += size;
+                    "updated"
+                }
                 Local::Same => {
                     there += 1;
                     entry["reason"] = "same".into();
+                    "skipped"
+                }
+                Local::Newer => {
+                    there += 1;
+                    entry["reason"] = "older".into();
+                    "skipped"
+                }
+                Local::Unsure => {
+                    there += 1;
+                    entry["reason"] = "differs".into();
                     "skipped"
                 }
                 Local::InTheWay => {
@@ -248,8 +317,10 @@ async fn run_jobs(
                     crate::warn!(
                         "  ⚠ {}: already exists locally{}; it would be left alone",
                         job.cloud,
-                        if opts.skip_existing {
-                            " with another size"
+                        if opts.update {
+                            " (and isn't a file)"
+                        } else if opts.skip_existing {
+                            " with another size (add --update to replace it)"
                         } else {
                             " (add --skip-existing to skip it)"
                         }
@@ -261,22 +332,41 @@ async fn run_jobs(
             entry["action"] = action.into();
             crate::events::emit("item", entry);
         }
+        let mut summary = serde_json::json!({
+            "files": jobs.len(), "downloaded": new, "updated": update, "resumed": resume,
+            "skipped": there, "failed": in_the_way, "bytes": to_get,
+        });
+        if let Some(found) = &local_plan {
+            for extra in &found.files {
+                crate::detail!("  - {}", extra.rel.display());
+                crate::events::emit("item", local_item(&out_root, &extra.rel, false, "deleted"));
+            }
+            for dir in &found.dirs {
+                crate::events::emit("item", local_item(&out_root, dir, true, "deleted"));
+            }
+            summary["deleted"] = found.files.len().into();
+            summary["deleted_folders"] = found.dirs.len().into();
+            summary["delete_failed"] = 0.into();
+            summary["delete_withheld"] = serde_json::json!([]);
+        }
+        if opts.update {
+            summary["trash"] = serde_json::Value::Null;
+        }
         crate::info!(
-            "Dry run: {} to download, {} to resume, {} already there, {} in the way \
-             ({} to transfer); nothing was changed.",
+            "Dry run: {} to download, {} to update, {} to resume, {} already there, {} in the \
+             way ({} to transfer){}; nothing was changed.",
             new,
+            update,
             resume,
             there,
             in_the_way,
-            format_size(to_get)
+            format_size(to_get),
+            local_plan.as_ref().map_or(String::new(), |p| format!(
+                ", and {} local file(s) the cloud doesn't have to move aside",
+                p.files.len()
+            ))
         );
-        crate::events::emit(
-            "summary",
-            serde_json::json!({
-                "files": jobs.len(), "downloaded": new, "resumed": resume, "skipped": there,
-                "failed": in_the_way, "bytes": to_get,
-            }),
-        );
+        crate::events::emit("summary", summary);
         return Ok(());
     }
 
@@ -300,9 +390,14 @@ async fn run_jobs(
     let count = jobs.len();
     // What's already there is settled first, so a rerun asks the server
     // for nothing but what's missing.
+    let states: Vec<Local> = jobs
+        .iter()
+        .map(|job| local_state(job, &out_root, opts, &aliases))
+        .collect();
     let mut outcomes: Vec<Option<Outcome>> = jobs
         .iter()
-        .map(|job| already_there(job, &out_root, opts, &aliases))
+        .zip(&states)
+        .map(|(job, state)| already_there(job, &out_root, opts, state))
         .collect();
     for (job, outcome) in jobs.iter().zip(&outcomes) {
         if let Some(outcome) = outcome {
@@ -332,7 +427,12 @@ async fn run_jobs(
             Err(_) => HashMap::new(),
         };
         use futures_util::StreamExt;
-        let (urls, stop, out_root) = (&urls, &stop, &out_root);
+        let (urls, stop, out_root, states) = (&urls, &stop, &out_root, &states);
+        let aside = match (&mirror, &trash) {
+            (Some(m), Some(t)) => Some((out_root.join(&m.local), t.clone())),
+            _ => None,
+        };
+        let aside = &aside;
         let results: Vec<(usize, Outcome)> = futures_util::stream::iter(batch.iter().copied())
             .map(|(i, job)| {
                 async move {
@@ -345,7 +445,23 @@ async fn run_jobs(
                     let outcome = crate::events::track(
                         key,
                         job.size.unwrap_or(0),
-                        download_job(client, auth, job, out_root, urls, i, count),
+                        download_job(
+                            client,
+                            auth,
+                            job,
+                            out_root,
+                            urls,
+                            i,
+                            count,
+                            match (&states[i], aside) {
+                                (Local::Stale { .. }, Some((root, trash))) => Some(Replace {
+                                    state: &states[i],
+                                    root,
+                                    trash,
+                                }),
+                                _ => None,
+                            },
+                        ),
                     )
                     .await;
                     crate::events::emit("item", described(job, out_root, Some(&outcome)));
@@ -374,7 +490,7 @@ async fn run_jobs(
             .collect()
             .await;
         for (i, outcome) in results {
-            let moved = matches!(outcome, Outcome::Downloaded(_));
+            let moved = matches!(outcome, Outcome::Downloaded(_) | Outcome::Updated(_));
             crate::ui::file_done(jobs[i].size.unwrap_or(0), moved);
             outcomes[i] = Some(outcome);
         }
@@ -382,13 +498,18 @@ async fn run_jobs(
     drop(bar);
 
     let (mut done, mut bytes, mut skipped, mut failed) = (0usize, 0u64, 0usize, 0usize);
+    let mut updated = 0usize;
     for (i, job) in jobs.iter().enumerate() {
         match &outcomes[i] {
             Some(Outcome::Downloaded(n)) => {
                 done += 1;
                 bytes += n;
             }
-            Some(Outcome::Skipped) => skipped += 1,
+            Some(Outcome::Updated(n)) => {
+                updated += 1;
+                bytes += n;
+            }
+            Some(Outcome::Skipped(_)) => skipped += 1,
             Some(Outcome::Failed(_)) | Some(Outcome::NotStarted) => failed += 1,
             None => {
                 failed += 1;
@@ -398,21 +519,136 @@ async fn run_jobs(
         }
     }
 
-    crate::events::emit(
-        "summary",
-        serde_json::json!({
-            "files": count, "downloaded": done, "skipped": skipped,
-            "failed": failed, "bytes": bytes,
-        }),
-    );
+    let mut summary = serde_json::json!({
+        "files": count, "downloaded": done, "updated": updated, "skipped": skipped,
+        "failed": failed, "bytes": bytes,
+    });
+    // `--delete`: only when everything else went well, and on a second
+    // plan, on the account as the server lists it now.
+    let mut withheld: Vec<String> = Vec::new();
+    let mut delete_failed = 0usize;
+    if let (Some(first), Some(m), Some((max, explicit))) = (&local_plan, &mirror, opts.delete) {
+        let (mut moved, mut removed) = (0usize, 0usize);
+        if first.files.is_empty() && first.dirs.is_empty() {
+        } else if failed > 0 || stop.load(Ordering::Relaxed) {
+            withheld.push(format!(
+                "nothing moved aside, as {} file(s) weren't downloaded; fix that and run again",
+                failed
+            ));
+        } else {
+            match replan_local(client, auth, m, &out_root, opts).await {
+                Err(O2Error::SessionExpired) => {
+                    session_over.store(true, Ordering::Relaxed);
+                    withheld.push("nothing moved aside: the session expired".into());
+                }
+                Err(e) => withheld.push(format!(
+                    "nothing moved aside: couldn't check the account again ({})",
+                    e
+                )),
+                Ok((again, cloud_files)) => {
+                    if let Some(why) = local_mirror::limit(&again, max, explicit, cloud_files) {
+                        withheld.push(format!("{}; nothing moved aside", why));
+                    } else {
+                        let later: HashSet<String> = again
+                            .files
+                            .iter()
+                            .map(|e| local_mirror::path_key(&e.rel))
+                            .collect();
+                        let dir = trash
+                            .clone()
+                            .unwrap_or_else(|| local_mirror::trash_dir(&out_root, &m.local));
+                        let mut changed = 0usize;
+                        for extra in &first.files {
+                            if !later.contains(&local_mirror::path_key(&extra.rel)) {
+                                changed += 1;
+                                continue;
+                            }
+                            match local_mirror::move_aside(&out_root, &m.local, &dir, extra) {
+                                Ok(true) => {
+                                    moved += 1;
+                                    crate::detail!("  - {}", extra.rel.display());
+                                    crate::events::emit(
+                                        "item",
+                                        local_item(&out_root, &extra.rel, false, "deleted"),
+                                    );
+                                }
+                                Ok(false) => changed += 1,
+                                Err(e) => {
+                                    delete_failed += 1;
+                                    let mut item =
+                                        local_item(&out_root, &extra.rel, false, "failed");
+                                    item["error"] = O2Error::Io(e).item_json();
+                                    crate::events::emit("item", item);
+                                }
+                            }
+                        }
+                        if changed > 0 {
+                            withheld.push(format!(
+                                "{} local file(s) changed meanwhile, here or in the cloud, and \
+                                 were kept; run again to see them",
+                                changed
+                            ));
+                        }
+                        // Folders the cloud doesn't have, once empty.
+                        let later: HashSet<String> = again
+                            .dirs
+                            .iter()
+                            .map(|d| local_mirror::path_key(d))
+                            .collect();
+                        for d in &first.dirs {
+                            if later.contains(&local_mirror::path_key(d))
+                                && std::fs::remove_dir(out_root.join(d)).is_ok()
+                            {
+                                removed += 1;
+                                crate::events::emit(
+                                    "item",
+                                    local_item(&out_root, d, true, "deleted"),
+                                );
+                            }
+                        }
+                        if moved > 0 {
+                            crate::info!(
+                                "  Moved {} local file(s) the cloud doesn't have to {}",
+                                moved,
+                                dir.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for why in &withheld {
+            crate::warn!("  ⚠ --delete: {}", why);
+        }
+        summary["deleted"] = moved.into();
+        summary["deleted_folders"] = removed.into();
+        summary["delete_failed"] = delete_failed.into();
+        summary["delete_withheld"] = withheld.clone().into();
+    }
+    if let Some(dir) = &trash {
+        // Where what was replaced or taken away went, if anything did.
+        summary["trash"] = dir
+            .exists()
+            .then(|| {
+                super::plain_path(std::path::absolute(dir).unwrap_or(dir.clone()))
+                    .display()
+                    .to_string()
+            })
+            .into();
+    }
+    let deleted = summary.get("deleted").cloned();
+    crate::events::emit("summary", summary);
     crate::log::info(
         "download-dir",
         "done",
         serde_json::json!({
-            "files": count, "downloaded": done, "bytes": bytes, "skipped": skipped,
-            "failed": failed,
+            "files": count, "downloaded": done, "updated": updated, "bytes": bytes,
+            "skipped": skipped, "failed": failed, "deleted": deleted,
         }),
     );
+    if updated > 0 {
+        crate::info!("  ({} file(s) replaced by the cloud's newer copy)", updated);
+    }
     if skipped > 0 {
         crate::info!("  ({} file(s) were already there)", skipped);
     }
@@ -444,7 +680,140 @@ async fn run_jobs(
             failed, count
         )));
     }
+    if delete_failed > 0 || !withheld.is_empty() {
+        return Err(O2Error::Partial(format!(
+            "--delete didn't move everything aside: {}",
+            if delete_failed > 0 {
+                format!("{} file(s) couldn't be moved", delete_failed)
+            } else {
+                withheld.join("; ")
+            }
+        )));
+    }
     Ok(())
+}
+
+/// A local file or folder `--delete` took away (or would, or couldn't),
+/// as an item.
+fn local_item(out_root: &Path, rel: &Path, is_dir: bool, action: &str) -> serde_json::Value {
+    let abs = std::path::absolute(out_root.join(rel)).unwrap_or(out_root.join(rel));
+    let rel_text: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    serde_json::json!({
+        "kind": if is_dir { "folder" } else { "file" },
+        "action": action,
+        "ids": [],
+        "name": rel.file_name().map(|n| n.to_string_lossy().into_owned()),
+        "path": null,
+        "folderid": null,
+        "local": super::plain_path(abs).display().to_string(),
+        "rel": rel_text.join("/"),
+        "size": if is_dir { None } else { std::fs::symlink_metadata(out_root.join(rel)).ok().map(|m| m.len()) },
+    })
+}
+
+/// `--update` replacing a file: as it was found (`Local::Stale`), and
+/// where the old copy goes: into `trash`, at its path inside `root`.
+#[derive(Clone, Copy)]
+struct Replace<'a> {
+    state: &'a Local,
+    root: &'a Path,
+    trash: &'a Path,
+}
+
+/// The cloud folder `--update` and `--delete` mirror, and where it is here.
+pub(super) struct MirrorOf {
+    pub folder: u64,
+    /// Its name, unless it is the account's root.
+    pub top: Option<String>,
+    /// Its local folder, inside the output directory.
+    pub local: PathBuf,
+}
+
+/// `--delete`'s plan again, on the account as the server lists it now
+/// (no cache) and the disk as it is now; and how many files the cloud
+/// folder has.
+async fn replan_local(
+    client: &O2Client,
+    auth: &AuthConfig,
+    m: &MirrorOf,
+    out_root: &Path,
+    opts: &DownloadDirOptions,
+) -> Result<(local_mirror::LocalPlan, usize), O2Error> {
+    let folders = client.get_all_folders(auth).await?;
+    let folder_name: HashMap<u64, String> =
+        folders.iter().map(|f| (f.id, f.name.clone())).collect();
+    if crate::cache::pending_count(&auth.msisdn) > 0 {
+        return Err(O2Error::Invalid(
+            "files added moments ago still aren't listed; run again in a few minutes".into(),
+        ));
+    }
+    let media = client.get_all_media_uncached(auth).await?;
+    let tree = Tree::new(&folders, &folder_name, &media);
+    let (mut dirs, mut jobs) = plan(
+        &tree,
+        m.folder,
+        m.top.as_deref(),
+        &opts.extensions,
+        cfg!(windows),
+    );
+    let aliases = Aliases::default();
+    as_on_disk(&aliases, out_root, &mut dirs, &mut jobs);
+    let expected = expected_paths(out_root, &dirs, &jobs, &aliases);
+    Ok((
+        local_mirror::plan(out_root, &m.local, expected)?,
+        jobs.len(),
+    ))
+}
+
+/// Folders already here under a name O2 Cloud stores differently (with
+/// emoji) are used as they are, rather than made again next to them:
+/// `dirs` and the jobs' folders as they are on disk.
+fn as_on_disk(aliases: &Aliases, out_root: &Path, dirs: &mut [PathBuf], jobs: &mut [Job<'_>]) {
+    let on_disk = |rel: &Path| {
+        aliases
+            .existing(out_root, rel)
+            .and_then(|p| p.strip_prefix(out_root).ok().map(Path::to_path_buf))
+    };
+    for dir in dirs.iter_mut() {
+        if let Some(real) = on_disk(dir) {
+            *dir = real;
+        }
+    }
+    for job in jobs.iter_mut() {
+        let (Some(parent), Some(name)) = (job.local.parent(), job.local.file_name()) else {
+            continue;
+        };
+        if parent.as_os_str().is_empty() {
+            continue;
+        }
+        if let Some(real) = on_disk(parent) {
+            job.local = real.join(name);
+        }
+    }
+}
+
+/// What the download has here (inside `out_root`): its folders, and each
+/// file under the name it gets, or the one it already has here.
+fn expected_paths(
+    out_root: &Path,
+    dirs: &[PathBuf],
+    jobs: &[Job<'_>],
+    aliases: &Aliases,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = dirs.to_vec();
+    for job in jobs {
+        out.push(job.local.clone());
+        if let Some(real) = aliases
+            .existing(out_root, &job.local)
+            .and_then(|p| p.strip_prefix(out_root).ok().map(Path::to_path_buf))
+        {
+            out.push(real);
+        }
+    }
+    out
 }
 
 /// The folders to create and the files to download, for the cloud folder
@@ -674,7 +1043,25 @@ enum Local {
     Same,
     /// The file, of another size or without `--skip-existing`: left alone.
     InTheWay,
+    /// `--update`: the file here (at `path`, `len` bytes, modified at
+    /// `mtime`) is of another size, or older than the cloud's: replaced,
+    /// if it is still so then.
+    Stale {
+        path: PathBuf,
+        len: u64,
+        mtime: Option<std::time::SystemTime>,
+    },
+    /// `--update`: the file here is of another size but newer than the
+    /// cloud's: kept.
+    Newer,
+    /// `--update`: the file here is of another size, and which is newer
+    /// can't be told (a date missing): kept.
+    Unsure,
 }
+
+/// How far apart two dates must be to count as different: FAT and some
+/// shares keep them to 2 s.
+const MTIME_SLACK_MS: u64 = 2000;
 
 /// Local names that a download wouldn't give as they are, by directory,
 /// each read only when a name is missing there and only once: with emoji,
@@ -736,16 +1123,42 @@ fn local_state(
     aliases: &Aliases,
 ) -> Local {
     let path = out_root.join(&job.local);
-    let meta = std::fs::metadata(&path).ok().or_else(|| {
-        aliases
+    let found = match std::fs::metadata(&path) {
+        Ok(meta) => Some((path.clone(), meta)),
+        Err(_) => aliases
             .existing(out_root, &job.local)
-            .and_then(|p| std::fs::metadata(p).ok())
-    });
-    if let Some(meta) = meta {
-        return if opts.skip_existing && Some(meta.len()) == job.size {
-            Local::Same
-        } else {
-            Local::InTheWay
+            .and_then(|p| std::fs::metadata(&p).ok().map(|m| (p, m))),
+    };
+    if let Some((there, meta)) = found {
+        let same_size = Some(meta.len()) == job.size;
+        if !opts.update {
+            return if opts.skip_existing && same_size {
+                Local::Same
+            } else {
+                Local::InTheWay
+            };
+        }
+        if !meta.is_file() {
+            return Local::InTheWay;
+        }
+        let local_ms = meta.modified().ok().map(super::mtime_ms);
+        // Without a size or a date to compare, nothing is replaced.
+        let (Some(_), Some(here), Some(cloud)) = (job.size, local_ms, job.mtime) else {
+            return if same_size || job.size.is_none() {
+                Local::Same
+            } else {
+                Local::Unsure
+            };
+        };
+        let (older, newer) = (here + MTIME_SLACK_MS < cloud, here > cloud + MTIME_SLACK_MS);
+        return match (same_size, older, newer) {
+            (true, false, _) => Local::Same,
+            (false, _, true) => Local::Newer,
+            _ => Local::Stale {
+                path: there,
+                len: meta.len(),
+                mtime: meta.modified().ok(),
+            },
         };
     }
     let part = path.with_file_name(format!(".{}.o2part", job.pieces[0].id));
@@ -757,23 +1170,27 @@ fn local_state(
     }
 }
 
-/// `Some` if the local file is already there: skipped if it has the
-/// same size and `--skip-existing` was given, otherwise refused (nothing
-/// is overwritten).
+/// `Some` if nothing is to be downloaded for `state`: skipped if the file
+/// is there with the same size (or, with `--update`, newer here),
+/// otherwise refused (nothing is overwritten without `--update`).
 fn already_there(
     job: &Job<'_>,
     out_root: &Path,
     opts: &DownloadDirOptions,
-    aliases: &Aliases,
+    state: &Local,
 ) -> Option<Outcome> {
-    match local_state(job, out_root, opts, aliases) {
-        Local::Same => return Some(Outcome::Skipped),
+    match state {
+        Local::Same => return Some(Outcome::Skipped("same")),
+        Local::Newer => return Some(Outcome::Skipped("older")),
+        Local::Unsure => return Some(Outcome::Skipped("differs")),
         Local::InTheWay => {}
-        Local::Missing | Local::Partial(_) => return None,
+        Local::Missing | Local::Partial(_) | Local::Stale { .. } => return None,
     }
     let path = out_root.join(&job.local);
-    let why = if opts.skip_existing {
-        " with another size"
+    let why = if opts.update {
+        " (and isn't a file)"
+    } else if opts.skip_existing {
+        " with another size (add --update to replace it)"
     } else {
         " (add --skip-existing to skip it)"
     };
@@ -789,6 +1206,7 @@ fn already_there(
     ))))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_job(
     client: &O2Client,
     auth: &AuthConfig,
@@ -797,8 +1215,15 @@ async fn download_job(
     urls: &HashMap<u64, String>,
     i: usize,
     count: usize,
+    replace: Option<Replace<'_>>,
 ) -> Outcome {
-    let path = out_root.join(&job.local);
+    let path = match replace {
+        Some(Replace {
+            state: Local::Stale { path, .. },
+            ..
+        }) => path.clone(),
+        _ => out_root.join(&job.local),
+    };
     crate::detail!(
         "  [{}/{}] 📄 {} ({})",
         i + 1,
@@ -806,7 +1231,9 @@ async fn download_job(
         job.cloud,
         job.size.map(format_size).unwrap_or_else(|| "?".into())
     );
-    match fetch(client, auth, job, &path, urls).await {
+    let updating = replace.is_some();
+    match fetch(client, auth, job, &path, urls, replace).await {
+        Ok(n) if updating => Outcome::Updated(n),
         Ok(n) => Outcome::Downloaded(n),
         Err(e) => Outcome::Failed(e),
     }
@@ -830,6 +1257,7 @@ async fn fetch(
     job: &Job<'_>,
     path: &Path,
     urls: &HashMap<u64, String>,
+    replace: Option<Replace<'_>>,
 ) -> Result<u64, O2Error> {
     // Named after the cloud file's ID, so a leftover from another version
     // of the file is never resumed into this one (and short, so a long
@@ -844,11 +1272,44 @@ async fn fetch(
     let mut file = tokio::fs::File::from_std(open_part(&part).map_err(io)?);
     let total = fetch_pieces(client, auth, &job.pieces, job.size, &mut file, &part, urls).await?;
     finish(file, job.mtime, &part).await?;
-    if path.exists() {
-        return Err(O2Error::Conflict(format!(
-            "{} appeared meanwhile; not overwriting it",
-            path.display()
-        )));
+    match replace {
+        // `--update`: in place of the file seen before, only if it is
+        // still so; that one goes into the trash folder, not away.
+        Some(Replace {
+            state: Local::Stale { len, mtime, .. },
+            root,
+            trash,
+        }) => {
+            let now = std::fs::metadata(path).ok();
+            let unchanged = now
+                .as_ref()
+                .is_some_and(|m| m.len() == *len && m.modified().ok() == *mtime);
+            if !unchanged {
+                return Err(O2Error::Conflict(format!(
+                    "{} changed here meanwhile; not replacing it",
+                    path.display()
+                )));
+            }
+            let inside = path.strip_prefix(root).unwrap_or(path);
+            let kept = local_mirror::free_name(&trash.join(inside));
+            if let Some(parent) = kept.parent() {
+                std::fs::create_dir_all(parent).map_err(io)?;
+            }
+            std::fs::rename(path, &kept).map_err(io)?;
+            if let Err(e) = std::fs::rename(&part, path) {
+                // Put back as it was.
+                let _ = std::fs::rename(&kept, path);
+                return Err(io(e));
+            }
+            return Ok(total);
+        }
+        _ if path.exists() => {
+            return Err(O2Error::Conflict(format!(
+                "{} appeared meanwhile; not overwriting it",
+                path.display()
+            )));
+        }
+        _ => {}
     }
     std::fs::rename(&part, path).map_err(io)?;
     Ok(total)
@@ -953,9 +1414,10 @@ fn described(job: &Job<'_>, out_root: &Path, outcome: Option<&Outcome>) -> serde
     let mut entry = job_json(job, out_root);
     match outcome {
         Some(Outcome::Downloaded(_)) => entry["action"] = "downloaded".into(),
-        Some(Outcome::Skipped) => {
+        Some(Outcome::Updated(_)) => entry["action"] = "updated".into(),
+        Some(Outcome::Skipped(reason)) => {
             entry["action"] = "skipped".into();
-            entry["reason"] = "same".into();
+            entry["reason"] = (*reason).into();
         }
         Some(Outcome::Failed(e)) => {
             entry["action"] = "failed".into();
@@ -1001,6 +1463,78 @@ fn job_json(job: &Job<'_>, out_root: &Path) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_update_states() {
+        let dir = std::env::temp_dir().join(format!("o2-upd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let item: MediaItem = serde_json::from_value(serde_json::json!({
+            "id": "7", "name": "a.txt", "folder": 1, "size": 3
+        }))
+        .unwrap();
+        let at = |ms: u64| std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+        let state_of = |size: Option<u64>,
+                        cloud_ms: Option<u64>,
+                        local: &[u8],
+                        local_ms: u64,
+                        update: bool| {
+            let path = dir.join("a.txt");
+            std::fs::write(&path, local).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(at(local_ms))
+                .unwrap();
+            let job = Job {
+                pieces: vec![&item],
+                cloud: "/F/a.txt".into(),
+                local: PathBuf::from("a.txt"),
+                size,
+                mtime: cloud_ms,
+                renamed: false,
+            };
+            let opts = DownloadDirOptions {
+                jobs: 1,
+                skip_existing: true,
+                extensions: Vec::new(),
+                dry_run: false,
+                update,
+                delete: None,
+            };
+            local_state(&job, &dir, &opts, &Aliases::default())
+        };
+        let state = |size: u64, cloud_ms: u64, local: &[u8], local_ms: u64, update: bool| {
+            state_of(Some(size), Some(cloud_ms), local, local_ms, update)
+        };
+        let t = 1_700_000_000_000;
+        // Without a date or a size to tell: nothing replaced.
+        assert_eq!(state_of(Some(5), None, b"abc", t, true), Local::Unsure);
+        assert_eq!(state_of(Some(3), None, b"abc", t, true), Local::Same);
+        assert_eq!(
+            state_of(None, Some(t + 60_000), b"abc", t, true),
+            Local::Same
+        );
+        let stale = |s: Local| matches!(s, Local::Stale { len, .. } if len == 3);
+        // Same size and date: there.
+        assert_eq!(state(3, t, b"abc", t, true), Local::Same);
+        // Dates 2 s apart or less are the same (FAT).
+        assert_eq!(state(3, t + 2000, b"abc", t, true), Local::Same);
+        // Same size, older here: the cloud's copy replaces it.
+        assert!(stale(state(3, t + 2001, b"abc", t, true)));
+        // Same size, newer here: kept as the same.
+        assert_eq!(state(3, t, b"abc", t + 60_000, true), Local::Same);
+        // Another size, older or as old here: replaced.
+        assert!(stale(state(5, t, b"abc", t, true)));
+        assert!(stale(state(5, t + 60_000, b"abc", t, true)));
+        // Another size, newer here: kept.
+        assert_eq!(state(5, t, b"abc", t + 60_000, true), Local::Newer);
+        // Without --update, as before.
+        assert_eq!(state(5, t, b"abc", t, false), Local::InTheWay);
+        assert_eq!(state(3, t + 60_000, b"abc", t, false), Local::Same);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_local_name() {
@@ -1115,7 +1649,7 @@ mod tests {
             (m.id == 1).then(|| "/Fotos/a.jpg".to_string())
         });
         let root = Path::new("/out");
-        let a = described(&jobs[0], root, Some(&Outcome::Skipped));
+        let a = described(&jobs[0], root, Some(&Outcome::Skipped("same")));
         assert_eq!(a["path"], "/Fotos/a.jpg");
         assert_eq!(a["name"], "a.jpg");
         let b = described(&jobs[1], root, None);
@@ -1159,6 +1693,8 @@ mod tests {
             skip_existing: true,
             extensions: Vec::new(),
             dry_run: true,
+            update: false,
+            delete: None,
         };
         let aliases = Aliases::default();
         let state = |local: &str| local_state(&job(local), &dir, &opts, &aliases);
@@ -1211,6 +1747,8 @@ mod tests {
             skip_existing,
             extensions: Vec::new(),
             dry_run: true,
+            update: false,
+            delete: None,
         };
         assert_eq!(
             local_state(&job, &dir, &opts(true), &Aliases::default()),

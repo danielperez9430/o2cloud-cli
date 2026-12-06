@@ -1267,3 +1267,448 @@ async fn a_level_of_folders_stops_at_its_first_error() {
         .count();
     assert!(made <= 5, "{made}");
 }
+
+/// `/Fotos` in the cloud (with `sub/c.txt`) and, in `out/Fotos`, a stale
+/// `a.txt`, a `b.txt` newer here, files and a folder the cloud doesn't
+/// have, and a `.git` that's never touched.
+async fn a_local_mirror(o2: &O2) -> std::path::PathBuf {
+    a_local_mirror_with(o2, None).await
+}
+
+/// `a_local_mirror`, with `late` in the cloud from the second listing on.
+async fn a_local_mirror_with(o2: &O2, late: Option<Value>) -> std::path::PathBuf {
+    const T: u64 = 1_700_000_000_000;
+    o2.folders(&[(ROOT, "/", 0), (FOTOS, "Fotos", ROOT), (3, "sub", FOTOS)])
+        .await;
+    let url = |n: &str| format!("{}/dl/{n}", o2.server.uri());
+    let media = json!([
+        {"id": "10", "name": "a.txt", "folder": FOTOS, "size": 3, "modificationdate": T, "url": url("a.txt")},
+        {"id": "11", "name": "b.txt", "folder": FOTOS, "size": 2, "modificationdate": T, "url": url("b.txt")},
+        {"id": "12", "name": "c.txt", "folder": 3, "size": 1, "modificationdate": T, "url": url("c.txt")}
+    ]);
+    if let Some(late) = late {
+        Mock::given(method("POST"))
+            .and(path("/sapi/media"))
+            .and(query_param("action", "get"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data": {"media": media.clone()}})),
+            )
+            .up_to_n_times(1)
+            .mount(&o2.server)
+            .await;
+        let mut later = media.as_array().unwrap().clone();
+        later.push(late);
+        o2.media(Value::Array(later)).await;
+    } else {
+        o2.media(media).await;
+    }
+    o2.changes().await;
+    for (name, body) in [("a.txt", &b"new"[..]), ("b.txt", b"bb"), ("c.txt", b"c")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/dl/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+            .mount(&o2.server)
+            .await;
+    }
+    let m = o2.local().join("out").join("Fotos");
+    let at = |ms: u64| std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+    let file = |rel: &str, body: &[u8], ms: u64| {
+        let p = m.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(at(ms))
+            .unwrap();
+    };
+    file("a.txt", b"ol", T - 100_000);
+    file("b.txt", b"bbbb", T + 100_000);
+    file("extra.txt", b"x", T);
+    file("old/x.txt", b"xx", T);
+    file(".git/config", b"git", T);
+    m
+}
+
+fn actions(v: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["rel"].as_str().unwrap_or("").to_string(),
+                format!(
+                    "{}{}",
+                    i["action"].as_str().unwrap(),
+                    i["reason"]
+                        .as_str()
+                        .map(|r| format!(" {r}"))
+                        .unwrap_or_default()
+                ),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn download_dir_update_delete_mirrors_the_cloud_here() {
+    let o2 = O2::start().await;
+    let m = a_local_mirror(&o2).await;
+    let out = o2
+        .cmd()
+        .args([
+            "download-dir",
+            "/Fotos",
+            "-o",
+            "out",
+            "--update",
+            "--delete",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v = json_out(&out);
+    assert!(out.status.success(), "{}\n{v}", stderr(&out));
+    let pairs = |p: &[(&str, &str)]| -> Vec<(String, String)> {
+        p.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        actions(&v),
+        pairs(&[
+            ("Fotos/a.txt", "updated"),
+            ("Fotos/b.txt", "skipped older"),
+            ("Fotos/extra.txt", "deleted"),
+            ("Fotos/old", "deleted"),
+            ("Fotos/old/x.txt", "deleted"),
+            ("Fotos/sub/c.txt", "downloaded"),
+        ])
+    );
+    let s = &v["summary"];
+    assert_eq!(
+        (
+            s["updated"].as_u64(),
+            s["downloaded"].as_u64(),
+            s["deleted"].as_u64(),
+            s["deleted_folders"].as_u64()
+        ),
+        (Some(1), Some(1), Some(2), Some(1)),
+        "{s}"
+    );
+    assert_eq!(std::fs::read(m.join("a.txt")).unwrap(), b"new");
+    assert_eq!(std::fs::read(m.join("b.txt")).unwrap(), b"bbbb");
+    assert!(!m.join("extra.txt").exists() && !m.join("old").exists());
+    assert_eq!(std::fs::read(m.join(".git/config")).unwrap(), b"git");
+    // Moved aside, not deleted: where the summary says.
+    let trash = std::path::PathBuf::from(s["trash"].as_str().unwrap());
+    assert!(
+        trash.starts_with(std::fs::canonicalize(&m).unwrap_or(m.clone())) || trash.starts_with(&m)
+    );
+    assert_eq!(std::fs::read(trash.join("extra.txt")).unwrap(), b"x");
+    assert_eq!(std::fs::read(trash.join("old/x.txt")).unwrap(), b"xx");
+    // The copy `--update` replaced is kept there too.
+    assert!(trash.join("a.txt").exists(), "{s}");
+    // Run again: nothing to do.
+    let out = o2
+        .cmd()
+        .args([
+            "download-dir",
+            "/Fotos",
+            "-o",
+            "out",
+            "--update",
+            "--delete",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v = json_out(&out);
+    assert!(out.status.success(), "{}\n{v}", stderr(&out));
+    assert_eq!(v["summary"]["deleted"], 0, "{v}");
+    assert_eq!(v["summary"]["updated"], 0, "{v}");
+}
+
+#[tokio::test]
+async fn download_dir_delete_dry_run_changes_nothing() {
+    let o2 = O2::start().await;
+    let m = a_local_mirror(&o2).await;
+    let out = o2
+        .cmd()
+        .args([
+            "download-dir",
+            "/Fotos",
+            "-o",
+            "out",
+            "--update",
+            "--delete",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v = json_out(&out);
+    assert!(out.status.success(), "{}\n{v}", stderr(&out));
+    let got = actions(&v);
+    assert!(
+        got.contains(&("Fotos/a.txt".into(), "updated".into())),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&("Fotos/extra.txt".into(), "deleted".into())),
+        "{got:?}"
+    );
+    assert_eq!(v["dry_run"], true, "{v}");
+    assert_eq!(std::fs::read(m.join("a.txt")).unwrap(), b"ol");
+    assert!(m.join("extra.txt").exists() && m.join("old/x.txt").exists());
+    assert!(!m.join(".o2cloud-trash").exists());
+}
+
+#[tokio::test]
+async fn download_dir_delete_refuses_more_than_half() {
+    let o2 = O2::start().await;
+    let m = a_local_mirror(&o2).await;
+    for i in 0..30 {
+        write(&m, &format!("mine{i}.txt"), b"m");
+    }
+    let out = o2
+        .cmd()
+        .args([
+            "download-dir",
+            "/Fotos",
+            "-o",
+            "out",
+            "--update",
+            "--delete",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v = json_out(&out);
+    assert_eq!(out.status.code(), Some(2), "{}\n{v}", stderr(&out));
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("more than half"),
+        "{v}"
+    );
+    // Nothing changed: not even the downloads.
+    assert_eq!(std::fs::read(m.join("a.txt")).unwrap(), b"ol");
+    assert!(!m.join("sub").exists());
+    assert!(m.join("mine0.txt").exists());
+}
+
+#[tokio::test]
+async fn download_dir_delete_keeps_what_the_second_listing_has() {
+    let o2 = O2::start().await;
+    // `extra.txt` shows up in the cloud after the first listing: the plan
+    // that moves things aside doesn't agree, and it stays.
+    let late = json!({"id": "13", "name": "extra.txt", "folder": FOTOS, "size": 1,
+                      "modificationdate": 1_700_000_000_000u64});
+    let m = a_local_mirror_with(&o2, Some(late)).await;
+    let out = o2
+        .cmd()
+        .args([
+            "download-dir",
+            "/Fotos",
+            "-o",
+            "out",
+            "--update",
+            "--delete",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v = json_out(&out);
+    assert_eq!(out.status.code(), Some(6), "{}\n{v}", stderr(&out));
+    assert!(m.join("extra.txt").exists());
+    // The rest went as planned.
+    assert!(!m.join("old/x.txt").exists());
+    assert_eq!(v["summary"]["deleted"], 1, "{v}");
+    let withheld = v["summary"]["delete_withheld"].to_string();
+    assert!(withheld.contains("changed meanwhile"), "{v}");
+}
+
+#[tokio::test]
+async fn download_dir_delete_moves_nothing_if_a_download_failed() {
+    let o2 = O2::start().await;
+    // c.txt fails (mounted first, so it answers).
+    Mock::given(method("GET"))
+        .and(path("/dl/c.txt"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&o2.server)
+        .await;
+    let m = a_local_mirror(&o2).await;
+    let out = o2
+        .cmd()
+        .args([
+            "download-dir",
+            "/Fotos",
+            "-o",
+            "out",
+            "--update",
+            "--delete",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v = json_out(&out);
+    assert_eq!(out.status.code().map(|c| c != 0), Some(true), "{v}");
+    assert!(m.join("extra.txt").exists() && m.join("old/x.txt").exists());
+    assert_eq!(v["summary"]["deleted"], 0, "{v}");
+    assert!(
+        v["summary"]["delete_withheld"]
+            .to_string()
+            .contains("weren't downloaded"),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn download_dir_update_keeps_a_file_changed_while_downloading() {
+    let o2 = O2::start().await;
+    // a.txt comes slowly: meanwhile it changes here.
+    Mock::given(method("GET"))
+        .and(path("/dl/a.txt"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(b"new".to_vec())
+                .set_delay(std::time::Duration::from_millis(1500)),
+        )
+        .mount(&o2.server)
+        .await;
+    let m = a_local_mirror(&o2).await;
+    let mut cmd = o2.cmd();
+    cmd.args(["download-dir", "/Fotos", "-o", "out", "--update", "--json"])
+        .timeout(std::time::Duration::from_secs(30));
+    let run = std::thread::spawn(move || cmd.output().unwrap());
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    std::fs::write(m.join("a.txt"), b"mine now").unwrap();
+    let out = run.join().unwrap();
+    let v = json_out(&out);
+    assert_eq!(std::fs::read(m.join("a.txt")).unwrap(), b"mine now", "{v}");
+    let a = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["rel"] == "Fotos/a.txt")
+        .unwrap();
+    assert_eq!(a["action"], "failed", "{v}");
+    assert!(
+        a["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("changed here meanwhile"),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn download_dir_delete_waits_for_uploads_not_listed_yet() {
+    let o2 = O2::start().await;
+    let m = a_local_mirror(&o2).await;
+    // A file the change log knows was just added, that no listing shows
+    // yet (and won't, in this test).
+    let ls = o2.cmd().args(["ls", "/Fotos"]).output().unwrap();
+    assert!(ls.status.success(), "{}", stderr(&ls));
+    let file = o2.cache_file("media-cache.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    state["pending"] = json!([[99, now]]);
+    std::fs::write(&file, state.to_string()).unwrap();
+    let out = o2
+        .cmd()
+        .args([
+            "download-dir",
+            "/Fotos",
+            "-o",
+            "out",
+            "--update",
+            "--delete",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v = json_out(&out);
+    assert_eq!(out.status.code(), Some(2), "{}\n{v}", stderr(&out));
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("still aren't listed"),
+        "{v}"
+    );
+    assert!(m.join("extra.txt").exists());
+}
+
+#[tokio::test]
+async fn download_dir_update_alone_keeps_the_replaced_copy() {
+    let o2 = O2::start().await;
+    let m = a_local_mirror(&o2).await;
+    let old = std::fs::read(m.join("a.txt")).unwrap();
+    let out = o2
+        .cmd()
+        .args(["download-dir", "/Fotos", "-o", "out", "--update", "--json"])
+        .output()
+        .unwrap();
+    let v = json_out(&out);
+    assert!(out.status.success(), "{}\n{v}", stderr(&out));
+    assert_eq!(std::fs::read(m.join("a.txt")).unwrap(), b"new");
+    // Nothing else is touched without --delete.
+    assert!(m.join("extra.txt").exists());
+    assert!(v["summary"].get("deleted").is_none(), "{v}");
+    let trash = std::path::PathBuf::from(v["summary"]["trash"].as_str().unwrap());
+    assert_eq!(std::fs::read(trash.join("a.txt")).unwrap(), old);
+}
+
+#[tokio::test]
+async fn download_dir_delete_mirrors_a_folder_named_here_with_emoji() {
+    let o2 = O2::start().await;
+    // Uploaded as "Viaje 🌍": O2 Cloud keeps it as "Viaje ".
+    o2.folders(&[(ROOT, "/", 0), (FOTOS, "Viaje ", ROOT)]).await;
+    let url = format!("{}/dl/a.txt", o2.server.uri());
+    o2.media(
+        json!([{"id": "10", "name": "a.txt", "folder": FOTOS, "size": 3,
+                     "modificationdate": 1_700_000_000_000u64, "url": url}]),
+    )
+    .await;
+    o2.changes().await;
+    let m = o2.local().join("out").join("Viaje 🌍");
+    std::fs::create_dir_all(&m).unwrap();
+    std::fs::write(m.join("a.txt"), b"abc").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(m.join("a.txt"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_000))
+        .unwrap();
+    std::fs::write(m.join("extra.txt"), b"x").unwrap();
+    let out = o2
+        .cmd()
+        .args([
+            "download-dir",
+            "/Viaje ",
+            "-o",
+            "out",
+            "--update",
+            "--delete",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v = json_out(&out);
+    assert!(out.status.success(), "{}\n{v}", stderr(&out));
+    assert_eq!(v["summary"]["deleted"], 1, "{v}");
+    assert!(!m.join("extra.txt").exists());
+    let trash = std::path::PathBuf::from(v["summary"]["trash"].as_str().unwrap());
+    assert!(trash.to_string_lossy().contains("Viaje 🌍"), "{v}");
+    assert_eq!(std::fs::read(trash.join("extra.txt")).unwrap(), b"x");
+}

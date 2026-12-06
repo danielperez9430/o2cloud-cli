@@ -42,6 +42,23 @@ All notable changes to o2cloud-cli will be documented in this file.
   and `--added-after`/`--added-before` (`2024`, `2024-06` or
   `2024-06-15`), `--in <folder>`, and `-s`, `-r`, `-l`, `--limit` as in
   `ls`. The text is now optional; results are sorted (folders by path).
+- The session's secrets are kept in the system's keychain (macOS
+  Keychain, Windows Credential Manager, the Secret Service on Linux),
+  with `auth.json` holding the rest; where there is none (a NAS, a
+  server, `O2CLOUD_KEYCHAIN=0`, a `--no-default-features` build), all in
+  `auth.json` as before. A 1.x session moves there by itself. `status`
+  says where it is (`stored` in `--json`).
+- `config.toml`: defaults for `jobs`, `bwlimit` and `on_conflict`, for
+  every run or a profile's. `--profile <name>` (or `O2CLOUD_PROFILE`)
+  uses another account, with its own session and cache.
+- `download-dir --update`: a local file of another size, or older than
+  the cloud's, is replaced by the cloud's copy (one newer here is kept,
+  `reason: "older"`; one with no date to tell, `"differs"`); the
+  replaced copy is kept in `.o2cloud-trash/<date>/`. With `--delete` as well, the local folder mirrors
+  the cloud's: what it has and the cloud doesn't is moved into
+  `.o2cloud-trash/<date>/` inside it (never deleted), with the same
+  safeguards as `upload-dir --delete`: two plans that must agree,
+  `--delete-max`, the half rule, and nothing if a download failed.
 - `o2cloud du [folder]`: what each folder holds (size, files, folders),
   biggest first, `-d` levels deep, and how many folders the account has
   of the 10,000 O2 Cloud allows, counting those in the trash.

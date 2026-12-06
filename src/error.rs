@@ -66,7 +66,7 @@ pub enum O2Error {
     SessionExpired,
 
     /// No stored session: never logged in, or logged out.
-    #[error("Not logged in: run `o2cloud login`")]
+    #[error("Not logged in: run `{}`", login_command())]
     NotLoggedIn,
 
     /// Something with that name is already there, and the CLI won't
@@ -244,6 +244,14 @@ impl O2Error {
             "status": status,
             "sapi_code": sapi_code,
         })
+    }
+}
+
+/// The command that logs in to this run's profile.
+pub fn login_command() -> String {
+    match crate::config::profile() {
+        Some(p) => format!("o2cloud --profile {} login", p),
+        None => "o2cloud login".into(),
     }
 }
 

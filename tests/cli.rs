@@ -779,6 +779,8 @@ async fn capabilities_say_whether_the_login_window_is_there() {
         .map(|f| f.as_str().unwrap())
         .collect();
     assert!(features.contains(&"login_session"));
+    assert!(features.contains(&"profiles") && features.contains(&"local_mirror"));
+    assert_eq!(features.contains(&"keychain"), cfg!(feature = "keychain"));
     for f in ["login_app", "login_web"] {
         assert_eq!(features.contains(&f), cfg!(feature = "login-window"), "{f}");
     }

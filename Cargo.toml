@@ -31,6 +31,8 @@ zip = "9"
 aho-corasick = "1"
 unicode-normalization = "0.1.24"
 clap_complete = "4"
+keyring = { version = "4.2", optional = true }
+toml = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -49,11 +51,15 @@ strip = true
 codegen-units = 1
 
 [features]
-default = ["login-window"]
+default = ["login-window", "keychain"]
 # The login window (`o2cloud login`). Without it (`--no-default-features`)
 # the binary needs no WebView or GTK, for a NAS or a server: log in with
 # a browser's cookies, or copy a session made elsewhere.
 login-window = ["dep:wry", "dep:gtk", "dep:winit"]
+# The session in the system's keychain (macOS Keychain, Windows
+# Credential Manager, the Secret Service on Linux), with auth.json as the
+# fallback where there is none. Without it, always auth.json.
+keychain = ["dep:keyring"]
 # The test switch (src/testing.rs) in a release build, to time it against
 # a mock account (examples/bench_server.rs). Never in a published build.
 bench = []
