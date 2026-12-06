@@ -170,7 +170,6 @@ pub async fn download_file(
         output_path.display()
     );
     if json {
-        let local = plain_path(output_path.canonicalize().unwrap_or(output_path));
         let name = name.unwrap_or_default();
         let folder = pieces[0]
             .folderid

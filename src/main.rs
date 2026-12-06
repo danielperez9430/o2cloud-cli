@@ -745,7 +745,7 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                 },
             };
             if json {
-                output::item(&account_item(&config, "logged_in"));
+                output::item(&account_item(&config, Some("logged_in")));
             } else if config.msisdn.is_empty() {
                 println!("Logged in");
             } else {
@@ -780,11 +780,10 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                     Err(e) => ("unknown", format!("unknown ({e})")),
                 };
                 if json {
-                    let mut item = account_item(&cfg, "");
-                    item.as_object_mut().map(|m| m.remove("action"));
+                    let mut item = account_item(&cfg, None);
                     item["session"] = state.into();
                     output::item(&item);
-                    output::summary(serde_json::json!({ "storage": storage }));
+                    output::summary(serde_json::json!({ "storage": storage.map(ops::space_json) }));
                     return Ok(());
                 }
                 println!("✓ Logged in");
@@ -937,8 +936,12 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                     if let Some(size) = gone {
                         // The zip kept for this directory.
                         output::item(&serde_json::json!({
+                            "kind": "file",
                             "action": "deleted",
-                            "local": std::path::absolute(&local_path).unwrap_or_default(),
+                            "local": std::path::absolute(&local_path)
+                                .unwrap_or_default()
+                                .display()
+                                .to_string(),
                             "size": size,
                         }));
                     }
@@ -987,10 +990,13 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             // past one that fails.
             let folders = client.get_all_folders(&auth).await?;
             let mut first_error = None;
-            let mut failed = 0;
+            let (mut deleted, mut failed) = (0, 0);
             for target in &targets {
                 match ops::delete_target(&client, &auth, target, recursive, yes, &folders).await {
-                    Ok(item) => output::item(&item),
+                    Ok(item) => {
+                        output::item(&item);
+                        deleted += 1;
+                    }
                     Err(e) => {
                         if matches!(e, O2Error::SessionExpired | O2Error::Cancelled) {
                             return Err(e);
@@ -998,15 +1004,17 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                         if targets.len() > 1 {
                             crate::warn!("  ⚠ {}: {}", target, redact::text(&e.to_string()));
                         }
+                        // What it is isn't known: it wasn't found, or failed.
                         output::item(&serde_json::json!({
-                            "action": "failed", "target": target, "error": e.item_json(),
+                            "kind": null, "action": "failed", "target": target,
+                            "error": e.item_json(),
                         }));
                         failed += 1;
                         first_error.get_or_insert(e);
                     }
                 }
                 output::summary(serde_json::json!({
-                    "deleted": output::items() - failed, "failed": failed,
+                    "deleted": deleted, "failed": failed,
                 }));
             }
             match first_error {
@@ -1278,6 +1286,13 @@ async fn main() {
         _ => output::Format::Human,
     };
     output::init(format, &command_name(&cli.command));
+    // Said in the header from the start, even if the run fails early.
+    match &cli.command {
+        Commands::UploadDir { dry_run, .. } | Commands::DownloadDir { dry_run, .. } => {
+            output::set_dry_run(*dry_run)
+        }
+        _ => {}
+    }
     // Commands that only look don't keep a log (unless --debug): they'd
     // push the logs of transfers out of the last ten.
     let only_looks = matches!(
@@ -1309,7 +1324,10 @@ async fn main() {
     tokio::spawn(async {
         cancelled().await;
         let e = O2Error::Cancelled;
-        output::end(Some(&e));
+        // The run already ended: it says how, and exits.
+        if !output::cancel() {
+            return;
+        }
         log::error(
             "run",
             &e.to_string(),
@@ -1328,6 +1346,7 @@ async fn main() {
             serde_json::json!({ "panic": info.to_string() }),
         );
         log::flush();
+        output::crash(&info.to_string());
         default_hook(info);
         if let Some(path) = log::crash_report(info) {
             eprintln!(
@@ -1368,8 +1387,11 @@ async fn main() {
         serde_json::json!({ "exit_code": exit_code, "requests": api::requests_sent() }),
     );
     log::flush();
-    if result.is_ok() {
-        output::end(None);
+    // A cancel that came first ended the output: its exit code, 130.
+    if !output::end(result.as_ref().err()) {
+        loop {
+            std::thread::park();
+        }
     }
     if let Err(e) = result {
         // The run ID finds this run's log (`o2cloud debug-report`).
@@ -1379,7 +1401,6 @@ async fn main() {
         } else {
             eprintln!("Error: {message}");
         }
-        output::end(Some(&e));
         std::process::exit(e.exit_code());
     }
 }
@@ -1425,16 +1446,22 @@ fn capabilities() -> serde_json::Value {
 }
 
 /// The account logged in, as an item of the output for programs.
-fn account_item(cfg: &config::AuthConfig, action: &str) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "account",
-        "action": action,
+fn account_item(cfg: &config::AuthConfig, action: Option<&str>) -> serde_json::Value {
+    let mut item = serde_json::json!({ "kind": "account" });
+    if let Some(action) = action {
+        item["action"] = action.into();
+    }
+    let rest = serde_json::json!({
         "logged_in": true,
         "phone": (!cfg.msisdn.is_empty()).then(|| format!("+34{}", cfg.msisdn)),
         "since": ops::format_date_iso((cfg.logged_in_at > 0).then(|| cfg.logged_in_at * 1000)),
         "renews_silently": cfg.sapi_auth_header().is_some(),
         "login": if cfg.sapi_auth_header().is_some() { "app" } else { "web" },
-    })
+    });
+    if let (Some(item), serde_json::Value::Object(rest)) = (item.as_object_mut(), rest) {
+        item.extend(rest);
+    }
+    item
 }
 
 /// Ctrl-C, or SIGTERM where there is one.

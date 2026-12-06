@@ -140,6 +140,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_fix_item() {
+        let item = |e: serde_json::Value| upload::fix_item(e);
+        let v = item(serde_json::json!({ "path": "a.jpg", "problem": "extension", "fixed": true }));
+        assert_eq!(v["action"], "fixed");
+        assert!(Path::new(v["local"].as_str().unwrap()).is_absolute());
+        assert!(v.get("path").is_none() && v.get("fixed").is_none());
+        let v = item(serde_json::json!({ "path": "a.jpg", "fixed": false }));
+        assert_eq!(v["action"], "found");
+        let v =
+            item(serde_json::json!({ "path": "a.jpg", "fixed": false, "error": "b.jpg exists" }));
+        assert_eq!(v["action"], "failed");
+        assert_eq!(v["error"]["code"], "invalid");
+        assert!(v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("b.jpg exists"));
+    }
+
+    #[test]
+    fn test_changed_value() {
+        let v = changed_value(
+            "file",
+            "moved",
+            &[5],
+            "a.jpg",
+            "/B/a.jpg",
+            Some(2),
+            "/A/a.jpg",
+            "a.jpg",
+        );
+        assert_eq!(
+            v["from"],
+            serde_json::json!({ "path": "/A/a.jpg", "name": "a.jpg" })
+        );
+        assert_eq!(
+            (v["action"].as_str(), v["path"].as_str()),
+            (Some("moved"), Some("/B/a.jpg"))
+        );
+        assert!(v.get("reason").is_none());
+        let v = changed_value("folder", "skipped", &[5], "A", "/A", Some(1), "/A", "A");
+        assert_eq!(v["reason"], "same");
+        assert!(v.get("from").is_none());
+    }
+
+    #[test]
     fn test_upload_item() {
         let root = std::env::temp_dir();
         // A file in parts, from upload-dir: `ids`, `rel`, `path`, absolute
@@ -158,6 +203,12 @@ mod tests {
         for gone in ["parts", "id", "skipped", "dry_run", "empty"] {
             assert!(v.get(gone).is_none(), "{gone}");
         }
+        // The common fields first, in the schema's order.
+        let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            keys[..9],
+            ["kind", "action", "ids", "name", "path", "folderid", "local", "rel", "size"]
+        );
         // Skips say why; a dry run's words are a real run's.
         for (was, action, reason) in [
             ("skipped", "skipped", Some("same")),

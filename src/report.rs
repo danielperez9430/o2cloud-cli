@@ -109,6 +109,7 @@ pub fn debug_report(
     }
     zip.finish().map_err(zip_err)?;
     crate::output::item(&serde_json::json!({
+        "kind": "file",
         "action": "created",
         "local": std::path::absolute(&path).unwrap_or(path.clone()).display().to_string(),
         "size": std::fs::metadata(&path).map(|m| m.len()).ok(),

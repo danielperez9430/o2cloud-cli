@@ -199,6 +199,18 @@ pub async fn make_folder(
     Ok(())
 }
 
+/// The storage space for the output for programs: what is in the trash
+/// as `trash` (O2 Cloud's `softdeleted`).
+pub fn space_json(space: crate::api::StorageSpace) -> serde_json::Value {
+    serde_json::json!({
+        "quota": space.quota,
+        "used": space.used,
+        "free": space.free,
+        "trash": space.softdeleted,
+        "nolimit": space.nolimit,
+    })
+}
+
 /// Print the storage quota and usage.
 pub async fn show_quota(client: &O2Client, auth: &AuthConfig, json: bool) -> Result<(), O2Error> {
     // The limits are extra: quota works without them.
@@ -206,10 +218,7 @@ pub async fn show_quota(client: &O2Client, auth: &AuthConfig, json: bool) -> Res
     let space = space?;
     let limits = limits.unwrap_or_default();
     if json {
-        let mut v = serde_json::json!(space);
-        if let Some(trash) = v.as_object_mut().and_then(|m| m.remove("softdeleted")) {
-            v["trash"] = trash;
-        }
+        let mut v = space_json(space);
         v["limits"] = serde_json::json!(limits);
         crate::output::summary(v);
         return Ok(());

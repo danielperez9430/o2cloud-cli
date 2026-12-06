@@ -37,7 +37,7 @@ La 1.x escribía lo que tenía cada comando: `ls --json` un objeto con `folders`
 - `error`: solo si falla, al final.
 - `dry_run`: en los comandos con `--dry-run`.
 
-Los elementos se escriben según llegan: `ls -a --json` con 300.000 archivos tarda 0,4 s y usa 124 MB, donde la 1.9 tardaba 0,7 s y usaba 458 MB. Una ejecución que se mata deja los elementos hechos hasta entonces (al objeto le falta entonces su final).
+Los elementos se escriben según llegan: `ls -a --json` con 300.000 archivos tarda 0,4 s y usa 124 MB, donde la 1.9 tardaba 0,7 s y usaba 458 MB. Una ejecución que se cancela o falla por un error interno cierra igualmente el objeto, con su error; para seguir una ejecución larga según avanza, lee `--format jsonl`, cuyas líneas se escriben una a una.
 
 ```sh
 # 1.x                                  # 2.0

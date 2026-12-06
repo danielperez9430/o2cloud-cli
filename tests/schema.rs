@@ -372,6 +372,8 @@ async fn upload_dir_items_say_where_and_why() {
     for dry_run in [false, true] {
         let o2 = O2::start().await;
         a_folder_half_there(&o2).await;
+        // An empty image isn't sent: skipped, with its reason.
+        write(&o2.local().join("pics"), "c.jpg", b"");
         let mut args = vec!["upload-dir", "pics", "-f", "/Fotos", "--json"];
         if dry_run {
             args.push("--dry-run");
@@ -398,6 +400,16 @@ async fn upload_dir_items_say_where_and_why() {
         // A dry run doesn't look up what it leaves alone.
         let ids = if dry_run { json!([]) } else { json!([20]) };
         assert_eq!(b["ids"], ids, "dry run {dry_run}: {b}");
+        let c = items[2];
+        assert_eq!(
+            (
+                c["rel"].as_str(),
+                c["action"].as_str(),
+                c["reason"].as_str()
+            ),
+            (Some("c.jpg"), Some("skipped"), Some("empty")),
+            "dry run {dry_run}: {c}"
+        );
         for i in &items {
             assert!(
                 i.get("id").is_none() && i.get("parts").is_none() && i.get("skipped").is_none()
@@ -405,10 +417,54 @@ async fn upload_dir_items_say_where_and_why() {
         }
         let s = &v["summary"];
         assert_eq!(
-            (s["uploaded"].as_u64(), s["skipped"].as_u64()),
-            (Some(1), Some(1))
+            (
+                s["files"].as_u64(),
+                s["uploaded"].as_u64(),
+                s["skipped"].as_u64()
+            ),
+            (Some(3), Some(1), Some(2)),
+            "dry run {dry_run}: {s}"
         );
     }
+}
+
+#[tokio::test]
+async fn mkdir_says_each_folder_of_the_path() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .and(query_param("action", "save"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 7})))
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args(["mkdir", "-p", "/Fotos/Nueva", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    let said: Vec<_> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["action"].as_str().unwrap(),
+                i["path"].as_str().unwrap(),
+                i["ids"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("exists", "/Fotos", json!([FOTOS])),
+            ("created", "/Fotos/Nueva", json!([7]))
+        ]
+    );
+    assert_eq!(v["summary"]["created"], 1);
 }
 
 #[tokio::test]
@@ -482,4 +538,240 @@ async fn download_dir_items_say_where_and_why() {
         ),
         (Some(1), Some(1))
     );
+}
+
+#[tokio::test]
+async fn rm_that_fails_at_a_terminal_says_so() {
+    // Human text: no summary arithmetic on items it doesn't count.
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([])).await;
+    o2.changes().await;
+    let out = o2
+        .cmd()
+        .args(["rm", "/Fotos/missing.jpg"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("panicked"), "{}", stderr(&out));
+    assert!(out.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn start_comes_first_with_its_totals_even_after_a_retry() {
+    let o2 = O2::start().await;
+    a_folder_half_there(&o2).await;
+    // The folder list's first answer is lost: retried before the run
+    // knows its totals.
+    let proxy = dropping(&o2, "action=get", 1);
+    let out = o2
+        .cmd()
+        .env("O2CLOUD_TEST_SERVER", proxy)
+        .args([
+            "upload-dir",
+            "pics",
+            "-f",
+            "/Fotos",
+            "--dry-run",
+            "--format",
+            "jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let ev = events(&out);
+    let names: Vec<&str> = ev.iter().map(|e| e["event"].as_str().unwrap()).collect();
+    assert_eq!(names[0], "start", "{names:?}");
+    assert!(names.contains(&"retry"), "{names:?}");
+    assert_eq!(ev[0]["files"], 2);
+    assert_eq!(ev[0]["dry_run"], true);
+    assert_eq!(names.last(), Some(&"end"));
+}
+
+#[test]
+fn a_dry_run_that_fails_early_says_it_was_one() {
+    let out = bare_cmd()
+        .args(["upload-dir", "/no/such/dir", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let v = json_out(&out);
+    assert_eq!(v["dry_run"], true, "{v}");
+    assert!(v["error"].is_object());
+}
+
+#[tokio::test]
+async fn progress_names_a_file_as_its_item_does() {
+    let o2 = O2::start().await;
+    o2.folders(&[(ROOT, "/", 0), (FOTOS, "Fotos", ROOT), (3, "pics", FOTOS)])
+        .await;
+    o2.media(json!([])).await;
+    o2.changes().await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/upload"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "555"})))
+        .mount(&o2.server)
+        .await;
+    let dir = o2.local().join("pics");
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, "big.bin", &vec![7u8; 400_000]);
+    for (args, key) in [
+        (vec!["upload-dir", "pics", "-f", "/Fotos"], "rel"),
+        (vec!["upload", "pics/big.bin", "-f", "Fotos"], "local"),
+    ] {
+        let out = o2
+            .cmd()
+            .args(&args)
+            .args(["--bwlimit", "500K", "--format", "jsonl"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let ev = events(&out);
+        let item = ev.iter().find(|e| e["event"] == "item").unwrap();
+        let progress: Vec<&Value> = ev.iter().filter(|e| e["event"] == "progress").collect();
+        assert!(!progress.is_empty(), "{args:?}");
+        for p in progress {
+            assert_eq!(p[key], item[key], "{args:?}: {p}");
+            assert!(p.get(if key == "rel" { "local" } else { "rel" }).is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_delete_would_trash_has_its_cloud_path() {
+    let o2 = O2::start().await;
+    o2.folders(&[(ROOT, "/", 0), (FOTOS, "Fotos", ROOT), (3, "pics", FOTOS)])
+        .await;
+    o2.media(json!([
+        {"id": "20", "name": "b.txt", "folder": 3, "size": 2, "date": 1u64},
+        {"id": "21", "name": "old.txt", "folder": 3, "size": 5, "date": 1u64}
+    ]))
+    .await;
+    o2.changes().await;
+    let dir = o2.local().join("pics");
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, "b.txt", b"bb");
+    let out = o2
+        .cmd()
+        .args([
+            "upload-dir",
+            "pics",
+            "-f",
+            "/Fotos",
+            "--update",
+            "--delete",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    let gone = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["action"] == "deleted")
+        .unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(gone["path"], "/Fotos/pics/old.txt");
+    assert_eq!(gone["name"], "old.txt");
+    assert_eq!(gone["ids"], json!([21]));
+    assert_eq!(v["summary"]["deleted"], 1);
+}
+
+#[tokio::test]
+async fn renaming_a_file_to_its_name_sends_nothing() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([{"id": "10", "name": "a.jpg", "folder": FOTOS, "size": 3, "date": 1u64}]))
+        .await;
+    o2.changes().await;
+    Mock::given(method("POST"))
+        .and(query_param("action", "save-metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args(["rename", "/Fotos/a.jpg", "a.jpg", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let item = &json_out(&out)["items"][0];
+    assert_eq!(
+        (item["action"].as_str(), item["reason"].as_str()),
+        (Some("skipped"), Some("same"))
+    );
+    assert_eq!(item["path"], "/Fotos/a.jpg");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cancel_exits_even_when_stdout_is_not_read() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    let media: Vec<Value> = (0..20_000)
+        .map(|i| json!({"id": format!("{}", 1000 + i), "name": format!("f{i}.jpg"), "folder": FOTOS, "size": 1, "date": 1u64}))
+        .collect();
+    o2.media(Value::Array(media)).await;
+    o2.changes().await;
+    // A program that stops reading: stdout fills, and the run blocks on it.
+    let mut child = o2.spawn(&["ls", "-a", "--format", "jsonl"]);
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "it ended before the pipe filled"
+    );
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let code = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status.code();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "SIGTERM didn't end it"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!(code, Some(130));
+}
+
+#[tokio::test]
+async fn a_file_beyond_the_limits_is_one_of_the_files() {
+    let o2 = O2::start().await;
+    a_folder_half_there(&o2).await;
+    // Nothing but an emoji before its extension: O2 Cloud would leave it
+    // with no name.
+    write(&o2.local().join("pics"), "😀.txt", b"x");
+    let out = o2
+        .cmd()
+        .args(["upload-dir", "pics", "-f", "/Fotos", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    let v = json_out(&out);
+    let s = &v["summary"];
+    assert_eq!(
+        (
+            s["files"].as_u64(),
+            s["failed"].as_u64(),
+            s["beyond_limits"].as_u64()
+        ),
+        (Some(3), Some(1), Some(1)),
+        "{v}"
+    );
+    let bad = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["action"] == "failed")
+        .unwrap();
+    assert_eq!(bad["rel"], "😀.txt");
+    assert_eq!(bad["error"]["code"], "invalid");
+    assert_eq!(v["items"].as_array().unwrap().len(), 3);
 }

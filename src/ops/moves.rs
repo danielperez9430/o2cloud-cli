@@ -140,6 +140,22 @@ pub(super) fn changed_item(
     from_path: &str,
     from_name: &str,
 ) {
+    crate::output::item(&changed_value(
+        kind, action, ids, name, path, folderid, from_path, from_name,
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn changed_value(
+    kind: &str,
+    action: &str,
+    ids: &[u64],
+    name: &str,
+    path: &str,
+    folderid: Option<u64>,
+    from_path: &str,
+    from_name: &str,
+) -> serde_json::Value {
     let mut item = serde_json::json!({
         "kind": kind, "action": action, "ids": ids, "name": name,
         "path": path, "folderid": folderid,
@@ -149,7 +165,7 @@ pub(super) fn changed_item(
     } else {
         item["from"] = serde_json::json!({ "path": from_path, "name": from_name });
     }
-    crate::output::item(&item);
+    item
 }
 
 /// Move folder `folder_id` (and everything in it) into `destination`.
@@ -262,6 +278,22 @@ pub async fn rename_item(
                 )));
             }
             let ids: Vec<u64> = parts.iter().map(|p| p.id).collect();
+            if name == new_name {
+                let from = file_path(parts[0], &folders, &folder_name);
+                let from = from.strip_suffix(".001").unwrap_or(&from).to_string();
+                crate::info!("{} is already called '{}'", from, new_name);
+                changed_item(
+                    "file",
+                    "skipped",
+                    &ids,
+                    new_name,
+                    &from,
+                    parts[0].folderid,
+                    &from,
+                    &name,
+                );
+                return Ok(());
+            }
             let there = files_in(client, auth, parts[0].folderid, &media, complete).await?;
             if name_taken(&there, new_name, &ids) {
                 return Err(O2Error::Conflict(format!(
@@ -323,6 +355,26 @@ pub async fn rename_item(
             current_name, new_name
         )));
     }
+    let folder = from
+        .rsplit_once('/')
+        .map(|(f, _)| f)
+        .filter(|f| !f.is_empty());
+    let to = join_path(folder.unwrap_or("/"), new_name);
+    // Already so named: nothing to send (as for a folder).
+    if current_name == new_name {
+        crate::info!("{} is already called '{}'", from, new_name);
+        changed_item(
+            "file",
+            "skipped",
+            &[item.id],
+            new_name,
+            &to,
+            item.folderid,
+            &from,
+            current_name,
+        );
+        return Ok(());
+    }
     if files_in(client, auth, item.folderid, &media, complete)
         .await?
         .iter()
@@ -343,11 +395,6 @@ pub async fn rename_item(
         )
         .await?;
     crate::info!("✓ Renamed {} → {}", from, new_name);
-    let folder = from
-        .rsplit_once('/')
-        .map(|(f, _)| f)
-        .filter(|f| !f.is_empty());
-    let to = join_path(folder.unwrap_or("/"), new_name);
     changed_item(
         "file",
         "renamed",

@@ -2696,7 +2696,7 @@ pub fn fix_jpeg(paths: &[PathBuf], apply: bool, json: bool) -> Result<(), O2Erro
 /// A `fix` entry (`path` local, `fixed`, `error` said) as an item of the
 /// output for programs: `local` absolute, `action` (`fixed`, `found`,
 /// `failed`), the error as an object.
-fn fix_item(mut e: serde_json::Value) -> serde_json::Value {
+pub(super) fn fix_item(mut e: serde_json::Value) -> serde_json::Value {
     let Some(map) = e.as_object_mut() else {
         return e;
     };
@@ -2921,11 +2921,8 @@ pub async fn upload_file(
         let policy = match opts.on_conflict {
             OnConflict::Ask => match ask_conflict(&name, size, local_ms, *cloud_size, cloud_ms) {
                 Answer::Once(p) | Answer::All(p) => p,
-                Answer::Quit => {
-                    return Err(O2Error::Invalid(
-                        "stopped at your request; nothing was uploaded".into(),
-                    ))
-                }
+                // Like declining any other confirmation: cancelled.
+                Answer::Quit => return Err(O2Error::Cancelled),
             },
             policy => policy,
         };
@@ -2986,7 +2983,9 @@ pub async fn upload_file(
     }
 
     let bar = crate::ui::start("Uploading", 1, size);
-    let key = serde_json::json!({ "name": local_name });
+    // Where the file is here, absolute: its item's `local`.
+    let abs = std::path::absolute(local_path).unwrap_or(local_path.to_path_buf());
+    let key = serde_json::json!({ "local": super::plain_path(abs).display().to_string() });
     let (uploaded, replaced, sha256) = crate::events::track(key, size, async {
         let mut replaced = None;
         let uploaded = if let Decision::Changed { old } = decision {
@@ -3174,16 +3173,30 @@ pub(super) fn upload_item(
         map.insert("reason".into(), reason.into());
     }
     if let Some(Value::String(message)) = map.get("error").cloned() {
-        let err = if action == "conflict" {
-            O2Error::Conflict(message)
+        let error = if action == "conflict" {
+            O2Error::Conflict(message).item_json()
         } else {
-            O2Error::api(message)
+            // A message only, kept as it is.
+            serde_json::json!({
+                "code": "api_error", "message": message, "retryable": false,
+                "status": null, "sapi_code": null,
+            })
         };
-        map.insert("error".into(), err.item_json());
+        map.insert("error".into(), error);
     }
     if !action.is_empty() {
         map.insert("action".into(), action.into());
     }
     map.insert("kind".into(), "file".into());
-    e
+    // The common fields first, in the order of docs/SCHEMA.md, then the rest.
+    let mut ordered = serde_json::Map::new();
+    for key in [
+        "kind", "action", "reason", "ids", "name", "path", "folderid", "local", "rel", "size",
+    ] {
+        if let Some(v) = map.shift_remove(key) {
+            ordered.insert(key.into(), v);
+        }
+    }
+    ordered.append(map);
+    Value::Object(ordered)
 }

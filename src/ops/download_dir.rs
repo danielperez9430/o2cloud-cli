@@ -108,8 +108,24 @@ pub async fn download_label(
     opts: &DownloadDirOptions,
 ) -> Result<(), O2Error> {
     let out_root = output.unwrap_or_else(|| PathBuf::from("."));
-    let (dirs, jobs) = plan_flat(media, name, &opts.extensions, cfg!(windows));
+    let (dirs, mut jobs) = plan_flat(media, name, &opts.extensions, cfg!(windows));
+    // For programs, each file's own path in the cloud (`/name` for one
+    // with no folder); messages keep `label/name`.
+    if crate::output::machine() {
+        let paths = super::labels::Paths::new(client, auth).await?;
+        with_cloud_paths(&mut jobs, |m| paths.of(m));
+    }
     run_jobs(client, auth, name, dirs, jobs, out_root, opts).await
+}
+
+/// Each job's path in the cloud, as `path_of` gives it (a file it doesn't
+/// know keeps `label/name`, said as `null` to programs).
+fn with_cloud_paths(jobs: &mut [Job<'_>], path_of: impl Fn(&MediaItem) -> Option<String>) {
+    for job in jobs {
+        if let Some(path) = path_of(job.pieces[0]) {
+            job.cloud = path;
+        }
+    }
 }
 
 /// The folder (`top`) and the files to download for a flat list of media
@@ -164,7 +180,6 @@ async fn run_jobs(
     opts: &DownloadDirOptions,
 ) -> Result<(), O2Error> {
     let total: u64 = jobs.iter().filter_map(|j| j.size).sum();
-    crate::output::set_dry_run(opts.dry_run);
     crate::output::start(Some(jobs.len() as u64), Some(total));
     crate::info!(
         "→ {} {} ({}) — {} files, {} folders, into {}",
@@ -386,7 +401,7 @@ async fn run_jobs(
     crate::events::emit(
         "summary",
         serde_json::json!({
-            "files": count, "downloaded": done, "resumed": 0, "skipped": skipped,
+            "files": count, "downloaded": done, "skipped": skipped,
             "failed": failed, "bytes": bytes,
         }),
     );
@@ -948,7 +963,11 @@ fn described(job: &Job<'_>, out_root: &Path, outcome: Option<&Outcome>) -> serde
         }
         Some(Outcome::NotStarted) | None => {
             entry["action"] = "failed".into();
-            entry["error"] = O2Error::api("not started: the run stopped").item_json();
+            // Left when the run stopped (the run's own error says why).
+            entry["error"] = serde_json::json!({
+                "code": "not_done", "message": "not started: the run stopped",
+                "retryable": true, "status": null, "sapi_code": null,
+            });
         }
     }
     entry
@@ -966,7 +985,8 @@ fn job_json(job: &Job<'_>, out_root: &Path) -> serde_json::Value {
         "kind": "file",
         "ids": ids,
         "name": job.cloud.rsplit('/').next(),
-        "path": job.cloud,
+        // `null` for a label's file not listed yet.
+        "path": Some(&job.cloud).filter(|p| p.starts_with('/')),
         "folderid": job.pieces[0].folderid,
         "local": super::plain_path(abs).display().to_string(),
         "rel": local.join("/"),
@@ -1083,6 +1103,30 @@ mod tests {
             .unwrap();
         assert_eq!(got, "hello");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn test_label_items_and_not_started() {
+        let (a, b) = (item(1, "a.jpg", 2, 3), item(2, "b.jpg", 2, 3));
+        let media = [a, b];
+        let (_, mut jobs) = plan_flat(&media, "Viaje", &[], false);
+        // `a.jpg` is in /Fotos; `b.jpg` isn't listed yet.
+        with_cloud_paths(&mut jobs, |m| {
+            (m.id == 1).then(|| "/Fotos/a.jpg".to_string())
+        });
+        let root = Path::new("/out");
+        let a = described(&jobs[0], root, Some(&Outcome::Skipped));
+        assert_eq!(a["path"], "/Fotos/a.jpg");
+        assert_eq!(a["name"], "a.jpg");
+        let b = described(&jobs[1], root, None);
+        assert!(b["path"].is_null(), "{b}");
+        assert_eq!(b["name"], "b.jpg");
+        // Never started: the run stopped first.
+        assert_eq!(
+            (b["action"].as_str(), b["error"]["code"].as_str()),
+            (Some("failed"), Some("not_done"))
+        );
+        assert_eq!(b["error"]["retryable"], true);
     }
 
     #[test]

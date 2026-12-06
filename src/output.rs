@@ -8,6 +8,7 @@
 //! In human format nothing here prints: commands print text themselves.
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde::Serialize;
@@ -35,6 +36,9 @@ struct State {
     items: usize,
     summary: Option<serde_json::Map<String, serde_json::Value>>,
     ended: bool,
+    /// `retry` and `waiting` events that came before `start`: written
+    /// right after it, so `start` (with its totals) is the first line.
+    pending: Vec<String>,
     /// stdout, buffered: `json` writes its items here and flushes at the
     /// end (a listing of 300k files would otherwise be 300k writes);
     /// `jsonl` flushes each line, for the program reading it as it comes.
@@ -49,8 +53,13 @@ static STATE: Mutex<State> = Mutex::new(State {
     items: 0,
     summary: None,
     ended: false,
+    pending: Vec::new(),
     out: None,
 });
+
+/// Who ends the run is decided once: the run finishing, a cancel or a
+/// crash. The others leave the output (and the exit code) to it.
+static CLAIMED: AtomicBool = AtomicBool::new(false);
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -116,6 +125,9 @@ fn open(s: &mut State, files: Option<u64>, bytes: Option<u64>) {
             head.insert("files".into(), files.into());
             head.insert("bytes".into(), bytes.into());
             s.write(&format!("{}\n", serde_json::Value::Object(head)), true);
+            for line in std::mem::take(&mut s.pending) {
+                s.write(&line, true);
+            }
         }
         Format::Json => {
             // `{…,"items":[`: the object stays open for the items.
@@ -163,11 +175,6 @@ pub fn item(item: &impl Serialize) {
     s.items += 1;
 }
 
-/// Items written so far.
-pub fn items() -> usize {
-    state().items
-}
-
 /// Fields of the summary, added to (or replacing) those set before.
 pub fn summary(fields: serde_json::Value) {
     if let serde_json::Value::Object(map) = fields {
@@ -184,26 +191,74 @@ pub fn event(name: &str, fields: serde_json::Value) {
     if s.format != Format::Jsonl || s.ended {
         return;
     }
-    open(&mut s, None, None);
     let mut record = serde_json::Map::new();
     record.insert("event".into(), name.into());
     if let serde_json::Value::Object(map) = fields {
         record.extend(map);
     }
-    s.write(&format!("{}\n", serde_json::Value::Object(record)), true);
-}
-
-/// The end of the run, with its error if it failed: `end`, or the
-/// summary and error closing the object. Once; later calls do nothing.
-pub fn end(error: Option<&crate::error::O2Error>) {
-    let mut s = state();
-    if s.format == Format::Human || s.ended {
+    let line = format!("{}\n", serde_json::Value::Object(record));
+    // A request retried before the run knows its totals: after `start`.
+    if !s.opened && matches!(name, "retry" | "waiting") {
+        s.pending.push(line);
         return;
     }
     open(&mut s, None, None);
+    s.write(&line, true);
+}
+
+/// The end of the run, with its error if it failed: `end`, or the
+/// summary and error closing the object. Once: false if a cancel or a
+/// crash ended it first (and decides the exit code).
+pub fn end(error: Option<&crate::error::O2Error>) -> bool {
+    if CLAIMED.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    write_end(&mut state(), error.map(|e| e.to_json()["error"].clone()));
+    true
+}
+
+/// The run is cancelled (Ctrl-C, SIGTERM): its end, unless the run ended
+/// first (false). Written from another thread, given 2 s: a program
+/// that stopped reading stdout can't keep the process from exiting.
+pub fn cancel() -> bool {
+    if CLAIMED.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let error = crate::error::O2Error::Cancelled.to_json()["error"].clone();
+        write_end(&mut state(), Some(error));
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+    true
+}
+
+/// A crash (a panic): its end, if the output is free (the panic may
+/// have come while it was being written) and nothing ended it yet.
+pub fn crash(message: &str) {
+    if CLAIMED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut s = match STATE.try_lock() {
+        Ok(s) => s,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let error = serde_json::json!({
+        "code": "crash", "message": message, "retryable": false,
+        "status": null, "sapi_code": null, "exit_code": 101, "run": crate::log::run_json(),
+    });
+    write_end(&mut s, Some(error));
+}
+
+fn write_end(s: &mut State, error: Option<serde_json::Value>) {
+    if s.format == Format::Human || s.ended {
+        return;
+    }
+    open(s, None, None);
     s.ended = true;
     let summary = serde_json::Value::Object(s.summary.take().unwrap_or_default());
-    let error = error.map(|e| e.to_json()["error"].clone());
     match s.format {
         Format::Jsonl => {
             let mut event = serde_json::json!({ "event": "end", "summary": summary });

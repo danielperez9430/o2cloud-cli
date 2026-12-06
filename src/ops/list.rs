@@ -61,7 +61,9 @@ pub async fn list_folder(
 
     if media.is_empty() && folders.is_empty() {
         if opts.json {
-            crate::output::summary(serde_json::json!({ "folders": 0, "files": 0, "bytes": 0 }));
+            crate::output::summary(serde_json::json!({
+                "path": "/", "folders": 0, "files": 0, "bytes": 0, "total": 0,
+            }));
         } else {
             println!("(empty)");
         }
@@ -561,7 +563,6 @@ pub(super) fn print_flat_all(tree: &Tree, target: u64, opts: &ListOptions) {
             crate::output::item(&file_item(m, full_path(m)));
         }
         crate::output::summary(serde_json::json!({
-            "folders": 0,
             "files": files.len(),
             "bytes": files.iter().map(|m| m.size.unwrap_or(0)).sum::<u64>(),
             "total": total,
