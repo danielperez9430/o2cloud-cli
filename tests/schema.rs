@@ -273,6 +273,18 @@ async fn download_says_where_it_is_here_and_there() {
     assert!(std::path::Path::new(local).is_absolute(), "{local}");
     assert_eq!(std::fs::read(local).unwrap(), b"hey");
     assert_eq!(v["summary"]["bytes"], 3);
+    // Into a folder that is there: in it, under its name.
+    std::fs::create_dir_all(o2.local().join("into")).unwrap();
+    let out = o2
+        .cmd()
+        .args(["download", "/Fotos/a.txt", "-o", "into", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        std::fs::read(o2.local().join("into/a.txt")).unwrap(),
+        b"hey"
+    );
 }
 
 /// Ctrl-C or SIGTERM: the output ends, `cancelled`, exit 130.

@@ -136,7 +136,7 @@ $ o2cloud upload-dir ./vacaciones --folder 12345678
 | ⬆️ `upload <archivo>… [/carpeta]` | Sube archivos a una carpeta (un ID o una ruta como `/Fotos/2024`, que debe existir), `-j` a la vez |
 | 📁 `upload-dir <dir>` | Sube una carpeta con todo su contenido (`-j` archivos a la vez, `--ext jpg,mp4`, `--update`, `--update --delete` para hacer espejo, `--dry-run`) |
 | 🗜️ `upload-zip <dir>` | Comprime una carpeta y sube el `.zip` |
-| ⬇️ `download <archivo>` | Descarga un archivo (`-o` para elegir la ruta local) |
+| ⬇️ `download <archivo>` | Descarga un archivo (`-o` para la ruta local, o una carpeta donde guardarlo) |
 | 📥 `download-dir <carpeta>` | Descarga una carpeta, o `/` para la cuenta entera (`-o <dir>`, `-j`, `--ext`, `--label`, `--update`, `--update --delete` para hacer espejo, `--dry-run`) |
 | 🗑️ `rm <archivo o carpeta>…` | Mueve a la papelera (`-r` para carpetas, `-y` para no pedir confirmación) |
 | 🔗 `share <archivo o carpeta>` | Crea un enlace público y muestra su URL |

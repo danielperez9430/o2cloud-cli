@@ -136,7 +136,7 @@ $ o2cloud upload-dir ./holidays --folder 12345678
 | ⬆️ `upload <file>… [/folder]` | Upload files to a folder (an ID or a path like `/Photos/2024`, which must exist), `-j` at a time |
 | 📁 `upload-dir <dir>` | Upload a folder and everything in it (`-j` files at a time, `--ext jpg,mp4`, `--update`, `--update --delete` to mirror, `--dry-run`) |
 | 🗜️ `upload-zip <dir>` | Zip a folder and upload the `.zip` |
-| ⬇️ `download <file>` | Download a file (`-o` to choose the local path) |
+| ⬇️ `download <file>` | Download a file (`-o` for the local path, or a folder to save it in) |
 | 📥 `download-dir <folder>` | Download a folder, or `/` for the whole account (`-o <dir>`, `-j`, `--ext`, `--label`, `--update`, `--update --delete` to mirror, `--dry-run`) |
 | 🗑️ `rm <file or folder>…` | Move to the trash (`-r` for folders, `-y` to skip confirmation) |
 | 🔗 `share <file or folder>` | Create a public link and print its URL |
