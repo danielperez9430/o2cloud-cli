@@ -14,9 +14,13 @@ All notable changes to o2cloud-cli will be documented in this file.
   `find` take a third of the time and half the memory, and
   `upload-dir --update` a third less of both. The old cache is ignored,
   and the account listed once again.
-- Requests that only read are also tried again (up to 3 times) when the
-  connection fails or drops; a timeout isn't, nor a request that
-  changes something.
+- The cache no longer lists the whole account again when the command
+  after an upload comes more than 10 minutes later: it gives up on a
+  file only if the server still doesn't return it.
+- Requests that only read are also tried again when the connection
+  drops before the answer (up to 3 times) or can't be made (once); a
+  timeout isn't, nor a request that changes something. `quota` counts
+  as one that only reads, here and on a server error.
 
 ### Internal
 - Integration tests (`tests/`) run the binary against a mock O2 Cloud:

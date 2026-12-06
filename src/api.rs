@@ -242,9 +242,12 @@ const BUSY_RETRIES: u32 = 3;
 /// about a minute and a half answered 500, or 200 with `FOL-1000`). With
 /// the backoff, about 30 s in all.
 const READ_RETRIES: u32 = 5;
-/// Retries for a request that only reads whose connection failed or
-/// dropped (a Wi-Fi change, a reset): fewer, as a timeout is slow.
+/// Retries for a request that only reads whose connection dropped before
+/// the answer (a Wi-Fi change, a reset).
 const DROPPED_RETRIES: u32 = 3;
+/// Retries for one that couldn't connect at all: one, as being offline
+/// shouldn't take long to say.
+const CONNECT_RETRIES: u32 = 1;
 /// Longest `Retry-After` honoured, so a bad header can't stall the CLI.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
@@ -420,7 +423,7 @@ fn creates_something(req: &reqwest::Request) -> bool {
 fn only_reads(req: &reqwest::Request) -> bool {
     req.url()
         .query_pairs()
-        .any(|(k, v)| k == "action" && v == "get")
+        .any(|(k, v)| k == "action" && (v == "get" || v == "get-storage-space"))
 }
 
 /// Whether to try a request again after `status`: when busy (see
@@ -1061,7 +1064,16 @@ impl O2Client {
             };
             let resp = match attempt.send_traced().await {
                 Ok(resp) => resp,
-                Err(e) if reads && dropped < DROPPED_RETRIES && connection_dropped(&e) => {
+                Err(e)
+                    if reads
+                        && connection_dropped(&e)
+                        && dropped
+                            < if e.is_connect() {
+                                CONNECT_RETRIES
+                            } else {
+                                DROPPED_RETRIES
+                            } =>
+                {
                     let wait = backoff(dropped);
                     dropped += 1;
                     let fields = serde_json::json!({
@@ -1526,9 +1538,22 @@ impl O2Client {
         if !crate::cache::enabled() || account.is_empty() {
             return Ok(in_listing_order(self.list_media(None, auth).await?));
         }
-        if let Some(cache) = crate::cache::load(account) {
+        // The state as it is now (another run may have updated the cache),
+        // and once more if another run wrote a new list meanwhile.
+        let mut tries = 0;
+        while let Some(cache) = crate::cache::load_fresh(account) {
+            tries += 1;
             match self.update_cache(cache, auth).await {
-                Ok(media) => return Ok(media),
+                Ok(Some(media)) => return Ok(media),
+                Ok(None) if tries < 2 => continue,
+                Ok(None) => {
+                    crate::log::info(
+                        "cache",
+                        "list out of step; listing everything",
+                        serde_json::json!({}),
+                    );
+                    break;
+                }
                 Err(e) => {
                     if tracing() {
                         eprintln!("[trace] cache not updated ({e}); listing everything");
@@ -1538,6 +1563,7 @@ impl O2Client {
                         "not updated; listing everything",
                         serde_json::json!({ "error": e.to_string() }),
                     );
+                    break;
                 }
             }
         }
@@ -1624,12 +1650,14 @@ impl O2Client {
     }
 
     /// Apply the change log since `cache.cursor` to the cache, save it if
-    /// that changed anything, and return its files, in listing order.
+    /// that changed anything, and return its files, in listing order;
+    /// `None` if the list isn't the one that goes with `cache` (another
+    /// run saved one meanwhile).
     async fn update_cache(
         &self,
         mut cache: crate::cache::MediaCache,
         auth: &AuthConfig,
-    ) -> Result<Vec<MediaItem>, O2Error> {
+    ) -> Result<Option<Vec<MediaItem>>, O2Error> {
         let changes = self
             .changes_since(cache.cursor.saturating_sub(CHANGES_OVERLAP_MS), auth)
             .await?;
@@ -1642,11 +1670,6 @@ impl O2Client {
         let mut wanted: Vec<u64> = changes.changed.clone();
         let mut since: std::collections::HashMap<u64, u64> = Default::default();
         for &(id, first) in &cache.pending {
-            // Something the server never returns would stay out of the
-            // cache for good: list everything instead.
-            if now.saturating_sub(first) >= PENDING_FOR_SECS {
-                return Err(O2Error::Api(format!("file {id} still not returned")));
-            }
             wanted.push(id);
             since.insert(id, first);
         }
@@ -1672,9 +1695,7 @@ impl O2Client {
         }
         // The list, only now that the change log was read.
         let Some(mut media) = crate::cache::load_media(&cache) else {
-            return Err(O2Error::Api(
-                "the cached list doesn't match its state".into(),
-            ));
+            return Ok(None);
         };
         // Drop deleted files and the old version of changed ones; those
         // the server didn't return stay out until it does.
@@ -1692,14 +1713,24 @@ impl O2Client {
             .filter(|id| !fresh.contains_key(id))
             .map(|&id| (id, since.get(&id).copied().unwrap_or(now)))
             .collect();
+        // Something the server still doesn't return, long after, would
+        // stay out of the cache for good: list everything instead.
+        if let Some((id, _)) = pending
+            .iter()
+            .find(|(_, first)| now.saturating_sub(*first) >= PENDING_FOR_SECS)
+        {
+            return Err(O2Error::Api(format!("file {id} still not returned")));
+        }
         // Whether the list changed: a file in it gone, or back different.
         let mut list_changed = false;
+        let mut back = Vec::new();
         for id in &wanted {
             if let Some(item) = fresh.remove(id) {
                 list_changed |= removed.remove(id).as_ref() != Some(&item);
-                crate::cache::insert_sorted(&mut media, item);
+                back.push(item);
             }
         }
+        crate::cache::insert_sorted(&mut media, back);
         list_changed |= !removed.is_empty();
         // What this CLI uploaded stays listed as sent until the server
         // returns it (or gives up on it, and everything is listed again).
@@ -1710,12 +1741,15 @@ impl O2Client {
             .filter(|p| still.contains(&p.id))
             .cloned()
             .collect();
-        let state_changed = pending != cache.pending || provisional != cache.provisional;
+        // The log reported something (even if nothing came out
+        // different): the cursor moves on, so it isn't asked for again
+        // and again. Nothing at all: nothing written.
+        let reported = !changes.changed.is_empty() || !changes.deleted.is_empty();
+        let state_changed =
+            reported || pending != cache.pending || provisional != cache.provisional;
         cache.pending = pending;
         cache.provisional = provisional;
-        // Nothing changed: nothing written, and the change log is read
-        // from the same point next time.
-        if list_changed || state_changed {
+        if state_changed {
             cache.cursor = changes.requesttime;
         }
         if list_changed {
@@ -1748,7 +1782,7 @@ impl O2Client {
                 }
             );
         }
-        Ok(crate::cache::with_provisional(&cache, media))
+        Ok(Some(crate::cache::with_provisional(&cache, media)))
     }
 
     /// What changed in the account since `from` (Unix ms, server time):

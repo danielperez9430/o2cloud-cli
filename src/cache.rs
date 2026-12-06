@@ -171,29 +171,39 @@ const STATE: &str = "media-cache.json";
 const LIST: &str = "media-list.json";
 
 /// The state as this run last read or wrote it, so the checks a command
-/// makes (`pending_count`, `provisional_ids`…) read the file once.
-static MEMO: Mutex<Option<MediaCache>> = Mutex::new(None);
+/// makes (`pending_count`, `provisional_ids`…) read the file once:
+/// `None` not read yet, `Some(None)` read and nothing usable there.
+static MEMO: Mutex<Option<Option<MediaCache>>> = Mutex::new(None);
 
-fn memo() -> std::sync::MutexGuard<'static, Option<MediaCache>> {
+fn memo() -> std::sync::MutexGuard<'static, Option<Option<MediaCache>>> {
     MEMO.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn read_state() -> Option<MediaCache> {
     let json = std::fs::read(file(STATE)?).ok()?;
-    serde_json::from_slice(&json).ok()
+    serde_json::from_slice::<MediaCache>(&json)
+        .ok()
+        .filter(|c| c.version == VERSION)
 }
 
 /// The state of `account`'s cache, unless there is none, it is
 /// unreadable, from another version or account, or older than
-/// `MAX_AGE_SECS`.
+/// `MAX_AGE_SECS`. As this run last saw it.
 pub fn load(account: &str) -> Option<MediaCache> {
     let mut memo = memo();
-    if memo.as_ref().is_none_or(|c| c.account != account) {
-        *memo = read_state();
+    if memo.is_none() {
+        *memo = Some(read_state());
     }
-    let cache = memo.as_ref()?;
+    let cache = memo.as_ref()?.as_ref()?;
     let fresh = crate::config::now_unix().saturating_sub(cache.listed_at) < MAX_AGE_SECS;
-    (cache.version == VERSION && cache.account == account && fresh).then(|| cache.clone())
+    (cache.account == account && fresh).then(|| cache.clone())
+}
+
+/// `load`, from the file as it is now: before updating the cache, which
+/// another run may have done meanwhile.
+pub fn load_fresh(account: &str) -> Option<MediaCache> {
+    *memo() = None;
+    load(account)
 }
 
 /// The files of `cache`, in listing order, unless the list is missing,
@@ -229,7 +239,7 @@ pub fn save(cache: &mut MediaCache, media: &[MediaItem]) {
 /// Save `cache` (its list of files is unchanged).
 pub fn save_state(cache: &MediaCache) {
     if serde_json::to_vec(cache).is_ok_and(|json| write(STATE, &json)) {
-        *memo() = Some(cache.clone());
+        *memo() = Some(Some(cache.clone()));
     }
 }
 
@@ -263,8 +273,7 @@ pub fn note_uploaded(account: &str, items: &[CachedItem]) {
     }
     // From the file, not this run's copy: another run may have saved
     // since, and its changes are kept.
-    *memo() = None;
-    let Some(mut cache) = load(account) else {
+    let Some(mut cache) = load_fresh(account) else {
         return;
     };
     if note(&mut cache, items, crate::config::now_unix()) {
@@ -286,6 +295,8 @@ fn note(cache: &mut MediaCache, items: &[CachedItem], now: u64) -> bool {
             added = true;
         }
     }
+    // By ID, as `update_cache` keeps them.
+    cache.pending.sort_unstable();
     added
 }
 
@@ -304,13 +315,22 @@ pub fn sort(media: &mut [MediaItem]) {
     });
 }
 
-/// Insert `item` into `media` (in listing order) where it goes.
-pub fn insert_sorted(media: &mut Vec<MediaItem>, item: MediaItem) {
-    let at = {
-        let key = listing_key(&item);
-        media.partition_point(|m| listing_key(m) < key)
-    };
-    media.insert(at, item);
+/// Insert `items` into `media` (in listing order) where they go: each in
+/// its place when they are few, all at the end and sorted once when they
+/// are many (an insertion moves half the list).
+pub fn insert_sorted(media: &mut Vec<MediaItem>, items: Vec<MediaItem>) {
+    if items.len() > 64 {
+        media.extend(items);
+        sort(media);
+        return;
+    }
+    for item in items {
+        let at = {
+            let key = listing_key(&item);
+            media.partition_point(|m| listing_key(m) < key)
+        };
+        media.insert(at, item);
+    }
 }
 
 /// `media` (from the list) with the files this CLI uploaded that the
@@ -325,9 +345,13 @@ pub fn with_provisional(cache: &MediaCache, mut media: Vec<MediaItem>) -> Vec<Me
     for m in &media {
         pending.remove(&m.id);
     }
-    for p in cache.provisional.iter().filter(|p| pending.contains(&p.id)) {
-        insert_sorted(&mut media, MediaItem::from_cached(p));
-    }
+    let add = cache
+        .provisional
+        .iter()
+        .filter(|p| pending.contains(&p.id))
+        .map(MediaItem::from_cached)
+        .collect();
+    insert_sorted(&mut media, add);
     media
 }
 
@@ -444,16 +468,22 @@ pub fn recent_in(account: &str, folder_id: u64) -> Vec<(u64, CachedItem)> {
 /// Delete the cache, if there is one.
 pub fn clear() -> std::io::Result<()> {
     *memo() = None;
-    if let Some(p) = recent_path() {
-        let _ = std::fs::remove_file(p);
-    }
-    if let Some(p) = file(LIST) {
-        let _ = std::fs::remove_file(p);
-    }
-    match file(STATE) {
-        Some(path) if path.exists() => std::fs::remove_file(path),
+    let gone = |p: Option<PathBuf>| match p.map(std::fs::remove_file) {
+        Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
+    };
+    // What a run cut short left half-written.
+    if let Some(dir) = file(STATE).as_deref().and_then(std::path::Path::parent) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("media-") && name.ends_with(".tmp") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
+    let recent = gone(recent_path());
+    let list = gone(file(LIST));
+    gone(file(STATE)).and(list).and(recent)
 }
 
 #[cfg(test)]
@@ -532,11 +562,19 @@ mod tests {
         sort(&mut v);
         let ids: Vec<u64> = v.iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![1, 2, 9, 3]);
-        insert_sorted(&mut v, media(5, "A"));
-        insert_sorted(&mut v, media(8, "c"));
-        insert_sorted(&mut v, media(4, "B"));
+        let mut many = v.clone();
+        insert_sorted(&mut v, vec![media(5, "A"), media(8, "c"), media(4, "B")]);
         let ids: Vec<u64> = v.iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![5, 1, 2, 4, 9, 3, 8]);
+        // Many at once: the same order, sorted once.
+        let more: Vec<MediaItem> = (100..200).map(|i| media(i, &format!("n{i}"))).collect();
+        insert_sorted(&mut many, more.clone());
+        let mut one_by_one = v[..0].to_vec();
+        one_by_one.extend(many.iter().filter(|m| m.id < 100).cloned());
+        for m in more {
+            insert_sorted(&mut one_by_one, vec![m]);
+        }
+        assert_eq!(many, one_by_one);
     }
 
     #[test]
