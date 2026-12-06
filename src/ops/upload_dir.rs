@@ -40,28 +40,22 @@ pub async fn upload_dir(
     // The walk is synchronous filesystem work, so keep it off the runtime.
     let dir = local_dir.to_path_buf();
     let wanted = extensions.to_vec();
-    let (entries, skipped_entries, total_size, largest_file) = spawn_blocking_io(move || {
-        let mut entries: Vec<(PathBuf, bool)> = Vec::new(); // (path, is_dir)
-        let mut skipped_entries = 0u32;
-        walk_dir(&dir, &mut entries, &mut skipped_entries)?;
-        if !wanted.is_empty() {
-            keep_extensions(&mut entries, &dir, &wanted);
-        }
-        let sizes: Vec<u64> = entries
-            .iter()
-            .filter(|(_, is_dir)| !is_dir)
-            .filter_map(|(p, _)| std::fs::metadata(p).ok())
-            .map(|m| m.len())
-            .collect();
-        let largest_file = sizes.iter().copied().max().unwrap_or(0);
-        let total_size = if wanted.is_empty() {
-            dir_size(&dir)
-        } else {
-            sizes.iter().sum()
-        };
-        Ok((entries, skipped_entries, total_size, largest_file))
-    })
-    .await?;
+    let (entries, skipped_entries, total_size, largest_file, stats) =
+        spawn_blocking_io(move || {
+            let mut entries: Vec<(PathBuf, bool)> = Vec::new(); // (path, is_dir)
+            let mut skipped_entries = 0u32;
+            walk_dir(&dir, &mut entries, &mut skipped_entries)?;
+            if !wanted.is_empty() {
+                keep_extensions(&mut entries, &dir, &wanted);
+            }
+            // One stat per file, on the walk's list: the disk isn't walked
+            // again for the total (slow on a network share, #71).
+            let stats = local_stats(&entries);
+            let largest_file = stats.values().map(|s| s.0).max().unwrap_or(0);
+            let total_size = stats.values().map(|s| s.0).sum();
+            Ok((entries, skipped_entries, total_size, largest_file, stats))
+        })
+        .await?;
     let mut cloud_files: Vec<mirror::CloudFile> = Vec::new();
     let (existing, mdates) = if needs_listing(opts, largest_file) || mirror.is_some() {
         // Uploads of the last minute may not be listed yet: wait for
@@ -70,7 +64,23 @@ pub async fn upload_dir(
         if mirror.is_some() {
             // What is deleted is decided on the server's own listing, not
             // the local cache.
-            let fresh = client.get_all_media_uncached(auth).await?;
+            // The cloud folder mirrored (see below): the one named after
+            // the directory, or for a drive or share the target itself.
+            let mirror_target = match local_dir
+                .canonicalize()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            {
+                Some(name) => find_folder(&existing_folders, &name, root_parent),
+                None => Some(root_parent),
+            };
+            let fresh = match mirror_target {
+                Some(top) => {
+                    listing_for_mirror(client, auth, &existing_folders, top, &media).await?
+                }
+                // Not in the cloud yet: nothing there to delete.
+                None => Vec::new(),
+            };
             cloud_files = cloud_files_of(&fresh, &existing_folders);
         }
         if unsettled > 0 {
@@ -400,28 +410,60 @@ pub async fn upload_dir(
     };
     folder_map.insert(local_dir.to_path_buf(), top_id);
 
-    // Create folders first (breadth-first: parent must exist before child)
-    let mut dirs: Vec<_> = entries.iter().filter(|(_, is_dir)| *is_dir).collect();
-    dirs.sort_by_key(|(p, _)| p.as_os_str().len()); // shortest path first = parent first
-
-    for (dir_path, _) in &dirs {
-        if *dir_path == local_dir {
+    // Create folders first, a level at a time (each folder's parent is
+    // in the level before), the folders of one level `FOLDERS_AT_ONCE` at
+    // a time: a backup can have tens of thousands (discussion #76).
+    let mut levels: std::collections::BTreeMap<usize, Vec<&PathBuf>> = Default::default();
+    for (dir_path, is_dir) in &entries {
+        if *is_dir && dir_path != local_dir {
+            levels
+                .entry(dir_path.components().count())
+                .or_default()
+                .push(dir_path);
+        }
+    }
+    for (_, mut level) in levels {
+        level.sort();
+        if opts.dry_run {
+            for dir_path in level {
+                let parent_o2 = folder_map
+                    .get(dir_path.parent().unwrap())
+                    .copied()
+                    .unwrap_or(top_id);
+                let name = dir_path.file_name().unwrap().to_string_lossy().into_owned();
+                let folder_id = parent_o2.and_then(|p| {
+                    find_folder_entry(&existing_folders, &name, p, twins.contains(dir_path))
+                        .map(|f| f.id)
+                });
+                folder_map.insert(dir_path.clone(), folder_id);
+            }
             continue;
         }
-        let parent_local = dir_path.parent().unwrap();
-        let parent_o2 = folder_map.get(parent_local).copied().unwrap_or(top_id);
-        let name = dir_path.file_name().unwrap().to_string_lossy().into_owned();
-        let folder_id = if opts.dry_run {
-            parent_o2.and_then(|p| {
-                find_folder_entry(&existing_folders, &name, p, twins.contains(dir_path))
-                    .map(|f| f.id)
+        let folder_map_now = &folder_map;
+        let (existing_folders, twins) = (&existing_folders, &twins);
+        // The first error stops the level: those not started yet aren't
+        // sent (`None`), and the run ends with that error.
+        let mut made = futures_util::stream::iter(level)
+            .map(|dir_path| async move {
+                let parent_o2 = folder_map_now
+                    .get(dir_path.parent().unwrap())
+                    .copied()
+                    .unwrap_or(top_id);
+                let name = dir_path.file_name().unwrap().to_string_lossy().into_owned();
+                let parent = parent_o2.unwrap_or(root_parent);
+                let exact = twins.contains(dir_path);
+                let id = ensure_folder(client, auth, existing_folders, &name, parent, exact).await;
+                (dir_path.clone(), id)
             })
-        } else {
-            let parent = parent_o2.unwrap_or(root_parent);
-            let exact = twins.contains(dir_path);
-            Some(ensure_folder(client, auth, &existing_folders, &name, parent, exact).await?)
-        };
-        folder_map.insert(dir_path.clone(), folder_id);
+            .buffer_unordered(FOLDERS_AT_ONCE);
+        let mut ids = Vec::new();
+        while let Some((dir_path, id)) = made.next().await {
+            ids.push((dir_path, id?));
+        }
+        drop(made);
+        for (dir_path, id) in ids {
+            folder_map.insert(dir_path, Some(id));
+        }
     }
 
     // Upload files, `opts.jobs` at a time.
@@ -453,7 +495,8 @@ pub async fn upload_dir(
     if opts.on_conflict == OnConflict::Ask && opts.skip_existing && !opts.dry_run {
         let mut for_all: Option<OnConflict> = None;
         for (i, file_path, parent_o2) in &files {
-            let Ok(meta) = std::fs::metadata(file_path) else {
+            // As the scan found it, a moment ago.
+            let Some(&(len, modified)) = stats.get(*file_path) else {
                 continue;
             };
             let name = file_path
@@ -461,24 +504,17 @@ pub async fn upload_dir(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let name = existing.spelling(*parent_o2, &name, twins.contains(*file_path));
-            if is_empty_image(&name, meta.len()) {
+            if is_empty_image(&name, len) {
                 continue;
             }
-            let local_ms = meta.modified().ok().map(mtime_ms).unwrap_or(0);
+            let local_ms = modified.map(mtime_ms).unwrap_or(0);
             let none = HashSet::new();
             let siblings = file_path
                 .parent()
                 .and_then(|p| local_names.get(p))
                 .unwrap_or(&none);
             let decision = decide(
-                &name,
-                meta.len(),
-                local_ms,
-                *parent_o2,
-                existing,
-                mdates,
-                siblings,
-                opts,
+                &name, len, local_ms, *parent_o2, existing, mdates, siblings, opts,
             );
             let Decision::Differs { cloud, size, .. } = decision else {
                 continue;
@@ -488,7 +524,7 @@ pub async fn upload_dir(
                 None => {
                     let cloud_ms = cloud.first().and_then(|id| mdates.get(id).copied());
                     let local = local_path_in(local_dir, file_path);
-                    match ask_conflict(&local, meta.len(), local_ms, size, cloud_ms) {
+                    match ask_conflict(&local, len, local_ms, size, cloud_ms) {
                         Answer::Once(policy) => policy,
                         Answer::All(policy) => {
                             for_all = Some(policy);
@@ -1419,6 +1455,70 @@ pub(super) fn mirror_into_target(
     Ok(())
 }
 
+/// The files `--delete` plans on first, as the server lists them now (not
+/// the cache): only those in `top` and its subfolders, each folder listed by
+/// itself, when that takes fewer requests than listing the whole account
+/// (`cached`, the cache's listing, says how many files each folder has);
+/// the whole account otherwise. Always the whole account for the root:
+/// the phone app's photos have no folder and only that listing has them.
+pub(super) async fn listing_for_mirror(
+    client: &O2Client,
+    auth: &AuthConfig,
+    folders: &[crate::api::FolderEntry],
+    top: u64,
+    cached: &[crate::api::MediaItem],
+) -> Result<Vec<crate::api::MediaItem>, O2Error> {
+    use futures_util::StreamExt;
+    let ids = subtree_folders(folders, top);
+    if ids.is_empty() || folders.iter().any(|f| f.id == top && f.name == "/") {
+        return client.get_all_media_uncached(auth).await;
+    }
+    let pages = |n: usize| n.div_ceil(crate::api::MEDIA_PAGE_SIZE).max(1);
+    let mut per_folder: HashMap<u64, usize> = ids.iter().map(|id| (*id, 0)).collect();
+    for m in cached {
+        if let Some(n) = m.folderid.and_then(|f| per_folder.get_mut(&f)) {
+            *n += 1;
+        }
+    }
+    let by_folder: usize = per_folder.values().map(|n| pages(*n)).sum();
+    if by_folder >= pages(cached.len()) {
+        return client.get_all_media_uncached(auth).await;
+    }
+    let lists: Vec<Vec<crate::api::MediaItem>> = futures_util::stream::iter(ids)
+        .map(|id| client.get_folder_media(id, auth))
+        .buffered(FOLDERS_AT_ONCE)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    Ok(lists.into_iter().flatten().collect())
+}
+
+/// `top` and the folders inside it, at any depth (`top` first); none if
+/// `folders` doesn't have it.
+pub(super) fn subtree_folders(folders: &[crate::api::FolderEntry], top: u64) -> Vec<u64> {
+    if !folders.iter().any(|f| f.id == top) {
+        return Vec::new();
+    }
+    let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
+    for f in folders {
+        if f.id != f.parentid {
+            children.entry(f.parentid).or_default().push(f.id);
+        }
+    }
+    let (mut out, mut seen) = (vec![top], HashSet::from([top]));
+    let mut i = 0;
+    while i < out.len() {
+        for c in children.get(&out[i]).into_iter().flatten() {
+            if seen.insert(*c) {
+                out.push(*c);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// `mirror::plan` again, on the directory as it is now and the account
 /// as the server lists it now (no cache), with those listings.
 pub(super) async fn replan(
@@ -1443,6 +1543,9 @@ pub(super) async fn replan(
     })
     .await?;
     let folders = client.get_all_folders(auth).await?;
+    // The whole account, not only `top`'s folders as for the first plan:
+    // a folder's own listing can take longer to show a file added or
+    // moved, and this is the plan that deletes.
     let media = client.get_all_media_uncached(auth).await?;
     let files = cloud_files_of(&media, &folders);
     let plan =
@@ -1681,6 +1784,10 @@ pub(super) fn local_path_in(local_dir: &Path, file_path: &Path) -> String {
 
 /// Return the ID of the folder `name` inside `parent`, creating it if it
 /// doesn't exist yet.
+/// Folders `upload-dir` creates at the same time (siblings, or cousins:
+/// never one inside another being created).
+const FOLDERS_AT_ONCE: usize = 4;
+
 pub(super) async fn ensure_folder(
     client: &O2Client,
     auth: &AuthConfig,
@@ -1837,27 +1944,17 @@ pub(super) fn walk_dir(
     Ok(())
 }
 
-pub(super) fn dir_size(dir: &Path) -> u64 {
-    let mut total = 0u64;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let skip = path
-                .file_name()
-                .is_some_and(|n| is_skipped_name(&n.to_string_lossy()));
-            if skip {
-                continue;
-            }
-            match entry_kind(&entry) {
-                EntryKind::Dir => total += dir_size(&path),
-                EntryKind::File => {
-                    if let Ok(meta) = std::fs::metadata(&path) {
-                        total += meta.len();
-                    }
-                }
-                EntryKind::SymlinkedDir | EntryKind::BrokenLink => {}
-            }
-        }
-    }
-    total
+/// Each file's size and modification time, from the list `walk_dir`
+/// made; a file gone since is left out.
+pub(super) fn local_stats(
+    entries: &[(PathBuf, bool)],
+) -> HashMap<PathBuf, (u64, Option<std::time::SystemTime>)> {
+    entries
+        .iter()
+        .filter(|(_, is_dir)| !is_dir)
+        .filter_map(|(p, _)| {
+            let meta = std::fs::metadata(p).ok()?;
+            Some((p.clone(), (meta.len(), meta.modified().ok())))
+        })
+        .collect()
 }

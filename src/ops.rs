@@ -51,6 +51,46 @@ pub use manage::*;
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn test_cloud_key() {
+        use upload_zip::cloud_key;
+        assert_eq!(cloud_key("big.bin.001"), cloud_key("big.bin"));
+        assert_eq!(cloud_key("\"a.jpg\""), cloud_key("a.jpg"));
+        assert_eq!(cloud_key("a."), cloud_key("a"));
+        assert_eq!(cloud_key("cafe\u{301}.txt"), cloud_key("caf\u{e9}.txt"));
+        assert_eq!(cloud_key("viaje \u{1f4f7}.txt"), cloud_key("viaje .txt"));
+        assert_ne!(cloud_key("a.txt"), cloud_key("A.txt"));
+        assert_ne!(cloud_key("big.bin.01"), cloud_key("big.bin"));
+    }
+
+    #[test]
+    fn test_subtree_folders() {
+        let f = |id, parentid| crate::api::FolderEntry {
+            id,
+            name: if id == 1 {
+                "/".into()
+            } else {
+                format!("f{id}")
+            },
+            parentid,
+        };
+        // 5 and 6 are each other's parent: never reached from 2, no loop.
+        let folders = [
+            f(1, 0),
+            f(2, 1),
+            f(3, 2),
+            f(4, 3),
+            f(7, 2),
+            f(8, 1),
+            f(5, 6),
+            f(6, 5),
+        ];
+        assert_eq!(upload_dir::subtree_folders(&folders, 2), [2, 3, 7, 4]);
+        assert_eq!(upload_dir::subtree_folders(&folders, 5), [5, 6]);
+        assert_eq!(upload_dir::subtree_folders(&folders, 9), Vec::<u64>::new());
+        assert_eq!(upload_dir::subtree_folders(&folders, 1).len(), 6);
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_broken_links_are_skipped() {
@@ -1200,7 +1240,7 @@ mod tests {
             .collect();
         files.sort();
         assert_eq!(files, vec!["link.txt", "sub/f.txt"]);
-        assert_eq!(dir_size(&src), 7);
+        assert_eq!(local_stats(&entries).values().map(|s| s.0).sum::<u64>(), 7);
 
         let zip_path = tmp.join("out.zip");
         zipup::build_zip(&src, &zip_path).unwrap();
@@ -2733,7 +2773,7 @@ mod tests {
         walk_dir(&root, &mut entries, &mut skipped).unwrap();
         let found: Vec<&PathBuf> = entries.iter().filter(|(_, d)| !d).map(|(p, _)| p).collect();
         assert_eq!(found, [&file]);
-        assert_eq!(dir_size(&root), 15);
+        assert_eq!(local_stats(&entries).values().map(|s| s.0).sum::<u64>(), 15);
         assert!(local_path_in(&root, &file).ends_with(&format!("{}.txt", "f".repeat(60))));
         let meta = std::fs::metadata(found[0]).unwrap();
         assert_eq!(meta.len(), 15);

@@ -123,7 +123,7 @@ $ o2cloud upload-dir ./holidays --folder 12345678
 | 📂 `ls [folder]` | List a folder (`-t` tree, `-a` every file, `-l` dates, `-s` sort, `-n` filter, `--folder-only`, `--no-folder`) |
 | 🔍 `find [text]` | Search files and folders by name, type, size, date or folder (`-n`, `--type`, `--min-size`, `--after`, `--in`, `-s`, `--limit`) |
 | 📏 `du [folder]` | How much each folder holds, biggest first, and how many folders the account has of the 10,000 allowed (`-d` levels) |
-| ⬆️ `upload <file>… [/folder]` | Upload files to a folder (an ID or a path like `/Photos/2024`, which must exist) |
+| ⬆️ `upload <file>… [/folder]` | Upload files to a folder (an ID or a path like `/Photos/2024`, which must exist), `-j` at a time |
 | 📁 `upload-dir <dir>` | Upload a folder and everything in it (`-j` files at a time, `--ext jpg,mp4`, `--update`, `--update --delete` to mirror, `--dry-run`) |
 | 🗜️ `upload-zip <dir>` | Zip a folder and upload the `.zip` |
 | ⬇️ `download <file>` | Download a file (`-o` to choose the local path) |
@@ -314,7 +314,7 @@ o2cloud fix ./photos --apply    # rename them and repair the JPEGs, keeping thei
 - **Nothing is overwritten**: `download` never replaces a local file, and `mkdir`, `mv`, `cp` and `rename` refuse to make a second item with the same name in the same place.
 - **Running a transfer again carries on**: uploads skip what's already there, and downloads resume where they stopped.
 - **New uploads take up to a minute to show up** in listings. Their IDs work right away.
-- **Many photos go faster with `-j`**: O2 Cloud processes each photo before it answers (about a second each), so with `upload-dir` they go one after another unless you send several at once. In our test, 24 photos of about 9 MB took 38 s with `-j 1` and 8.5 s with `-j 8` (files O2 Cloud doesn't process went from 18 s to 5 s).
+- **Many photos go faster with `-j`**: O2 Cloud processes each photo before it answers (about a second each), so `upload` and `upload-dir` send 4 at a time (`-j 4`, up to 8; `-j 1` one after another). In our test, 24 photos of about 9 MB took 38 s with `-j 1` and 8.5 s with `-j 8` (files O2 Cloud doesn't process went from 18 s to 5 s).
 - **`--bwlimit 10M`** caps how fast a run uploads or downloads, as rsync's does (in bytes a second: `10M` is about 84 Mbit/s; with `-j`, the transfers share it).
 - **Not supported yet:** unsharing a file, and copying folders. Use the website for those.
 

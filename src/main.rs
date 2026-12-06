@@ -268,6 +268,12 @@ enum Commands {
 
         #[command(flatten)]
         upload: UploadFlags,
+
+        /// Files uploaded at the same time (one at a time when two would
+        /// have the same name in the cloud, or at a terminal when the
+        /// folder already has one of their names)
+        #[arg(short, long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=8))]
+        jobs: u16,
     },
 
     /// Upload a directory recursively
@@ -284,7 +290,7 @@ enum Commands {
         upload: UploadFlags,
 
         /// Files uploaded at the same time
-        #[arg(short, long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..=8))]
+        #[arg(short, long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=8))]
         jobs: u16,
 
         /// Only upload files with these extensions (comma-separated or
@@ -604,7 +610,7 @@ enum Commands {
         output: Option<String>,
 
         /// Files downloaded at the same time
-        #[arg(short, long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..=8))]
+        #[arg(short, long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=8))]
         jobs: u16,
 
         /// Only files with these extensions (comma-separated or repeated,
@@ -1117,6 +1123,7 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             mut paths,
             folder,
             upload,
+            jobs,
         } => {
             let destination = split_destination(&mut paths);
             if destination.is_some() && folder.is_some() {
@@ -1149,7 +1156,15 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                     )),
                     e => e,
                 })?;
-            ops::upload_files(&client, &auth, &files, folder, &upload.options(1), json).await?;
+            ops::upload_files(
+                &client,
+                &auth,
+                &files,
+                folder,
+                &upload.options(jobs.into()),
+                json,
+            )
+            .await?;
         }
 
         Commands::Find {

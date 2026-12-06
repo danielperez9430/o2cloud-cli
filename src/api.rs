@@ -254,7 +254,7 @@ fn sapi_error(raw: &str) -> Option<SapiError> {
 /// (Service Unavailable), waiting 1 s, 2 s and 4 s (plus jitter) unless
 /// the server sends `Retry-After`.
 /// Files per page of the media listing (the most SAPI returns).
-const MEDIA_PAGE_SIZE: usize = 1000;
+pub const MEDIA_PAGE_SIZE: usize = 1000;
 /// A `from` later than any server time: `changes_since` then reports
 /// nothing, only the server's current time.
 const FAR_FUTURE_MS: u64 = 1 << 52;

@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::StreamExt;
 
 // ------------------------------------------------------------------
 // Zip & Upload
@@ -103,45 +104,18 @@ pub async fn upload_files(
     } else {
         None
     };
-    for (n, file) in files.iter().enumerate() {
+    // What became of one file, into `entries` (and an item each): `mine`
+    // are the entries `upload_file` made for it.
+    let mut settle = |file: &PathBuf,
+                      mut mine: Vec<serde_json::Value>,
+                      result: Result<(), O2Error>,
+                      entries: &mut Vec<serde_json::Value>| {
         let before = entries.len();
-        match upload_file(
-            client,
-            auth,
-            file,
-            folder_id,
-            opts,
-            &mut entries,
-            listing.as_deref(),
-        )
-        .await
-        {
-            Ok(()) => {
-                emit_from(&entries, before);
-                // What went up, for the next files of this command.
-                if let (Some(listing), Some(entry)) = (listing.as_mut(), entries.last()) {
-                    let local_ms = std::fs::metadata(file)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .map(mtime_ms);
-                    let item = serde_json::json!({
-                        "id": entry["id"], "name": entry["name"], "folder": entry["folderid"],
-                        "size": entry["size"], "modificationdate": local_ms,
-                    });
-                    if let Ok(item) = serde_json::from_value::<crate::api::MediaItem>(item) {
-                        listing.push(item);
-                    }
-                }
-            }
+        match result {
+            Ok(()) => entries.append(&mut mine),
             Err(O2Error::SessionExpired) => {
-                // This one and the rest weren't uploaded.
-                let from = entries.len();
-                for rest in &files[n..] {
-                    entries.push(failed_entry(rest, &O2Error::SessionExpired));
-                }
-                emit_from(&entries, from);
+                entries.push(failed_entry(file, &O2Error::SessionExpired));
                 first_error = Some(O2Error::SessionExpired);
-                break;
             }
             Err(e) => {
                 let message = crate::redact::text(&e.to_string());
@@ -155,20 +129,129 @@ pub async fn upload_files(
                 }
                 // A conflict has its entry already (with its error, said
                 // here); a failure gets one.
-                if entries.len() == before {
-                    entries.push(failed_entry(file, &e));
-                } else if let Some(last) = entries.last_mut() {
+                if mine.is_empty() {
+                    mine.push(failed_entry(file, &e));
+                } else if let Some(last) = mine.last_mut() {
                     if last.get("error").is_none() {
                         last["error"] = e.item_json();
                     }
                 }
-                emit_from(&entries, before);
+                entries.append(&mut mine);
                 crate::log::warn(
                     "upload",
                     "file failed",
                     serde_json::json!({ "local": file.display().to_string(), "error": message }),
                 );
                 first_error.get_or_insert(e);
+            }
+        }
+        emit_from(entries, before);
+    };
+    // Several at a time (`-j`), unless two have one name in the cloud (the
+    // second must see the first).
+    // Names that would meet in the cloud: as O2 Cloud stores them, and a
+    // part (`big.bin.001`) as the file it's of (`big.bin` in parts).
+    let stored: Vec<String> = files
+        .iter()
+        .filter_map(|f| f.file_name().map(|n| cloud_key(&n.to_string_lossy())))
+        .collect();
+    let meet = stored
+        .iter()
+        .enumerate()
+        .any(|(i, n)| stored[..i].contains(n));
+    let mut at_once = files.len() > 1 && opts.jobs > 1 && !meet;
+    // At a terminal a conflict is asked about, one at a time: they go at
+    // once only if the folder has none of their names (by the cache's
+    // listing, which has the uploads of the last minutes too). One that
+    // shows up anyway is then reported, not asked about.
+    let mut no_asking = None;
+    if at_once && opts.on_conflict == OnConflict::Ask {
+        let there: HashSet<String> = match listing.as_deref() {
+            Some(all) => names_in(all, folder_id),
+            None => match client.get_all_media(auth).await {
+                Ok(all) => names_in(&all, folder_id),
+                Err(_) => stored.iter().cloned().collect(),
+            },
+        };
+        if stored.iter().any(|n| there.contains(n)) {
+            at_once = false;
+        } else {
+            no_asking = Some(UploadOptions {
+                on_conflict: OnConflict::Fail,
+                ..opts.clone()
+            });
+        }
+    }
+    let opts = no_asking.as_ref().unwrap_or(opts);
+    if at_once {
+        // One bar for them all; `upload_file` shows none with jobs > 1.
+        let _bar = crate::ui::start("Uploading", files.len() as u64, bytes);
+        // Once the session expires, those not started aren't tried.
+        let expired = std::sync::atomic::AtomicBool::new(false);
+        let (expired, listing) = (&expired, listing.as_deref());
+        let mut done = futures_util::stream::iter(files)
+            .map(|file| async move {
+                let mut mine = Vec::new();
+                if expired.load(std::sync::atomic::Ordering::Relaxed) {
+                    return (file, mine, Err(O2Error::SessionExpired));
+                }
+                let result =
+                    upload_file(client, auth, file, folder_id, opts, &mut mine, listing).await;
+                if matches!(result, Err(O2Error::SessionExpired)) {
+                    expired.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+                let moved = result.is_ok()
+                    && mine.last().is_some_and(|e| {
+                        matches!(e["action"].as_str(), Some("uploaded" | "updated"))
+                    });
+                crate::ui::file_done(size, moved);
+                (file, mine, result)
+            })
+            .buffer_unordered(opts.jobs);
+        while let Some((file, mine, result)) = done.next().await {
+            settle(file, mine, result, &mut entries);
+        }
+    } else {
+        // One at a time, each with its own bar.
+        let opts = &UploadOptions {
+            jobs: 1,
+            ..opts.clone()
+        };
+        for (n, file) in files.iter().enumerate() {
+            let mut mine = Vec::new();
+            let result = upload_file(
+                client,
+                auth,
+                file,
+                folder_id,
+                opts,
+                &mut mine,
+                listing.as_deref(),
+            )
+            .await;
+            // What went up, for the next files of this command.
+            if let (Ok(()), Some(listing), Some(entry)) = (&result, listing.as_mut(), mine.last()) {
+                let local_ms = std::fs::metadata(file)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .map(mtime_ms);
+                let item = serde_json::json!({
+                    "id": entry["id"], "name": entry["name"], "folder": entry["folderid"],
+                    "size": entry["size"], "modificationdate": local_ms,
+                });
+                if let Ok(item) = serde_json::from_value::<crate::api::MediaItem>(item) {
+                    listing.push(item);
+                }
+            }
+            let expired = matches!(result, Err(O2Error::SessionExpired));
+            settle(file, mine, result, &mut entries);
+            if expired {
+                // The rest weren't uploaded.
+                for rest in &files[n + 1..] {
+                    settle(rest, Vec::new(), Err(O2Error::SessionExpired), &mut entries);
+                }
+                break;
             }
         }
     }
@@ -211,4 +294,25 @@ pub(super) fn failed_entry(file: &Path, error: &O2Error) -> serde_json::Value {
         "action": "failed",
         "error": error.item_json(),
     })
+}
+
+/// The names (`match_key`, parts as their file) of the files in
+/// `folder` (`None`: the root) in `all`, and those of no folder, which
+/// `ls` shows in the root.
+fn names_in(all: &[crate::api::MediaItem], folder: Option<u64>) -> HashSet<String> {
+    all.iter()
+        .filter(|m| m.folderid.is_none() || m.folderid == folder)
+        .filter_map(|m| m.name.as_deref())
+        .map(cloud_key)
+        .collect()
+}
+
+/// What a file named `name` is called in the cloud, to tell two that
+/// would meet: as O2 Cloud stores it (`match_key`, without the quotes
+/// wrapping it or a final dot), and a part (`big.bin.001`) as the file
+/// it's of.
+pub(super) fn cloud_key(name: &str) -> String {
+    let name = crate::util::o2_renamed(name, false).unwrap_or_else(|| name.to_string());
+    let base = split_part_name(&name).map_or(name.as_str(), |(base, _)| base);
+    crate::util::match_key(base)
 }
