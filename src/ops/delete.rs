@@ -250,14 +250,22 @@ pub(super) async fn media_for_target(
         match resolve_target(Some(dir.to_string()), folders, &folder_name) {
             Ok(folder_id) => {
                 let media = client.get_folder_media(folder_id, auth).await?;
-                let has = |n: &str| media.iter().any(|m| m.name.as_deref() == Some(n));
+                // As `find_file` matches: the name as O2 Cloud keeps it.
+                let key = crate::util::match_key(name);
+                let has = |k: &str| {
+                    media.iter().any(|m| {
+                        m.name
+                            .as_deref()
+                            .is_some_and(|n| crate::util::match_key(n) == k)
+                    })
+                };
                 // The folder's listing shows a new upload only after
                 // 10–60 s, and the parts of a split file one by one, while
                 // `ls` already lists what this CLI uploaded (see
                 // `cache::note_uploaded`): if the file isn't there as such
                 // and uploads to this folder are still pending, the
                 // account's listing (brought up to date first) has it.
-                if has(name) {
+                if has(&key) {
                     Some(media)
                 } else if crate::cache::provisional_in(&auth.msisdn, folder_id) {
                     None
@@ -273,7 +281,8 @@ pub(super) async fn media_for_target(
                             .filter(|(_, r)| {
                                 r.name
                                     .as_deref()
-                                    .is_some_and(|n| n == name || part_number(name, n).is_some())
+                                    .map(crate::util::match_key)
+                                    .is_some_and(|n| n == key || part_number(&key, &n).is_some())
                                     && !media.iter().any(|m| m.id == r.id)
                             })
                             .collect();

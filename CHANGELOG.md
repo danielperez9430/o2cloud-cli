@@ -2,6 +2,24 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.0.1] — 2026-12-06
+
+### Fixed
+- `rm` (and `mv`, `rename`, `share`…) of a file uploaded moments ago
+  said "Not found" when a public link had been made or removed in the
+  account meanwhile: the change log listed the link, which the CLI didn't
+  know, so it listed everything again, and the server's listing doesn't
+  have a new upload for 10–60 s. Links are known now, and listing
+  everything again keeps the files just uploaded, as sent, until the
+  server returns them.
+- Such a file is also found when its name is typed with the accents
+  apart (as macOS may give it) or the other way round.
+- `upload-dir --update` with `on_conflict = "overwrite"` in config.toml
+  replaced a newer copy in the cloud with an older local one of another
+  size. With `--update`, `--on-conflict` doesn't apply, as its help says.
+- A command started while another renewed the session could fail with
+  "the keychain no longer has it": it reads the session again now.
+
 ## [2.0.0] — 2026-12-06
 
 ### Breaking (for programs reading the JSON; see MIGRATING.md)

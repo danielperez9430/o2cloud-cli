@@ -346,3 +346,96 @@ async fn a_cache_from_1_9_is_ignored_and_replaced() {
     let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(state["version"], 4);
 }
+
+/// The change log answers `data` for the next requests (over any mock
+/// of a lower `priority`: 1 is the highest).
+async fn changes_with(o2: &O2, data: Value, priority: u8) {
+    Mock::given(method("GET"))
+        .and(path("/sapi/profile/changes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "requesttime": now_ms(), "responsetime": now_ms(), "data": data
+        })))
+        .with_priority(priority)
+        .mount(&o2.server)
+        .await;
+}
+
+#[tokio::test]
+async fn a_new_upload_stays_listed_when_everything_is_listed_again() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    names(&o2);
+    // Uploaded by this CLI a moment ago; no listing has it yet.
+    let file = o2.cache_file("media-cache.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    state["pending"] = json!([[99, now_ms() / 1000]]);
+    state["provisional"] = json!([{"id": 99, "name": "new.jpg", "folderid": FOTOS, "size": 7,
+        "date": null, "creationdate": null, "modificationdate": null}]);
+    std::fs::write(&file, state.to_string()).unwrap();
+
+    // A share made meanwhile: the log has a link, which isn't a file.
+    changes_with(&o2, json!({"link": {"N": [5]}}), 2).await;
+    let listed = names(&o2);
+    assert!(listed.contains(&json!("new.jpg")), "{listed:?}");
+    assert_eq!(full_listings(&o2).await, 1, "no need to list everything");
+
+    // Something it doesn't know: everything listed again, and the upload
+    // still there and still waited for.
+    changes_with(&o2, json!({"ebook": {"N": [6]}}), 1).await;
+    let listed = names(&o2);
+    assert!(listed.contains(&json!("new.jpg")), "{listed:?}");
+    assert_eq!(full_listings(&o2).await, 2);
+    let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(state["pending"][0][0], 99, "{state}");
+}
+
+#[tokio::test]
+async fn rm_finds_a_new_upload_typed_with_its_accents_apart() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    // Uploaded by this CLI a moment ago as "café.txt"; no listing has it.
+    let recent = o2.cache_file("recent-uploads.json");
+    std::fs::create_dir_all(recent.parent().unwrap()).unwrap();
+    let item = json!({"id": 99, "name": "caf\u{e9}.txt", "folderid": FOTOS, "size": 3,
+        "date": null, "creationdate": null, "modificationdate": null});
+    let at = now_ms() / 1000;
+    // And "año.txt", kept with its accent apart.
+    let other = json!({"id": 98, "name": "an\u{303}o.txt", "folderid": FOTOS, "size": 3,
+        "date": null, "creationdate": null, "modificationdate": null});
+    std::fs::write(
+        &recent,
+        json!([{"account": "600000000", "at": at, "item": item},
+               {"account": "600000000", "at": at, "item": other}])
+        .to_string(),
+    )
+    .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/file"))
+        .and(query_param("action", "delete"))
+        .and(body_string_contains("99"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"success": "ok"})))
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    // Typed with the accent as a separate mark (as macOS may give it).
+    let out = o2
+        .cmd()
+        .args(["rm", "/Fotos/cafe\u{301}.txt", "-y"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/file"))
+        .and(query_param("action", "delete"))
+        .and(body_string_contains("98"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"success": "ok"})))
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args(["rm", "/Fotos/a\u{f1}o.txt", "-y"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+}

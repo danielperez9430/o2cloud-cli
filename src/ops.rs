@@ -2495,6 +2495,42 @@ mod tests {
         };
         assert_eq!(at("same.txt", 10), Decision::Unchanged);
         assert_eq!(at("sized.txt", 10), Decision::Changed { old: vec![31] });
+        // --update with on_conflict = "overwrite" (config.toml): an
+        // older local file of another size still doesn't replace it.
+        let overwrite = UploadOptions {
+            on_conflict: OnConflict::Overwrite,
+            ..opts(true)
+        };
+        assert_eq!(
+            decide(
+                "sized.txt",
+                10,
+                t - 5000,
+                Some(1),
+                &existing,
+                &mdates,
+                &none,
+                &overwrite
+            ),
+            Decision::Older { cloud: vec![31] }
+        );
+        let overwrite = UploadOptions {
+            update: false,
+            ..overwrite
+        };
+        assert_eq!(
+            decide(
+                "sized.txt",
+                10,
+                t - 5000,
+                Some(1),
+                &existing,
+                &mdates,
+                &none,
+                &overwrite
+            ),
+            Decision::Changed { old: vec![31] }
+        );
         // Without --update a newer file of the same size is left alone.
         assert_eq!(d("same.txt", 10, t + 3000, false), Decision::Unchanged);
         assert_eq!(
