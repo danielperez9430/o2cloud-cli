@@ -541,13 +541,13 @@ The session is stored in `auth.json`, and a cache of the account's file list (na
 
 | OS | Session | File list cache |
 |---|---|---|
-| macOS | `~/Library/Application Support/o2cli/auth.json` | `~/Library/Caches/o2cli/media-cache.json` |
-| Linux | `~/.config/o2cli/auth.json` | `~/.cache/o2cli/media-cache.json` |
-| Windows | `%APPDATA%\o2cli\auth.json` | `%LOCALAPPDATA%\o2cli\media-cache.json` |
+| macOS | `~/Library/Application Support/o2cli/auth.json` | `~/Library/Caches/o2cli/media-cache.json`, `media-list.json` |
+| Linux | `~/.config/o2cli/auth.json` | `~/.cache/o2cli/media-cache.json`, `media-list.json` |
+| Windows | `%APPDATA%\o2cli\auth.json` | `%LOCALAPPDATA%\o2cli\media-cache.json`, `media-list.json` |
 
-On macOS and Linux both files are readable only by your user (`0600`). `o2cloud logout` deletes them.
+On macOS and Linux these files are readable only by your user (`0600`). `o2cloud logout` deletes them.
 
-**Speed on large accounts:** listing every file takes one request per 1,000 files, so commands avoid it where they can. A file or folder given by ID or path (`/docs/a.txt`) is looked up on its own, and only a bare file name (`a.txt`), `ls`, `upload-dir` and `rm` of a folder list the whole account. `ls --folder-only` lists just the folder, without its subfolders' totals; in the root it leaves out the photos and videos the phone app uploaded, which have no folder (`ls --no-folder` lists those). Those keep the file list in the cache above and, after the first time, only ask the server what changed since (two requests in all for a `ls`), and write the cache only when something changed; the whole account is listed again once a week, or whenever the cache can't be brought up to date. Set `O2CLOUD_CACHE=0` to always list everything and not touch the cache. Requests that only read (listings, the change log) are tried again for about 30 s on a server error, since O2 Cloud has short outages, and up to 3 times when the connection fails or drops (a Wi-Fi change); a request that changes something isn't sent again, as it may have gone through. Set `O2CLOUD_TRACE=1` to see each request a command sends (method, path, status and time; never the session keys) and how many there were.
+**Speed on large accounts:** listing every file takes one request per 1,000 files, so commands avoid it where they can. A file or folder given by ID or path (`/docs/a.txt`) is looked up on its own, and only a bare file name (`a.txt`), `ls`, `upload-dir` and `rm` of a folder list the whole account. `ls --folder-only` lists just the folder, without its subfolders' totals; in the root it leaves out the photos and videos the phone app uploaded, which have no folder (`ls --no-folder` lists those). Those keep the file list in the cache above and, after the first time, only ask the server what changed since (two requests in all for a `ls`), and write the cache only when something changed; the whole account is listed again once a week, or whenever the cache can't be brought up to date. Set `O2CLOUD_CACHE=0` to always list everything and not touch the cache. Requests that only read (listings, the change log) are tried again for about 30 s on a server error, since O2 Cloud has short outages, up to 3 times when the connection drops before the answer (a Wi-Fi change), and once when it can't connect; a request that changes something isn't sent again, as it may have gone through. Set `O2CLOUD_TRACE=1` to see each request a command sends (method, path, status and time; never the session keys) and how many there were.
 
 </details>
 

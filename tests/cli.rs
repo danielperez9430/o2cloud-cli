@@ -121,31 +121,30 @@ async fn a_read_whose_connection_drops_is_tried_again() {
         })))
         .mount(&o2.server)
         .await;
+    let quota = |proxy: &str| {
+        o2.cmd()
+            .env("O2CLOUD_TEST_SERVER", proxy)
+            .env("O2CLOUD_TRACE", "1")
+            .args(["quota", "--json"])
+            .output()
+            .unwrap()
+    };
+    let dropped = |out: &std::process::Output| {
+        stderr(out)
+            .lines()
+            .filter(|l| l.contains("get-storage-space → error after"))
+            .count()
+    };
     // Two dropped: answered on the third try.
-    let (proxy, _) = dropping_proxy(&o2, 2);
-    let out = o2
-        .cmd()
-        .env("O2CLOUD_TEST_SERVER", &proxy)
-        .env("O2CLOUD_TRACE", "1")
-        .args(["quota", "--json"])
-        .output()
-        .unwrap();
+    let out = quota(&dropping(&o2, "get-storage-space", 2));
     assert!(out.status.success(), "{}", stderr(&out));
-    let errors = stderr(&out).matches("→ error after").count();
-    assert_eq!(errors, 2, "{}", stderr(&out));
+    assert_eq!(dropped(&out), 2, "{}", stderr(&out));
+    assert_eq!(json_out(&out)["used"], 400);
 
     // Dropped every time: the error, after three retries.
-    let (proxy, seen) = dropping_proxy(&o2, usize::MAX);
-    let out = o2
-        .cmd()
-        .env("O2CLOUD_TEST_SERVER", &proxy)
-        .env("O2CLOUD_TRACE", "1")
-        .args(["quota", "--json"])
-        .output()
-        .unwrap();
+    let out = quota(&dropping(&o2, "get-storage-space", usize::MAX));
     assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
-    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 4);
-    assert_eq!(stderr(&out).matches("→ error after").count(), 4);
+    assert_eq!(dropped(&out), 4, "{}", stderr(&out));
 }
 
 #[tokio::test]
@@ -155,24 +154,45 @@ async fn a_write_whose_connection_drops_is_not_sent_again() {
     o2.media(json!([])).await;
     // The folder list (a read) gets through; the folder's creation is
     // dropped, and not sent again: it may have been made.
-    let (proxy, _) = dropping_requests(&o2, "action=save");
     let out = o2
         .cmd()
-        .env("O2CLOUD_TEST_SERVER", &proxy)
+        .env(
+            "O2CLOUD_TEST_SERVER",
+            dropping(&o2, "action=save", usize::MAX),
+        )
+        .env("O2CLOUD_TRACE", "1")
         .args(["mkdir", "Nueva"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
-    let saves = o2
-        .requests()
-        .await
-        .iter()
-        .filter(|r| r.contains("action=save"))
+    let saves = stderr(&out)
+        .lines()
+        .filter(|l| l.contains("action=save"))
         .count();
-    assert_eq!(saves, 0);
+    assert_eq!(saves, 1, "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn offline_is_said_after_one_retry() {
+    let o2 = O2::start().await;
+    // Nothing listens there.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let out = o2
+        .cmd()
+        .env("O2CLOUD_TEST_SERVER", format!("http://127.0.0.1:{port}"))
+        .env("O2CLOUD_TRACE", "1")
+        .args(["quota", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
+    // The session check, tried twice, and nothing after it.
     assert_eq!(
-        stderr(&out).matches("error sending request").count(),
-        1,
+        stderr(&out).matches("→ error after").count(),
+        2,
         "{}",
         stderr(&out)
     );

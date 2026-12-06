@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use serde_json::{json, Value};
 use wiremock::matchers::{body_string_contains, method, path, query_param};
-use wiremock::{Mock, ResponseTemplate};
+use wiremock::{Mock, Request, ResponseTemplate};
 
 const ROOT: u64 = 1;
 const FOTOS: u64 = 2;
@@ -203,4 +203,130 @@ async fn an_upload_shows_at_once_and_only_the_state_is_written() {
     let saved: Value =
         serde_json::from_slice(&std::fs::read(o2.cache_file("media-cache.json")).unwrap()).unwrap();
     assert_eq!(saved["pending"][0][0], 20);
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// File 10 as the account lists it, asked for by ID.
+async fn by_id_returns_10(o2: &O2) {
+    Mock::given(method("POST"))
+        .and(path("/sapi/media"))
+        .and(query_param("action", "get"))
+        .and(body_string_contains("\"ids\""))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data": {"media": [
+                {"id": "10", "name": "b.jpg", "folder": FOTOS, "size": 30, "date": 3u64},
+            ]}})),
+        )
+        .with_priority(1)
+        .mount(&o2.server)
+        .await;
+}
+
+#[tokio::test]
+async fn a_change_reported_once_is_not_asked_for_again() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    names(&o2);
+    // The log reports file 10 (unchanged, as it turns out) to a query
+    // from before `later`, and nothing to one from after it.
+    let later = now_ms() + 3_600_000;
+    Mock::given(method("GET"))
+        .and(path("/sapi/profile/changes"))
+        .respond_with(move |req: &Request| {
+            let from: u64 = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "from")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap();
+            let data = if from < later - 60_000 {
+                json!({"picture": {"U": [10]}})
+            } else {
+                json!({})
+            };
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"requesttime": later, "responsetime": later, "data": data}))
+        })
+        .with_priority(1)
+        .mount(&o2.server)
+        .await;
+    by_id_returns_10(&o2).await;
+    let list = std::fs::read(o2.cache_file("media-list.json")).unwrap();
+    names(&o2);
+    names(&o2);
+    // Asked for once; the list, the same, not written again.
+    assert_eq!(by_id(&o2).await, 1);
+    assert_eq!(full_listings(&o2).await, 1);
+    assert_eq!(
+        std::fs::read(o2.cache_file("media-list.json")).unwrap(),
+        list
+    );
+}
+
+#[tokio::test]
+async fn an_upload_long_pending_but_returned_now_needs_no_full_listing() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    names(&o2);
+    // Noted as pending 20 minutes ago (an upload, then nothing since).
+    let file = o2.cache_file("media-cache.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    state["pending"] = json!([[10, now_ms() / 1000 - 1200]]);
+    std::fs::write(&file, state.to_string()).unwrap();
+    by_id_returns_10(&o2).await;
+
+    assert_eq!(names(&o2), [json!("a.jpg"), json!("b.jpg"), json!("C.jpg")]);
+    assert_eq!(by_id(&o2).await, 1);
+    assert_eq!(full_listings(&o2).await, 1);
+    let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(state["pending"], json!([]));
+}
+
+#[tokio::test]
+async fn an_upload_never_returned_lists_everything_again() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    names(&o2);
+    let file = o2.cache_file("media-cache.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    state["pending"] = json!([[99, now_ms() / 1000 - 1200]]);
+    std::fs::write(&file, state.to_string()).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/sapi/media"))
+        .and(query_param("action", "get"))
+        .and(body_string_contains("\"ids\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"media": []}})))
+        .with_priority(1)
+        .mount(&o2.server)
+        .await;
+
+    assert_eq!(names(&o2), [json!("a.jpg"), json!("b.jpg"), json!("C.jpg")]);
+    assert_eq!(full_listings(&o2).await, 2);
+}
+
+#[tokio::test]
+async fn a_cache_from_1_9_is_ignored_and_replaced() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    let file = o2.cache_file("media-cache.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        json!({"version": 3, "account": "600000000", "cursor": now_ms(),
+               "listed_at": now_ms() / 1000, "pending": [], "provisional": [],
+               "media": [{"id": 50, "name": "old.jpg", "folderid": FOTOS, "size": 1,
+                          "date": 1, "creationdate": 1, "modificationdate": 1}]})
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(names(&o2), [json!("a.jpg"), json!("b.jpg"), json!("C.jpg")]);
+    assert_eq!(full_listings(&o2).await, 1);
+    let state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(state["version"], 4);
 }
