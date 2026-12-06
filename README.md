@@ -41,6 +41,14 @@ Or download a pre-built binary for macOS, Linux or Windows from the [releases](h
 | macOS | Nothing extra |
 | Linux | WebKitGTK 4.1 and GTK 3, for the login window ([details](#linux-details)) |
 | Windows | The [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (preinstalled on Windows 11 and up-to-date Windows 10) |
+| Linux without a display (a NAS, a server) | Nothing: the `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` builds are static and have no login window ([logging in there](#️-logging-in-without-a-login-window)) |
+
+Each release has a `SHA256SUMS` file and a signed record of where each file was built ([build provenance](https://docs.github.com/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds)). To check a download:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+gh attestation verify o2cloud-x86_64-unknown-linux-musl.tar.gz -R danielperez9430/o2cloud-cli
+```
 
 You also need an O2 Cloud account (an O2 Spain mobile line).
 
@@ -85,6 +93,8 @@ cd o2cloud-cli
 cargo build --release
 ./target/release/o2cloud --help
 ```
+
+Without the login window (no WebView or GTK needed, e.g. for a NAS): `cargo build --release --no-default-features`, or `cargo install o2cloud-cli --no-default-features`.
 
 </details>
 
@@ -522,6 +532,8 @@ o2cloud login
 ```
 
 The cookies are checked against O2 Cloud before they are saved. Treat them like a password: anyone who has them can reach your account until the session expires. Like any session, this one ends when it goes unused for a while; after that, copy fresh cookies and log in again.
+
+**A build without the login window** (the `-musl` downloads, or `--no-default-features`) logs in only this way. Or log in on a computer with the window, ideally with [the app login](#-advanced-staying-logged-in-without-sms), and copy its `auth.json` to the same place on the other machine (`~/.config/o2cli/` on Linux): an app session keeps renewing itself there.
 
 ## 🧪 Advanced: staying logged in without SMS
 

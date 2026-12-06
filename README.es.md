@@ -41,6 +41,14 @@ O descarga un binario ya compilado para macOS, Linux o Windows desde las [releas
 | macOS | Nada más |
 | Linux | WebKitGTK 4.1 y GTK 3, para la ventana de acceso ([detalles](#detalles-linux)) |
 | Windows | El [runtime de WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) (viene instalado en Windows 11 y en Windows 10 actualizado) |
+| Linux sin pantalla (un NAS, un servidor) | Nada: los binarios `x86_64-unknown-linux-musl` y `aarch64-unknown-linux-musl` son estáticos y no tienen ventana de acceso ([iniciar sesión ahí](#️-iniciar-sesión-sin-ventana-de-acceso)) |
+
+Cada release trae un archivo `SHA256SUMS` y un registro firmado de dónde se compiló cada archivo ([build provenance](https://docs.github.com/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds)). Para comprobar una descarga:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+gh attestation verify o2cloud-x86_64-unknown-linux-musl.tar.gz -R danielperez9430/o2cloud-cli
+```
 
 También necesitas una cuenta de O2 Cloud (una línea móvil de O2 España).
 
@@ -85,6 +93,8 @@ cd o2cloud-cli
 cargo build --release
 ./target/release/o2cloud --help
 ```
+
+Sin ventana de acceso (sin WebView ni GTK, p. ej. para un NAS): `cargo build --release --no-default-features`, o `cargo install o2cloud-cli --no-default-features`.
 
 </details>
 
@@ -522,6 +532,8 @@ o2cloud login
 ```
 
 Las cookies se comprueban contra O2 Cloud antes de guardarlas. Trátalas como una contraseña: quien las tenga puede entrar en tu cuenta hasta que caduque la sesión. Como cualquier sesión, esta termina cuando no se usa durante un rato; después, copia cookies nuevas y vuelve a iniciar sesión.
+
+**Un binario sin ventana de acceso** (las descargas `-musl`, o `--no-default-features`) solo inicia sesión así. O inicia sesión en un ordenador con ventana, mejor con [el acceso de la app](#-avanzado-mantener-la-sesión-sin-sms), y copia su `auth.json` al mismo sitio en la otra máquina (`~/.config/o2cli/` en Linux): una sesión de la app se sigue renovando sola ahí.
 
 ## 🧪 Avanzado: mantener la sesión sin SMS
 

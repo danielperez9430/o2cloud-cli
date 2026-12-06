@@ -41,6 +41,25 @@ jobs:
       - name: Audit dependencies
         run: cargo audit
 
+  # The build without the login window (`--no-default-features`), on a
+  # runner without WebKitGTK or GTK installed: proof it needs neither.
+  test-headless:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo test --no-default-features
+      - name: Clippy
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: No WebView or GTK in it
+        run: |
+          if cargo tree --no-default-features -e normal | grep -iE '\b(wry|gtk|webkit2gtk|winit)\b'; then
+            echo "::error::the build without the login window still links a window library"; exit 1
+          fi
+
   # Tests on Windows too, with long paths turned off as on most PCs
   # (GitHub's runners turn them on), so paths over 260 characters are
   # tested the way users meet them.
@@ -146,6 +165,56 @@ jobs:
           name: o2cloud-x86_64-unknown-linux-gnu
           path: target/release/o2cloud-x86_64-unknown-linux-gnu.tar.gz
 
+  # Static Linux builds without the login window, for a NAS or a server
+  # (no glibc, WebKitGTK or GTK needed): log in with a browser's cookies,
+  # or copy a session made on a computer.
+  build-linux-headless:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [test, test-headless]
+    strategy:
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup update stable && rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install zig and cargo-zigbuild
+        run: pip install ziglang==0.17.1 && cargo install cargo-zigbuild --version 0.24.1 --locked
+
+      - name: Build release
+        run: cargo zigbuild --release --no-default-features --target ${{ matrix.target }}
+
+      - name: Check it is static
+        run: |
+          file target/${{ matrix.target }}/release/o2cloud
+          file target/${{ matrix.target }}/release/o2cloud | grep -q 'statically linked' || { echo "::error::not static"; exit 1; }
+
+      - name: Smoke test (x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          ./target/${{ matrix.target }}/release/o2cloud --version
+          ./target/${{ matrix.target }}/release/o2cloud capabilities --json | grep -q login_session
+
+      - name: Package
+        run: |
+          cd target/${{ matrix.target }}/release
+          tar -czf o2cloud-${{ matrix.target }}.tar.gz o2cloud
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: o2cloud-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/o2cloud-${{ matrix.target }}.tar.gz
+
   build-windows:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test, test-windows]
@@ -175,10 +244,14 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-macos, build-linux, build-windows]
+    needs: [build-macos, build-linux, build-linux-headless, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Build provenance: a signed record that each file was built here,
+      # from this tag (`gh attestation verify <file> -R <repo>`).
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
 
@@ -188,6 +261,14 @@ jobs:
 
       - name: Flatten artifacts
         run: find artifacts -type f -exec mv {} artifacts/ \; && find artifacts -type d -empty -delete
+
+      - name: Checksums
+        run: cd artifacts && sha256sum o2cloud-* > SHA256SUMS && cat SHA256SUMS
+
+      - name: Build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: artifacts/o2cloud-*
 
       - name: Release
         run: gh release create ${{ github.ref_name }} artifacts/* --generate-notes

@@ -45,6 +45,14 @@ All notable changes to o2cloud-cli will be documented in this file.
 - `o2cloud du [folder]`: what each folder holds (size, files, folders),
   biggest first, `-d` levels deep, and how many folders the account has
   of the 10,000 O2 Cloud allows, counting those in the trash.
+- Builds without the login window (`--no-default-features`), which need
+  no WebView or GTK: static Linux binaries for x86_64 and aarch64
+  (`-musl`) in each release, for a NAS or a server. They log in with a
+  browser's cookies, or with a session copied from a computer.
+  `capabilities` lists `login_app` and `login_web` only when the window
+  is there.
+- Each release has `SHA256SUMS` and build provenance attestations
+  (`gh attestation verify`).
 - `o2cloud completions <shell>`: completion scripts for bash, zsh, fish,
   PowerShell and elvish.
 

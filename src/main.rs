@@ -1582,24 +1582,33 @@ fn capabilities() -> serde_json::Value {
             commands.push(format!("{} {}", c.get_name(), sub.get_name()));
         }
     }
+    let features: Vec<&str> = [
+        // Items written as they come, in json too.
+        "streaming",
+        // Ctrl-C and SIGTERM end the output with `cancelled`, exit 130.
+        "cancel",
+        // An item's error is an object with status and sapi_code.
+        "item_errors",
+        "retry_events",
+        "dry_run",
+        "login_session",
+    ]
+    .into_iter()
+    // Both open the login window: not in a build without it (an
+    // app session made elsewhere still renews itself).
+    .chain(
+        cfg!(feature = "login-window")
+            .then_some(["login_app", "login_web"])
+            .into_iter()
+            .flatten(),
+    )
+    .collect::<Vec<_>>();
     serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "schema": output::SCHEMA,
         "formats": ["human", "json", "jsonl"],
         "commands": commands,
-        "features": [
-            // Items written as they come, in json too.
-            "streaming",
-            // Ctrl-C and SIGTERM end the output with `cancelled`, exit 130.
-            "cancel",
-            // An item's error is an object with status and sapi_code.
-            "item_errors",
-            "retry_events",
-            "dry_run",
-            "login_app",
-            "login_web",
-            "login_session",
-        ],
+        "features": features,
     })
 }
 

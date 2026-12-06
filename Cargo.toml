@@ -21,7 +21,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-util", "time", "signal"] }
 tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
-wry = "0.57"
+wry = { version = "0.57", optional = true }
 url = "2"
 thiserror = "2"
 dirs = "7"
@@ -38,10 +38,10 @@ libc = "0.2"
 # The login window: GTK on Linux (WebKitGTK needs it, and it works on
 # Wayland too); winit elsewhere.
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.18"
+gtk = { version = "0.18", optional = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-winit = "0.30"
+winit = { version = "0.30", optional = true }
 
 [profile.release]
 lto = "thin"
@@ -49,6 +49,11 @@ strip = true
 codegen-units = 1
 
 [features]
+default = ["login-window"]
+# The login window (`o2cloud login`). Without it (`--no-default-features`)
+# the binary needs no WebView or GTK, for a NAS or a server: log in with
+# a browser's cookies, or copy a session made elsewhere.
+login-window = ["dep:wry", "dep:gtk", "dep:winit"]
 # The test switch (src/testing.rs) in a release build, to time it against
 # a mock account (examples/bench_server.rs). Never in a published build.
 bench = []

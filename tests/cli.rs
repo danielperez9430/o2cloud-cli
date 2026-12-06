@@ -692,7 +692,16 @@ async fn app_login_never_opens_a_window_in_a_test() {
         .unwrap();
     assert!(!out.status.success());
     let err = stderr(&out);
-    assert!(err.contains("no login window in a test run"), "{err}");
+    // A build without the window says so instead (and how to log in).
+    let why = if cfg!(feature = "login-window") {
+        "no login window in a test run"
+    } else {
+        "this build of o2cloud has no login window"
+    };
+    assert!(err.contains(why), "{err}");
+    if !cfg!(feature = "login-window") {
+        assert!(err.contains("--jsessionid"), "{err}");
+    }
     assert!(o2.saved_session().is_none());
     assert!(o2.requests().await.is_empty());
 }
@@ -754,4 +763,23 @@ async fn a_url_elsewhere_is_refused() {
     // Nothing came from it (the run stopped before sending).
     let got = std::fs::read(o2.local().join("a.txt")).unwrap_or_default();
     assert!(got.is_empty());
+}
+
+#[tokio::test]
+async fn capabilities_say_whether_the_login_window_is_there() {
+    let o2 = O2::start_with(None).await;
+    let out = o2.cmd().args(["capabilities", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    let features: Vec<&str> = v["summary"]["features"]
+        .as_array()
+        .or_else(|| v["items"][0]["features"].as_array())
+        .unwrap_or_else(|| panic!("{v}"))
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    assert!(features.contains(&"login_session"));
+    for f in ["login_app", "login_web"] {
+        assert_eq!(features.contains(&f), cfg!(feature = "login-window"), "{f}");
+    }
 }
