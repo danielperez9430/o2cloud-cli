@@ -14,6 +14,9 @@ All notable changes to o2cloud-cli will be documented in this file.
   `find` take a third of the time and half the memory, and
   `upload-dir --update` a third less of both. The old cache is ignored,
   and the account listed once again.
+- A folder list O2 Cloud answers with an outage (`FOL-1000`), still
+  there after the retries, is a server error (exit 7, worth trying
+  again), no longer a malformed answer.
 - The cache no longer lists the whole account again when the command
   after an upload comes more than 10 minutes later: it gives up on a
   file only if the server still doesn't return it.
@@ -27,7 +30,11 @@ All notable changes to o2cloud-cli will be documented in this file.
   server answered, taken from the response, including a 4xx's error
   body: whether an error is the server's (`server_error`, exit 7) or a
   file is still being validated is told by them, no longer by searching
-  the message's text. Messages are as before.
+  the message's text. Messages are as before. Two consequences: a
+  folder deleted while O2 Cloud still validates it is waited for when
+  the server says so with an error status too, and a SAPI code means
+  the same with any status (`MED-1022`, already in the trash;
+  `MED-1025`, too many at once).
 - Integration tests (`tests/`) run the binary against a mock O2 Cloud:
   listings, quota, folders, uploads (a 504 that was stored all the
   same), retries, the folder limit, and every kind of login (app

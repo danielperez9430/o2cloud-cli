@@ -623,6 +623,15 @@ fn parse_folders(status: reqwest::StatusCode, raw_body: &str) -> Result<Vec<Fold
         ));
     }
 
+    // An outage answer (`FOL-1000`) still there after the retries: the
+    // server's failure, worth trying again, not a malformed list.
+    if let Some(err) = sapi_error(raw_body) {
+        return Err(O2Error::api_sapi(
+            &err,
+            format!("Get folders failed: {}", err),
+        ));
+    }
+
     #[derive(Deserialize)]
     struct FolderData {
         folders: Vec<FolderEntry>,
@@ -2534,11 +2543,15 @@ impl O2Client {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(O2Error::api(format!(
-                "Delete folder failed ({}): {}",
+            return Err(status_error(
                 status,
-                truncate_utf8(&body, 200)
-            )));
+                &body,
+                format!(
+                    "Delete folder failed ({}): {}",
+                    status,
+                    truncate_utf8(&body, 200)
+                ),
+            ));
         }
         // The server can refuse with a 200 and an error envelope.
         if let Some(err) = sapi_error(&body) {
