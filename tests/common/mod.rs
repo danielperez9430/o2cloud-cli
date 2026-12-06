@@ -258,8 +258,7 @@ fn proxy(
                     let _ = c_w.shutdown(std::net::Shutdown::Both);
                 });
                 // Client to server, looking at each request's start.
-                loop {
-                    let Ok(got) = conn.read(&mut buf) else { break };
+                while let Ok(got) = conn.read(&mut buf) {
                     if got == 0 {
                         break;
                     }
