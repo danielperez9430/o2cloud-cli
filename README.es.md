@@ -16,7 +16,7 @@
 ## ✨ Funcionalidades
 
 - 🔐 **Inicia sesión** con tu número de teléfono y el código SMS, en la misma ventana de acceso que usa la web de O2 Cloud
-- 📂 **Navega** por las carpetas en lista o en árbol, y **busca** por nombre
+- 📂 **Navega** por las carpetas en lista o en árbol, **busca** por nombre, tipo, tamaño, fecha o carpeta, y mira cuánto ocupa cada carpeta (`du`)
 - ⬆️ **Sube** archivos, carpetas enteras o una carpeta como `.zip`. Los archivos de más de 4 GB se suben en partes, y las subidas cortadas se reanudan
 - 🔁 **Mantén una carpeta al día** con `upload-dir --update`, o hazla espejo con `--delete`, con comprobaciones de seguridad
 - ⬇️ **Descarga** un archivo, una carpeta o la cuenta entera, reanudando donde se quedó
@@ -59,6 +59,20 @@ Para compilar con `cargo install` necesitas también los paquetes `-dev` (`libwe
 
 - **Sin pantalla** (un servidor, SSH): inicia sesión desde la terminal [con las cookies de un navegador](#️-iniciar-sesión-sin-ventana-de-acceso). Si la ventana no puede abrirse, `login` lo dice y te explica cómo.
 - **La ventana se abre en blanco** (algunas configuraciones con NVIDIA): ejecuta `WEBKIT_DISABLE_DMABUF_RENDERER=1 o2cloud login`.
+
+</details>
+
+<details>
+<summary>⌨️ Autocompletado en la terminal</summary>
+
+`o2cloud completions <shell>` escribe el script para `bash`, `zsh`, `fish`, `powershell` o `elvish`:
+
+```bash
+o2cloud completions bash > ~/.local/share/bash-completion/completions/o2cloud
+o2cloud completions zsh > ~/.zfunc/_o2cloud      # con fpath+=(~/.zfunc) antes de compinit en ~/.zshrc
+o2cloud completions fish > ~/.config/fish/completions/o2cloud.fish
+o2cloud completions powershell >> $PROFILE
+```
 
 </details>
 
@@ -107,7 +121,8 @@ $ o2cloud upload-dir ./vacaciones --folder 12345678
 | ℹ️ `status` | Muestra la cuenta y si la sesión sigue activa |
 | 🚪 `logout` | Borra la sesión guardada |
 | 📂 `ls [carpeta]` | Lista una carpeta (`-t` árbol, `-a` todos los archivos, `-l` fechas, `-s` ordenar, `-n` filtrar, `--folder-only`, `--no-folder`) |
-| 🔍 `find <texto>` | Busca archivos y carpetas por nombre |
+| 🔍 `find [texto]` | Busca archivos y carpetas por nombre, tipo, tamaño, fecha o carpeta (`-n`, `--type`, `--min-size`, `--after`, `--in`, `-s`, `--limit`) |
+| 📏 `du [carpeta]` | Cuánto ocupa cada carpeta, de mayor a menor, y cuántas carpetas tiene la cuenta de las 10.000 permitidas (`-d` niveles) |
 | ⬆️ `upload <archivo>… [/carpeta]` | Sube archivos a una carpeta (un ID o una ruta como `/Fotos/2024`, que debe existir) |
 | 📁 `upload-dir <dir>` | Sube una carpeta con todo su contenido (`-j` archivos a la vez, `--ext jpg,mp4`, `--update`, `--update --delete` para hacer espejo, `--dry-run`) |
 | 🗜️ `upload-zip <dir>` | Comprime una carpeta y sube el `.zip` |
@@ -128,6 +143,7 @@ $ o2cloud upload-dir ./vacaciones --folder 12345678
 | ♻️ `trash` | Lista lo que hay en la papelera; `trash restore <id>…`, `trash rm <id>…` (borrar para siempre), `trash empty` |
 | 📊 `quota` | Muestra el espacio usado, libre y en la papelera |
 | 🐞 `debug-report` | Genera un informe para adjuntar a una issue ([más](#-reportar-un-problema)) |
+| ⌨️ `completions <shell>` | Escribe el script de autocompletado para la terminal (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 
 Ejecuta `o2cloud <comando> --help` para ver todas las opciones.
 
@@ -171,6 +187,12 @@ o2cloud ls --json | jq '.items[].ids[0]'   # JSON para scripts
 o2cloud ls /Fotos --folder-only       # rápido en una cuenta grande (sin totales de subcarpetas)
 o2cloud ls --no-folder                # solo las fotos y vídeos que subió la app del móvil
 o2cloud find factura           # búsqueda sin distinguir mayúsculas
+o2cloud find --type photo --after 2024-06 --before 2024-08   # fotos hechas en junio y julio de 2024
+o2cloud find --min-size 1G -s size -r     # archivos de 1 GB o más, los más grandes primero
+o2cloud find -n 'IMG_*.heic' --in /Fotos  # por patrón, solo dentro de /Fotos
+o2cloud find --added-after 2025-01-01 --type video   # vídeos añadidos desde Año Nuevo
+o2cloud du                     # lo que ocupa cada carpeta principal, de mayor a menor
+o2cloud du /Fotos -d 2         # dos niveles dentro de /Fotos
 ```
 
 </details>
@@ -454,8 +476,9 @@ Cuando la sesión ha caducado, la ventana de acceso solo se abre sola en una ter
 
 Usa los IDs en los scripts: una subida nueva tarda hasta un minuto en aparecer en `ls`, `find` y las rutas, pero `rm`, `mv`, `rename`, `cp`, `share` y `download` aceptan su ID al momento (esperando unos segundos al servidor si hace falta).
 
-- `ls`: las subcarpetas de la carpeta (`kind: "folder"`, con `files` y `size`, lo que contienen; `null` con `--folder-only`), y después sus archivos: `ids`, `name`, `path`, `folderid`, `size`, `date`, `added`. `date` es cuándo se hizo o creó el archivo (si no, cuándo se subió), `added` cuándo se añadió a la cuenta, como la "fecha añadida" de la web (renombrarlo o moverlo no la cambia; una copia se añade al hacerla). El resumen lleva `path`, `folders`, `files`, `bytes` y `total` (cuántos coinciden, antes de `--limit`). `ls -a`: todos los archivos bajo la carpeta. `--tree` es solo para personas.
-- `find`: las carpetas y archivos cuyo nombre contiene el texto, como en `ls`; el resumen lleva `query`.
+- `ls`: las subcarpetas de la carpeta (`kind: "folder"`, con `files` y `size`, lo que contienen; `null` con `--folder-only`), y después sus archivos: `ids`, `name`, `path`, `folderid`, `size`, `date`, `added`. `date` es cuándo se hizo o creó el archivo (si no, cuándo se subió), `added` cuándo se añadió a la cuenta, como la "fecha añadida" de la web (renombrarlo o moverlo no la cambia; una copia se añade al hacerla). El resumen lleva `path`, `folders`, `files`, `bytes` y `total` (`bytes` y `total` de todos los que coinciden, antes de `--limit`). `ls -a`: todos los archivos bajo la carpeta. `--tree` es solo para personas.
+- `find`: las carpetas, por ruta, y después los archivos, como en `ls` (las carpetas solo si no se da un filtro de archivos: un tamaño, una fecha, un tipo de archivo). El resumen lleva `query`, `folders`, `files`, `bytes` y `total` (los archivos que coinciden, antes de `--limit`). `--type` va por la extensión del archivo (las fotos incluyen HEIC, TIFF y los RAW de cámara; lo que no es foto, vídeo ni música es un documento); `--type folder` no va con un tamaño ni una fecha; `--after` cuenta desde el principio de una fecha (`2024`, `2024-06`, `2024-06-15`, UTC) y `--before` hasta su final.
+- `du`: un elemento por carpeta mostrada (`kind: "folder"`, `ids`, `name`, `path`, `folderid`, `size` en bytes, los `files` y `folders` que contiene, y `depth`), de mayor a menor, cada una seguida de sus subcarpetas. El resumen lleva la `path` de la carpeta, `bytes`, `files`, `folders` (las que contiene), y `folder_limit`: `used` (`account` + `trash`) de `max`. `trash` es cuántas carpetas lista la papelera (`null` si no se pudo listar); pueden contener otras que también cuentan, así que `at_least` es `true` cuando hay alguna.
 - `upload`, `upload-zip`: un elemento por archivo, igual para uno que para varios. `action` es `uploaded`, `updated` (con `replaced`, los IDs de la versión antigua, ya en la papelera), `skipped` (con `reason`), `conflict` (con `existing`: los `ids`, `size` y `modified` de la copia de la nube, y el `modified` local) o `failed` (con `error`). En `upload-zip`, `local` es el zip, y el resumen lleva `zip` (`local`, `size`, `kept`).
 - `upload-dir`: como `upload`, con `rel` (la ruta dentro del directorio). `skipped` lleva `reason` `same`, `older` (con `--update`), `differs` (otro tamaño, dejado como está con `--on-conflict skip`) o `empty` (una imagen vacía, que no se envía). Un archivo que supera los límites de O2 Cloud es `failed`. Con `--dry-run`, lo que haría (`ids` va vacío para lo que aún no está, y `folderid` es `null` para una carpeta que aún no existe). Con `--delete`, cada archivo o carpeta mandado a la papelera es un elemento con `action` `deleted` (o `failed`), `name`, `path` (en la nube), `files` (cuántos archivos tenía) y `folders` (cuántas carpetas, ella incluida); el resumen añade `deleted`, `deleted_folders`, `delete_failed` y `delete_withheld` (por qué se retuvieron los borrados, si se retuvieron). El resumen lleva también `not_done` (archivos que quedaron al caducar la sesión: elementos `failed` con el código `session_expired`, no contados en `failed`), `beyond_limits` y `new_folders`; su `files` cuenta todos los archivos, también los que superan los límites. `resumed` es solo de una simulación: una ejecución real dice `uploaded` para un archivo que continuó. Un archivo que está más de una vez (sus partes, o con su nombre exacto, todas iguales) lleva `duplicates` (los IDs de las copias sobrantes) y `duplicates_trashed` cuando han ido a la papelera.
 - `download`: el archivo, `action: "downloaded"`, con `local` (dónde se guardó).
