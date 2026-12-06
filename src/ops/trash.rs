@@ -268,10 +268,22 @@ fn entry(item: &TrashItem) -> serde_json::Value {
     serde_json::json!({ "kind": kind_name(item), "ids": [item.id], "name": item.name })
 }
 
-fn failed_entry(item: &TrashItem, why: &str) -> serde_json::Value {
+/// A failed item: `why`, with the error of the request that failed
+/// (`cause`: its code, status, SAPI code) when that is what `why` says.
+fn failed_entry(
+    item: &TrashItem,
+    why: &str,
+    cause: Option<&serde_json::Value>,
+) -> serde_json::Value {
     let mut e = entry(item);
     e["action"] = "failed".into();
-    e["error"] = O2Error::api(why).item_json();
+    e["error"] = match cause {
+        Some(cause) if cause["message"] == why => cause.clone(),
+        _ => serde_json::json!({
+            "code": "api_error", "message": why, "retryable": false,
+            "status": null, "sapi_code": null,
+        }),
+    };
     e
 }
 
@@ -281,14 +293,18 @@ fn error_text(e: &serde_json::Value) -> &str {
 }
 
 /// The outcome's items, `done` with `action`, then those that failed.
-fn emit_outcome(outcome: &Outcome, action: &str) {
-    for e in &outcome.done {
+fn outcome_items(outcome: &Outcome, action: &str) -> Vec<serde_json::Value> {
+    let done = outcome.done.iter().map(|e| {
         let mut e = e.clone();
         e["action"] = action.into();
+        e
+    });
+    done.chain(outcome.failed.iter().cloned()).collect()
+}
+
+fn emit_outcome(outcome: &Outcome, action: &str) {
+    for e in outcome_items(outcome, action) {
         crate::output::item(&e);
-    }
-    for e in &outcome.failed {
-        crate::output::item(e);
     }
 }
 
@@ -376,10 +392,10 @@ pub async fn restore(
     let mut outcome = Outcome::default();
     // A failure is kept until the listing afterwards says whether it did
     // happen after all.
-    let mut errors: HashMap<(bool, u64), String> = HashMap::new();
+    let mut errors: HashMap<(bool, u64), serde_json::Value> = HashMap::new();
     let mut new_names: HashMap<u64, String> = HashMap::new();
     let mut note = |outcome: &mut Outcome, key, e: O2Error| {
-        errors.insert(key, e.to_string());
+        errors.insert(key, e.item_json());
         outcome.first_error.get_or_insert(e);
     };
 
@@ -436,7 +452,7 @@ pub async fn restore(
             Err(O2Error::SessionExpired) => return Err(O2Error::SessionExpired),
             Err(e) => {
                 for item in chunk {
-                    errors.insert((false, item.id), e.to_string());
+                    errors.insert((false, item.id), e.item_json());
                 }
                 outcome.first_error.get_or_insert(e);
             }
@@ -490,11 +506,13 @@ pub async fn restore(
         };
         if let Err(why) = fate(
             listed,
-            errors.get(&key).map(String::as_str),
+            errors.get(&key).and_then(|e| e["message"].as_str()),
             confirmed,
             "it's no longer in the trash, but it isn't back either (deleted for good meanwhile?)",
         ) {
-            outcome.failed.push(failed_entry(item, &why));
+            outcome
+                .failed
+                .push(failed_entry(item, &why, errors.get(&key)));
             continue;
         }
 
@@ -545,7 +563,7 @@ pub async fn restore(
                     );
                     match client.delete_files(&[item.id], auth).await {
                         Ok(()) => {
-                            outcome.failed.push(failed_entry(item, &why));
+                            outcome.failed.push(failed_entry(item, &why, None));
                             continue;
                         }
                         Err(_) => warnings.push(format!(
@@ -708,7 +726,7 @@ pub async fn purge(
     let (folders, files): (Vec<&TrashItem>, Vec<&TrashItem>) =
         chosen.iter().partition(|i| i.kind == TrashKind::Folder);
     let mut outcome = Outcome::default();
-    let mut errors: HashMap<(bool, u64), String> = HashMap::new();
+    let mut errors: HashMap<(bool, u64), serde_json::Value> = HashMap::new();
     for (is_folder, group) in [(false, &files), (true, &folders)] {
         for chunk in group.chunks(TRASH_CHUNK) {
             match client.purge_trashed(chunk, auth).await {
@@ -716,7 +734,7 @@ pub async fn purge(
                 Err(O2Error::SessionExpired) => return Err(O2Error::SessionExpired),
                 Err(e) => {
                     for item in chunk {
-                        errors.insert((is_folder, item.id), e.to_string());
+                        errors.insert((is_folder, item.id), e.item_json());
                     }
                     outcome.first_error.get_or_insert(e);
                 }
@@ -738,12 +756,14 @@ pub async fn purge(
         let confirmed = live_now.as_ref().ok().map(|l| !l.contains(&key));
         match fate(
             listed,
-            errors.get(&key).map(String::as_str),
+            errors.get(&key).and_then(|e| e["message"].as_str()),
             confirmed,
             "it was restored meanwhile, so it wasn't deleted",
         ) {
             Ok(()) => outcome.done.push(entry(item)),
-            Err(why) => outcome.failed.push(failed_entry(item, &why)),
+            Err(why) => outcome
+                .failed
+                .push(failed_entry(item, &why, errors.get(&key))),
         }
     }
     if json {
@@ -861,7 +881,7 @@ pub async fn empty(
                     .unwrap_or(
                         "O2 Cloud's empty left it, and deleting it on its own didn't remove it",
                     );
-                failed_entry(i, why)
+                failed_entry(i, why, None)
             })
             .collect(),
         Err(_) => first_left
@@ -869,7 +889,7 @@ pub async fn empty(
             .filter_map(|i| {
                 reasons
                     .get(&(i.kind == TrashKind::Folder, i.id))
-                    .map(|why| failed_entry(i, why))
+                    .map(|why| failed_entry(i, why, None))
             })
             .collect(),
     };
@@ -1050,6 +1070,38 @@ async fn purge_left(
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_outcome_items() {
+        let item = |id| TrashItem {
+            id,
+            kind: TrashKind::File,
+            name: format!("f{id}"),
+            mediatype: None,
+            size: None,
+            deleted_ms: None,
+            origin: None,
+        };
+        let outcome = Outcome {
+            done: vec![entry(&item(1))],
+            failed: vec![failed_entry(&item(2), "gone meanwhile", None)],
+            verified: true,
+            first_error: None,
+        };
+        let items = outcome_items(&outcome, "restored");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["action"], "restored");
+        assert_eq!(items[0]["ids"], serde_json::json!([1]));
+        assert_eq!(items[1]["action"], "failed");
+        assert_eq!(items[1]["error"]["message"], "gone meanwhile");
+        assert_eq!(error_text(&items[1]), "gone meanwhile");
+        // The request's own error, when that is what failed it.
+        let cause =
+            O2Error::api_status(reqwest::StatusCode::SERVICE_UNAVAILABLE, "busy").item_json();
+        let e = failed_entry(&item(3), cause["message"].as_str().unwrap(), Some(&cause));
+        assert_eq!(e["error"]["status"], 503);
+        assert_eq!(e["error"], cause);
+    }
+
     fn item(id: u64, kind: TrashKind) -> TrashItem {
         TrashItem {
             id,
@@ -1188,7 +1240,7 @@ mod tests {
         let mut o = Outcome::default();
         assert!(outcome_error(&mut o, "x").is_none());
         o.failed
-            .push(failed_entry(&item(1, TrashKind::File), "boom"));
+            .push(failed_entry(&item(1, TrashKind::File), "boom", None));
         assert!(matches!(outcome_error(&mut o, "x"), Some(O2Error::Api(_))));
         // All failed: the request's own error, so its exit code says
         // whether to try again.

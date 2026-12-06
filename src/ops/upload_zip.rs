@@ -38,17 +38,19 @@ pub async fn upload_files(
         .sum();
     crate::output::start(Some(files.len() as u64), Some(bytes));
     // The folder's path, for the items' `path`.
-    let cloud_dir = if json {
-        let folders = client.get_all_folders(auth).await?;
+    // A folder list that fails leaves `path` out; the upload goes on.
+    let folders = match json {
+        true => client.get_all_folders(auth).await.ok(),
+        false => None,
+    };
+    let cloud_dir = folders.and_then(|folders| {
         let root = folders.iter().find(|f| f.name == "/").map(|f| f.id);
         folder_id.or(root).map(|id| {
             let names: HashMap<u64, String> =
                 folders.iter().map(|f| (f.id, f.name.clone())).collect();
             resolve_path(id, &names, &folders)
         })
-    } else {
-        None
-    };
+    });
     let emit_from = |entries: &[serde_json::Value], from: usize| {
         for e in &entries[from..] {
             crate::output::item(&upload_item(e.clone(), None, cloud_dir.as_deref()));
@@ -151,9 +153,14 @@ pub async fn upload_files(
                         crate::warn!("  ⚠ {}: {}", file.display(), message);
                     }
                 }
-                // A conflict has its entry already; a failure gets one.
+                // A conflict has its entry already (with its error, said
+                // here); a failure gets one.
                 if entries.len() == before {
                     entries.push(failed_entry(file, &e));
+                } else if let Some(last) = entries.last_mut() {
+                    if last.get("error").is_none() {
+                        last["error"] = e.item_json();
+                    }
                 }
                 emit_from(&entries, before);
                 crate::log::warn(

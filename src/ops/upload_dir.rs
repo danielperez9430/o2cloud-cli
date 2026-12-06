@@ -351,7 +351,6 @@ pub async fn upload_dir(
     };
     let opts = &with_delete;
 
-    crate::output::set_dry_run(opts.dry_run);
     crate::output::start(Some(file_count as u64), Some(total_size));
     // The cloud folder that stands for `local_dir`, for the items' `path`.
     let cloud_dir = {
@@ -495,11 +494,7 @@ pub async fn upload_dir(
                             for_all = Some(policy);
                             policy
                         }
-                        Answer::Quit => {
-                            return Err(O2Error::Invalid(
-                                "stopped at your request; nothing was uploaded".into(),
-                            ))
-                        }
+                        Answer::Quit => return Err(O2Error::Cancelled),
                     }
                 }
             };
@@ -522,7 +517,7 @@ pub async fn upload_dir(
     let mut results: Vec<(usize, serde_json::Value, Result<FileOutcome, O2Error>)> =
         futures_util::stream::iter(files)
             .map(|(i, file_path, parent_o2)| {
-                let key = serde_json::json!({ "local": local_path_in(local_dir, file_path) });
+                let key = serde_json::json!({ "rel": local_path_in(local_dir, file_path) });
                 crate::events::track(key, 0, async move {
                     let name = file_path
                         .file_name()
@@ -906,7 +901,7 @@ pub async fn upload_dir(
             let mut entry = serde_json::json!({
                 "local": local_path_in(local_dir, path),
                 "name": path.file_name().map(|n| n.to_string_lossy().into_owned()),
-                "error": reason,
+                "error": O2Error::Invalid(reason.to_string()).item_json(),
                 "action": "failed",
             });
             if opts.dry_run {
@@ -927,11 +922,12 @@ pub async fn upload_dir(
                 opts.update,
                 &format!("  − {}{}", d.path, if d.is_folder { "/" } else { "" }),
             );
-            crate::events::emit("item", deletion_entry(d, "deleted"));
+            crate::events::emit("item", deletion_entry(d, "deleted", cloud_dir));
         }
         let n = |k| planned.get(k).copied().unwrap_or(0);
         let mut summary = serde_json::json!({
-            "files": file_count, "uploaded": n("upload"), "updated": n("update"),
+            // Every file it was given, those beyond the limits too.
+            "files": file_count + beyond_limits.len(), "uploaded": n("upload"), "updated": n("update"),
             "resumed": n("resume"),
             "skipped": n("unchanged") + n("older") + n("differs") + empty_images,
             "conflict": n("conflict"), "failed": n("failed") + beyond_limits.len(),
@@ -1099,7 +1095,7 @@ pub async fn upload_dir(
                                 Ok(()) => {
                                     deleted += d.files;
                                     deleted_folders += d.folders;
-                                    report_deletion(d, "deleted", None);
+                                    report_deletion(d, cloud_dir, "deleted", None);
                                 }
                                 Err(O2Error::SessionExpired) => {
                                     session_lost = true;
@@ -1113,7 +1109,7 @@ pub async fn upload_dir(
                                         e
                                     )
                                     });
-                                    report_deletion(d, "failed", Some(&e));
+                                    report_deletion(d, cloud_dir, "failed", Some(&e));
                                 }
                             }
                         }
@@ -1128,14 +1124,14 @@ pub async fn upload_dir(
                                 Ok(()) => {
                                     deleted += ids.len();
                                     for d in batch {
-                                        report_deletion(d, "deleted", None);
+                                        report_deletion(d, cloud_dir, "deleted", None);
                                     }
                                 }
                                 Err(O2Error::SessionExpired) => session_lost = true,
                                 Err(e) => {
                                     delete_failed += ids.len();
                                     for d in batch {
-                                        report_deletion(d, "failed", Some(&e));
+                                        report_deletion(d, cloud_dir, "failed", Some(&e));
                                     }
                                 }
                             }
@@ -1153,7 +1149,9 @@ pub async fn upload_dir(
         }
     }
     let mut summary = serde_json::json!({
-        "files": file_count, "uploaded": succeeded, "updated": updated, "resumed": 0,
+        // A resumed file is `uploaded` here: `resumed` is a dry run's.
+        "files": file_count + rejected.iter().filter(|r| !r.1).count(),
+        "uploaded": succeeded, "updated": updated,
         "skipped": skipped + older + differs + empty_images, "conflict": conflicts,
         "failed": failed + rejected.iter().filter(|r| !r.1).count(),
         "bytes": bytes, "not_done": not_done,
@@ -1453,9 +1451,14 @@ pub(super) async fn replan(
 }
 
 /// Say, and add to `--json`, what became of a `--delete`.
-pub(super) fn report_deletion(d: &mirror::Deletion, action: &str, error: Option<&O2Error>) {
+pub(super) fn report_deletion(
+    d: &mirror::Deletion,
+    cloud_dir: &str,
+    action: &str,
+    error: Option<&O2Error>,
+) {
     let shown = format!("{}{}", d.path, if d.is_folder { "/" } else { "" });
-    let mut entry = deletion_entry(d, action);
+    let mut entry = deletion_entry(d, action, cloud_dir);
     match error {
         None => crate::info!("  🗑 {}", shown),
         Some(e) => {
@@ -1467,12 +1470,20 @@ pub(super) fn report_deletion(d: &mirror::Deletion, action: &str, error: Option<
 }
 
 /// A `--delete` entry for `--json` and `--json-lines`.
-pub(super) fn deletion_entry(d: &mirror::Deletion, action: &str) -> serde_json::Value {
+/// What `--delete` sends to the trash, as an item: `cloud_dir` is the
+/// mirrored folder's path in the cloud (`d.path` is inside it).
+pub(super) fn deletion_entry(
+    d: &mirror::Deletion,
+    action: &str,
+    cloud_dir: &str,
+) -> serde_json::Value {
+    let name = d.path.rsplit('/').next().unwrap_or(&d.path);
     serde_json::json!({
         "kind": if d.is_folder { "folder" } else { "file" },
         "action": action,
         "ids": [d.id],
-        "path": d.path,
+        "name": name,
+        "path": super::join_path(cloud_dir, &d.path),
         "files": d.files,
         "folders": d.folders,
     })

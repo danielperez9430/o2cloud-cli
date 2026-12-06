@@ -37,7 +37,7 @@
 - `error`: only on failure, last.
 - `dry_run`: on commands with `--dry-run`.
 
-Items are written as they come: `ls -a --json` on 300,000 files takes 0.4 s and 124 MB, where 1.9 took 0.7 s and 458 MB. A run that is killed leaves the items done so far (the object then lacks its end).
+Items are written as they come: `ls -a --json` on 300,000 files takes 0.4 s and 124 MB, where 1.9 took 0.7 s and 458 MB. A run that is cancelled or crashes still closes the object, with its error; to follow a long run as it goes, read `--format jsonl`, whose lines are written one by one.
 
 ```sh
 # 1.x                                  # 2.0

@@ -59,7 +59,8 @@ pub fn retry_fields(
 /// The file a transfer future is working on, for `progress` events and
 /// its SHA-256 (see `track`).
 pub struct FileProgress {
-    /// `{"local": …}` or `{"name": …}`: how `progress` names it.
+    /// `{"local": …}` (absolute) or `{"rel": …}`: how `progress` names it,
+    /// as the file's item does.
     key: serde_json::Value,
     size: AtomicU64,
     moved: AtomicU64,

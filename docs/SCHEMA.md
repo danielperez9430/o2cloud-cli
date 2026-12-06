@@ -19,7 +19,7 @@ One compact object (use `jq` for indentation), keys in this order:
 - `summary`: counts and totals (`{}` if none).
 - `error`: only if the run failed, last. A run that fails halfway still gives the items it got through.
 
-Items are written as they come, so a large listing doesn't wait for (or hold in memory) the whole account, and a run that is killed leaves the items done so far (the object then lacks its end).
+Items are written as they come, so a large listing doesn't wait for (or hold in memory) the whole account, and a run that is cancelled (Ctrl-C, SIGTERM) or crashes still ends its output, with the error. A run that is killed (SIGKILL) leaves, with `jsonl`, every line written so far; with `json` the object is buffered (64 KB at a time), so use `jsonl` to follow a long run.
 
 ## `--format jsonl`
 
@@ -31,9 +31,9 @@ Items are written as they come, so a large listing doesn't wait for (or hold in 
 {"event":"end","summary":{ ... },"error":{ ... }}
 ```
 
-- `start`: first, with `files` and `bytes` when known beforehand (null otherwise).
+- `start`: first, with `files` and `bytes` when known beforehand (null otherwise: `upload-zip` starts with its `zipping` phase, before the zip exists). A `retry` before the run knows its totals comes right after `start`.
 - `item`: an item, as in `items` above.
-- `progress`: a transfer's bytes so far (at most every 250 ms per file): `rel` (directory commands) or `local`, `bytes`, `size`.
+- `progress`: a transfer's bytes so far (at most every 250 ms per file): `rel` (directory commands) or `local` (absolute), the same as the file's item, then `bytes`, `size`.
 - `retry`: a request tried again: `reason` (`busy`, `server`, `connection`, `validating`, `outage`), `attempt`, `wait_ms`, `status` and `sapi_code` (null when not known), and `name` for a file's transfer.
 - `waiting`: waiting for a file the server hasn't confirmed: `name`, `reason` (`unanswered`, `validating`), `patience_s`.
 - `phase`: a step of `upload-zip`: `phase` (`zipping`, `zipped`, `zip_kept`), with `files`, `bytes`, `local`, `size` as they apply.
@@ -46,7 +46,7 @@ Items are written as they come, so a large listing doesn't wait for (or hold in 
  "exit_code":7,"run":"3fa9c1d2","status":502,"sapi_code":null}
 ```
 
-- `code`: `network`, `auth_failed`, `config`, `login_window`, `invalid`, `io`, `server_error`, `api_error`, `not_found`, `ambiguous`, `session_expired`, `not_logged_in`, `conflict`, `partial_failure`, `bad_response`, `cancelled`.
+- `code`: `network`, `auth_failed`, `config`, `login_window`, `invalid`, `io`, `server_error`, `api_error`, `not_found`, `ambiguous`, `session_expired`, `not_logged_in`, `conflict`, `partial_failure`, `bad_response`, `cancelled`; `crash` (exit 101) for a bug. An item's error may also be `not_done`: a file the run never got to, because it stopped (the run's own error says why).
 - `retryable`: whether running the same command again may well work.
 - `exit_code`: the process's exit status (below).
 - `status`, `sapi_code`: the HTTP status and SAPI code (e.g. `MED-1017`) the server answered, null when there was none.
@@ -61,7 +61,7 @@ One meaning per name, in every command:
 
 | Field | Meaning |
 |---|---|
-| `kind` | `file`, `folder`, `link`, `label`, `account` |
+| `kind` | `file`, `folder`, `link`, `label`, `account`; `null` only for an `rm` target that failed (not found, or not known) |
 | `action` | what was done (below); absent in listings |
 | `reason` | why an item was skipped: `same`, `older`, `differs`, `empty` |
 | `ids` | the cloud IDs, always a list: one for a file or folder, several for a file stored in parts; empty for what has none yet (a dry run's new files, a failed upload) |
@@ -75,7 +75,7 @@ One meaning per name, in every command:
 | `type` | `picture`, `video`, `audio`, `file` |
 | `error` | an error object (above) |
 
-Actions: `uploaded`, `updated`, `downloaded`, `resumed`, `skipped`, `conflict`, `failed`, `deleted` (to the trash), `purged` (for good), `restored`, `created`, `exists`, `copied`, `moved`, `renamed`, `shared`, `unshared`, `fixed`, `found`. A dry run (`dry_run: true`) uses the same words for what it would do.
+Actions: `uploaded`, `updated`, `downloaded`, `resumed`, `skipped`, `conflict`, `failed`, `deleted` (to the trash), `purged` (for good), `restored`, `created`, `exists`, `copied`, `moved`, `renamed`, `shared`, `unshared`, `fixed`, `found`. A dry run (`dry_run: true`) uses the same words for what it would do; `resumed` is only a dry run's (a real run says `uploaded` or `downloaded` for a file it resumed).
 
 ## Summary
 
@@ -104,9 +104,9 @@ For commands that act on files, how many there were (`files`), a count for each 
 | `rm` | each target, `action` `deleted`, or `failed` with `target` (as given) and `error` | `deleted`, `failed` |
 | `upload`, `upload-zip` | each file, the same for one as for several: `action`, `reason`, `ids`, `name`, `path`, `folderid`, `local`, `size`, and `sha256`, `replaced`, `duplicates`, `duplicates_trashed`, `modified` and `existing` (`ids`, `size`, `modified`: what was already there, on a conflict) as they apply | `files`, `uploaded`, `updated`, `skipped`, `conflict`, `failed`, `bytes`; `upload-zip` adds `zip` (`local`, `size`, `kept`) |
 | `upload-zip --discard` | the zip deleted, if one was kept: `action` `deleted`, `local` (the directory), `size` | `discarded` |
-| `upload-dir` | as `upload`, with `rel`; what `--delete` sent to the trash: `kind`, `action` `deleted` (or `failed`), `ids`, `path`, `files`, `folders` | `files`, `uploaded`, `updated`, `resumed`, `skipped`, `conflict`, `failed`, `bytes` (null in a dry run), `not_done`, `beyond_limits`, `new_folders`; with `--delete`, `deleted`, `deleted_folders`, and in a real run `delete_failed`, `delete_withheld` |
+| `upload-dir` | as `upload`, with `rel`; what `--delete` sent to the trash: `kind`, `action` `deleted` (or `failed`), `ids`, `name`, `path`, `files`, `folders` | `files` (every file, those beyond O2 Cloud's limits too), `uploaded`, `updated`, `resumed` (dry run), `skipped`, `conflict`, `failed`, `bytes` (null in a dry run), `not_done` (real run: files left when the session expired, `failed` items with code `session_expired`, not counted in `failed`), `beyond_limits`, `new_folders`; with `--delete`, `deleted`, `deleted_folders`, and in a real run `delete_failed`, `delete_withheld` |
 | `download` | the file, `action` `downloaded`, with `local` | `downloaded`, `bytes` |
-| `download-dir` | each file: `action`, `reason`, `ids`, `name`, `path`, `folderid`, `local`, `rel`, `size`, `renamed` | `files`, `downloaded`, `resumed`, `skipped`, `failed`, `bytes` |
+| `download-dir` | each file: `action`, `reason`, `ids`, `name`, `path` (with `--label`, the file's own; null for one not listed yet), `folderid`, `local`, `rel`, `size`, `renamed` | `files`, `downloaded`, `resumed` (dry run), `skipped`, `failed`, `bytes` |
 | `trash list` | `kind`, `ids`, `name`, `type`, `size`, `deleted`, `expires`, `origin` | `folders`, `files`, `trash_size`, `trash_expiry_minutes`, `truncated` |
 | `trash restore` | each, `action` `restored`/`failed`, with `folderid`, `path` | `restored`, `failed`, `verified`, `warnings` |
 | `trash rm` | each, `action` `purged`/`failed` | `purged`, `failed`, `verified` |

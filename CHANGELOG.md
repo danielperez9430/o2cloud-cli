@@ -14,8 +14,8 @@ All notable changes to o2cloud-cli will be documented in this file.
   A run that fails halfway gives its items and then its error; a failed
   file's error is an object. Compact, not indented.
 - Items are written as they come: `ls -a --json` on 300,000 files takes
-  0.4 s and 124 MB (1.9: 0.7 s and 458 MB), and a run that is killed
-  leaves what it did.
+  0.4 s and 124 MB (1.9: 0.7 s and 458 MB). A run that is cancelled or
+  crashes still closes its output, with the error.
 - `--format human|json|jsonl` on every command (`--json` and
   `--json-lines` are its aliases, and now global). Events: `start`,
   `item`, `progress`, `retry` (one shape: `reason`, `attempt`,
@@ -25,8 +25,11 @@ All notable changes to o2cloud-cli will be documented in this file.
   `sapi_code`). A mistake in the command line is an `invalid` error in
   JSON when a JSON format was asked for.
 - Ctrl-C and SIGTERM end the run with `cancelled`, exit 130, closing the
-  JSON; so does answering no to a confirmation (`rm -r`, `trash rm`,
+  JSON (within 2 s even when the program reading it stopped reading);
+  so does answering no to a confirmation (`rm -r`, `trash rm`,
   `trash empty`, Quit at an upload conflict), which exited 0 or 2.
+- `rename` to the name a file already has sends nothing and says
+  `skipped` (as for a folder).
 - Removed: `upload --skip-existing` (use `--on-conflict skip`),
   `download-dir --skip-existing`, the `fix-jpeg` alias (`fix`),
   `ls -s uploaded` (`-s added`) and `login --phone`.
