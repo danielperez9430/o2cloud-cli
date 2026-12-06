@@ -2,6 +2,16 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.9.1] — 2026-12-06
+
+### Fixed
+- Windows: the CLI asks for an 8 MB main stack, as Linux and macOS give,
+  instead of Windows' 1 MB, which its async code could overflow (a debug
+  build did so on most commands; release builds had less room to spare).
+- Windows: a run waiting for another to finish renewing the session
+  gave up as that one let go, as Windows refuses for a moment to create
+  a file still being deleted ("access denied"); it now waits as meant.
+
 ## [1.9.0] — 2026-12-06
 
 ### Added
