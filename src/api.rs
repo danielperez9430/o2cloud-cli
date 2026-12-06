@@ -1738,7 +1738,8 @@ impl O2Client {
         let url = format!("{}/sapi/media", BASE_URL);
         let payload = serde_json::json!({
             "data": {
-                "fields": ["name", "size", "folderid", "url", "creationdate", "modificationdate"]
+                "fields": ["name", "size", "folderid", "url", "creationdate", "modificationdate",
+                           "uploaded"]
             }
         });
         let mut query = vec![
@@ -1823,7 +1824,8 @@ impl O2Client {
         let body = serde_json::json!({
             "data": {
                 "ids": ids,
-                "fields": ["name", "size", "folderid", "url", "creationdate", "modificationdate"]
+                "fields": ["name", "size", "folderid", "url", "creationdate", "modificationdate",
+                           "uploaded"]
             }
         });
         let request = || async {
@@ -1895,7 +1897,7 @@ impl O2Client {
             "data": {
                 "ids": ids,
                 "fields": ["name", "size", "folderid", "url", "creationdate",
-                           "modificationdate", "exif", "thumbnails"]
+                           "modificationdate", "uploaded", "exif", "thumbnails"]
             }
         });
         let request = || async {
@@ -3895,10 +3897,16 @@ pub struct MediaItem {
     pub size: Option<u64>,
     #[serde(default)]
     pub url: Option<String>,
-    /// When the file was uploaded, in Unix milliseconds. Sent even when
-    /// not asked for (asking for it is rejected).
+    /// When the file last changed in the cloud, in Unix milliseconds: its
+    /// upload, or a later rename or move (checked live). Sent even when not
+    /// asked for (asking for it is rejected).
     #[serde(default, deserialize_with = "deserialize_optional_timestamp")]
     pub date: Option<u64>,
+    /// When the file was added to the account, in Unix milliseconds: a
+    /// rename doesn't change it (checked live). It is what the web's
+    /// gallery sorts by in its "added date" view.
+    #[serde(default, deserialize_with = "deserialize_optional_timestamp")]
+    pub uploaded: Option<u64>,
     /// When the file itself was created (for a photo, when it was taken),
     /// in Unix milliseconds.
     #[serde(default, deserialize_with = "deserialize_optional_timestamp")]
@@ -3919,6 +3927,7 @@ impl MediaItem {
             folderid: self.folderid,
             size: self.size,
             date: self.date,
+            uploaded: self.uploaded,
             creationdate: self.creationdate,
             modificationdate: self.modificationdate,
         }
@@ -3934,6 +3943,7 @@ impl MediaItem {
             size: item.size,
             url: None,
             date: item.date,
+            uploaded: item.uploaded,
             creationdate: item.creationdate,
             modificationdate: item.modificationdate,
         }
@@ -4669,9 +4679,11 @@ mod tests {
     fn test_media_item_cache_round_trip() {
         let item: MediaItem = serde_json::from_str(
             r#"{"id":"7","name":"a.jpg","folder":3,"size":10,"url":"https://x/y",
-                "date":1700000000000,"creationdate":1600000000000,"etag":"e"}"#,
+                "date":1700000000000,"creationdate":1600000000000,"etag":"e",
+                "uploaded":1650000000000}"#,
         )
         .unwrap();
+        assert_eq!(item.uploaded, Some(1650000000000));
         let cached = item.to_cached();
         let json = serde_json::to_string(&cached).unwrap();
         let back = MediaItem::from_cached(&serde_json::from_str(&json).unwrap());
@@ -4680,8 +4692,8 @@ mod tests {
             (7, Some("a.jpg"), Some(3), Some(10))
         );
         assert_eq!(
-            (back.date, back.creationdate),
-            (item.date, item.creationdate)
+            (back.date, back.creationdate, back.uploaded),
+            (item.date, item.creationdate, Some(1650000000000))
         );
         // Download URLs expire, so they aren't cached
         assert_eq!(back.url, None);

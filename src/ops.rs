@@ -30,6 +30,9 @@ pub enum SortKey {
     Name,
     Size,
     Date,
+    // When the file was added to the account (the web's "added date").
+    #[value(alias = "uploaded")]
+    Added,
 }
 
 /// Display options for `ls`.
@@ -247,6 +250,21 @@ fn file_date(item: &crate::api::MediaItem) -> Option<u64> {
     item.creationdate.or(item.date)
 }
 
+/// When the file was added to the account; for a file listed before
+/// O2 Cloud said so, when it last changed there. Unix milliseconds.
+fn added_date(item: &crate::api::MediaItem) -> Option<u64> {
+    item.uploaded.or(item.date)
+}
+
+/// The date `ls -l` shows: when the file was added with `-s added`,
+/// else `file_date`.
+fn shown_date(item: &crate::api::MediaItem, opts: &ListOptions) -> Option<u64> {
+    match opts.sort {
+        SortKey::Added => added_date(item),
+        _ => file_date(item),
+    }
+}
+
 fn format_date(ms: Option<u64>) -> String {
     match ms {
         Some(ms) => {
@@ -287,6 +305,7 @@ fn sort_files(files: &mut [&crate::api::MediaItem], opts: &ListOptions) {
             SortKey::Name => None,
             SortKey::Size => m.size,
             SortKey::Date => file_date(m),
+            SortKey::Added => added_date(m),
         };
         let name = m.name.as_deref().unwrap_or("");
         (primary, name.to_lowercase(), name.to_string())
@@ -350,6 +369,7 @@ fn file_json(item: &crate::api::MediaItem, path: Option<String>) -> serde_json::
         "name": item.name,
         "size": item.size,
         "date": format_date_iso(file_date(item)),
+        "added": format_date_iso(item.uploaded),
     });
     if let Some(path) = path {
         v["path"] = path.into();
@@ -485,7 +505,7 @@ fn print_folder_contents(tree: &Tree, target: u64, opts: &ListOptions) {
         let name = item.name.as_deref().unwrap_or("?");
         let size = item.size.map(format_size).unwrap_or_else(|| "-".into());
         if opts.long {
-            let date = format_date(file_date(item));
+            let date = format_date(shown_date(item, opts));
             println!("  {:<id_width$}  {:>9}  {}  {}", item.id, size, date, name);
         } else {
             println!("  {:<id_width$}  {:>9}  {}", item.id, size, name);
@@ -539,7 +559,13 @@ fn print_flat_all(tree: &Tree, target: u64, opts: &ListOptions) {
     if opts.long {
         println!(
             "{:<id_width$}  {:>9}  {:<16}  PATH",
-            "ID", "SIZE", "DATE (UTC)"
+            "ID",
+            "SIZE",
+            if opts.sort == SortKey::Added {
+                "ADDED (UTC)"
+            } else {
+                "DATE (UTC)"
+            }
         );
         println!("{:<id_width$}  {:>9}  {:<16}  ──", "──", "──", "──");
     } else {
@@ -550,7 +576,7 @@ fn print_flat_all(tree: &Tree, target: u64, opts: &ListOptions) {
     for item in &files {
         let size = item.size.map(format_size).unwrap_or_else(|| "-".into());
         if opts.long {
-            let date = format_date(file_date(item));
+            let date = format_date(shown_date(item, opts));
             println!(
                 "{:<id_width$}  {:>9}  {}  {}",
                 item.id,
@@ -609,7 +635,7 @@ fn print_tree(tree: &Tree, current: u64, prefix: &str, is_last: bool, opts: &Lis
         let fname = item.name.as_deref().unwrap_or("?");
         let size = item.size.map(format_size).unwrap_or_else(|| "-".into());
         if opts.long {
-            let date = format_date(file_date(item));
+            let date = format_date(shown_date(item, opts));
             println!("{}{}📄 {}  ({}, {})", new_prefix, conn, fname, size, date);
         } else {
             println!("{}{}📄 {}  ({})", new_prefix, conn, fname, size);
@@ -2086,6 +2112,7 @@ async fn upload_local_file(
                     folderid: Some(folder_id),
                     size: Some(*len),
                     date: now_ms,
+                    uploaded: now_ms,
                     creationdate: modified_ms.or(now_ms),
                     modificationdate: modified_ms.or(now_ms),
                 });
@@ -4289,6 +4316,9 @@ pub async fn upload_dir(
         if opts.dry_run { 0 } else { file_count as u64 },
         total_size,
     );
+    // What was uploaded or updated is listed as it happens on a run that
+    // mirrors; with `-v` otherwise.
+    let changes_by_default = opts.update;
     let mut results: Vec<(usize, serde_json::Value, Result<FileOutcome, O2Error>)> =
         futures_util::stream::iter(files)
             .map(|(i, file_path, parent_o2)| {
@@ -4322,7 +4352,7 @@ pub async fn upload_dir(
                             "  [{}/{}] 📄 {} ({})",
                             i + 1,
                             file_count,
-                            name,
+                            local_path_in(local_dir, file_path),
                             format_size(size)
                         );
                     }
@@ -4336,7 +4366,7 @@ pub async fn upload_dir(
                     if file_meta_ok && is_empty_image(&name, size) {
                         crate::detail!(
                             "  ∅ {} is empty: skipped (O2 Cloud rejects empty images)",
-                            name
+                            local_path_in(local_dir, file_path)
                         );
                         result["empty"] = true.into();
                         if opts.dry_run {
@@ -4392,20 +4422,25 @@ pub async fn upload_dir(
                     }
                     if let (true, Some(decision)) = (opts.dry_run, &decision) {
                         match &decision {
-                            Decision::New => crate::detail!("  + {}", local),
+                            Decision::New => say_change(opts.update, &format!("  + {}", local)),
                             Decision::Changed { .. } => {
-                                crate::detail!("  ↻ {} (changed locally)", local)
+                                // Only with --update or --on-conflict overwrite:
+                                // a replacement is always said.
+                                crate::info!("  ↻ {} (changed locally)", local)
                             }
-                            Decision::Resume => crate::detail!("  … {} (parts missing)", local),
+                            Decision::Resume => {
+                                say_change(opts.update, &format!("  … {} (parts missing)", local))
+                            }
                             Decision::Differs { .. } if policy == OnConflict::Skip => {
                                 crate::detail!(
                                     "  ≠ {} (another size than in the cloud: left alone)",
                                     local
                                 )
                             }
-                            Decision::Differs { .. } => crate::detail!(
+                            // As the real run warns of it.
+                            Decision::Differs { .. } => crate::info!(
                                 "  ≠ {} (another size than in the cloud: a conflict, see \
-                             --on-conflict)",
+                                 --on-conflict)",
                                 local
                             ),
                             _ => {}
@@ -4496,10 +4531,6 @@ pub async fn upload_dir(
                             Err(O2Error::Conflict(repeated.clone().unwrap_or_default()))
                         }
                         Some(Decision::Changed { old }) => {
-                            crate::detail!(
-                                "  ↻ {} changed locally: replacing the cloud's copy",
-                                local
-                            );
                             replace_file(
                                 client, auth, file_path, &name, size, modified, folder, opts, &old,
                             )
@@ -4556,12 +4587,12 @@ pub async fn upload_dir(
                     match &uploaded {
                         Err(O2Error::SessionExpired) => {
                             if !expired.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                                crate::warn!("  ✗ The session expired while uploading {}", name);
+                                crate::warn!("  ✗ The session expired while uploading {}", local);
                             }
                         }
                         Err(e) => {
                             let e = crate::redact::text(&e.to_string());
-                            crate::warn!("  ⚠ Upload failed for {}: {}", name, e);
+                            crate::warn!("  ⚠ Upload failed for {}: {}", local, e);
                             crate::log::warn(
                                 "upload-dir",
                                 "file failed",
@@ -4586,6 +4617,12 @@ pub async fn upload_dir(
             .map(|file| async move {
                 let mut done = file.await;
                 describe(&mut done.1, &done.2);
+                if let Some(line) = change_line(&done.2, done.1["local"].as_str().unwrap_or("?")) {
+                    // A replacement is always said (--on-conflict
+                    // overwrite does it without --update too).
+                    let replaced = matches!(done.2, Ok(FileOutcome::Updated(..)));
+                    say_change(changes_by_default || replaced, &line);
+                }
                 crate::events::emit("file", done.1.clone());
                 let (_, result, outcome) = &done;
                 let moved = match outcome {
@@ -4673,7 +4710,10 @@ pub async fn upload_dir(
     let mut results = results;
     if opts.dry_run {
         for d in &plan.deletions {
-            crate::detail!("  − {}{}", d.path, if d.is_folder { "/" } else { "" });
+            say_change(
+                opts.update,
+                &format!("  − {}{}", d.path, if d.is_folder { "/" } else { "" }),
+            );
             let entry = deletion_entry(d, "delete", true);
             crate::events::emit("file", entry.clone());
             if json {
@@ -4714,15 +4754,10 @@ pub async fn upload_dir(
         if mirror.is_some() {
             crate::info!(
                 "  --delete would move to the trash {} file(s) and {} folder(s) \
-                 the cloud folder has and {} doesn't{}",
+                 the cloud folder has and {} doesn't",
                 to_delete,
                 folders_to_delete,
                 local_dir.display(),
-                if plan.deletions.is_empty() || crate::ui::level() >= 2 {
-                    ""
-                } else {
-                    "; -v lists them"
-                }
             );
         }
         if json {
@@ -5240,6 +5275,39 @@ fn deletion_entry(d: &mirror::Deletion, action: &str, dry_run: bool) -> serde_js
         entry["dry_run"] = true.into();
     }
     entry
+}
+
+/// The line `upload-dir` prints for a file it changed in the cloud:
+/// `+ path` for one uploaded (in parts, or resumed, said), `↻ path` for
+/// one updated. `None` for the rest: already there, left alone, empty,
+/// failed (failures and conflicts are warnings of their own).
+fn change_line(outcome: &Result<FileOutcome, O2Error>, local: &str) -> Option<String> {
+    let parts = |up: &Uploaded| match (up.parts, up.skipped) {
+        (0, _) => String::new(),
+        (n, 0) => format!(" ({} parts)", n),
+        (n, skipped) => format!(
+            " (resumed: {} of {} parts sent)",
+            n.saturating_sub(skipped),
+            n
+        ),
+    };
+    match outcome {
+        // An empty image has no IDs: nothing was sent.
+        Ok(FileOutcome::Uploaded(up)) if up.skipped < up.ids.len() => {
+            Some(format!("  + {}{}", local, parts(up)))
+        }
+        Ok(FileOutcome::Updated(up, _)) => Some(format!("  ↻ {}{}", local, parts(up))),
+        _ => None,
+    }
+}
+
+/// Print a change line: by default on a run that mirrors (`--update`),
+/// where seeing what changed is the point; else with `-v`, so a first
+/// upload of many files doesn't print a line each.
+fn say_change(by_default: bool, line: &str) {
+    if crate::ui::level() >= if by_default { 1 } else { 2 } {
+        crate::ui::line(line);
+    }
 }
 
 /// Fill in an `upload-dir` entry from what became of its file: `action`,
@@ -8954,6 +9022,113 @@ mod tests {
         let (files, total, size) = select_files(media.iter(), &opts);
         assert_eq!(ids(&files), [2]);
         assert_eq!((total, size), (2, 40));
+    }
+
+    #[test]
+    fn test_sort_by_added() {
+        // 1 was added first but renamed last (its `date` moved on); 4 was
+        // listed before O2 Cloud said when it was added.
+        let media: Vec<crate::api::MediaItem> = serde_json::from_str(
+            r#"[
+                {"id": 1, "name": "a.jpg", "date": 9000, "uploaded": 1000, "creationdate": 500},
+                {"id": 2, "name": "b.jpg", "date": 2000, "uploaded": 2000, "creationdate": 100},
+                {"id": 3, "name": "c.jpg", "date": 3000, "uploaded": 3000, "creationdate": 900},
+                {"id": 4, "name": "d.jpg", "date": 2500}
+            ]"#,
+        )
+        .unwrap();
+        let ids = |files: &[&crate::api::MediaItem]| files.iter().map(|m| m.id).collect::<Vec<_>>();
+        let added = ListOptions {
+            sort: SortKey::Added,
+            ..list_opts()
+        };
+        assert_eq!(ids(&select_files(media.iter(), &added).0), [1, 2, 4, 3]);
+        // Newest first, and the limit keeps the newest.
+        let newest = ListOptions {
+            reverse: true,
+            limit: Some(2),
+            ..added.clone()
+        };
+        assert_eq!(ids(&select_files(media.iter(), &newest).0), [3, 4]);
+        // `-s date` still goes by when it was taken or created.
+        let by_date = ListOptions {
+            sort: SortKey::Date,
+            ..list_opts()
+        };
+        assert_eq!(ids(&select_files(media.iter(), &by_date).0), [2, 1, 3, 4]);
+
+        // `-l` shows the date sorted on.
+        assert_eq!(shown_date(&media[0], &added), Some(1000));
+        assert_eq!(shown_date(&media[0], &by_date), Some(500));
+        assert_eq!(shown_date(&media[0], &list_opts()), Some(500));
+        assert_eq!(shown_date(&media[3], &added), Some(2500));
+
+        // JSON has both.
+        let v = file_json(&media[0], None);
+        assert_eq!(v["date"], "1970-01-01T00:00:00Z");
+        assert_eq!(v["added"], "1970-01-01T00:00:01Z");
+        // Not said by O2 Cloud: null, not the last change.
+        assert!(file_json(&media[3], None)["added"].is_null());
+        let none: crate::api::MediaItem = serde_json::from_str(r#"{"id": 5}"#).unwrap();
+        assert!(file_json(&none, None)["added"].is_null());
+    }
+
+    #[test]
+    fn test_change_line() {
+        let up = |ids: Vec<u64>, parts: usize, skipped: usize, empty: bool| Uploaded {
+            ids,
+            parts,
+            skipped,
+            empty,
+            sent: Vec::new(),
+            trashed: Vec::new(),
+            duplicates: Vec::new(),
+        };
+        let line = |o: Result<FileOutcome, O2Error>| change_line(&o, "sub/a.txt");
+        assert_eq!(
+            line(Ok(FileOutcome::Uploaded(up(vec![1], 0, 0, false)))).as_deref(),
+            Some("  + sub/a.txt")
+        );
+        assert_eq!(
+            line(Ok(FileOutcome::Uploaded(up(vec![1, 2, 3], 3, 0, false)))).as_deref(),
+            Some("  + sub/a.txt (3 parts)")
+        );
+        assert_eq!(
+            line(Ok(FileOutcome::Uploaded(up(vec![1, 2, 3], 3, 2, false)))).as_deref(),
+            Some("  + sub/a.txt (resumed: 1 of 3 parts sent)")
+        );
+        assert_eq!(
+            line(Ok(FileOutcome::Updated(up(vec![7], 0, 0, false), vec![1]))).as_deref(),
+            Some("  ↻ sub/a.txt")
+        );
+        assert_eq!(
+            line(Ok(FileOutcome::Updated(
+                up(vec![7, 8], 2, 0, false),
+                vec![1]
+            )))
+            .as_deref(),
+            Some("  ↻ sub/a.txt (2 parts)")
+        );
+        // Nothing for what didn't change in the cloud.
+        assert_eq!(
+            line(Ok(FileOutcome::Uploaded(up(vec![1], 0, 1, false)))),
+            None
+        );
+        assert_eq!(
+            line(Ok(FileOutcome::Uploaded(up(vec![1, 2], 2, 2, false)))),
+            None
+        );
+        assert_eq!(
+            line(Ok(FileOutcome::Uploaded(up(vec![], 0, 0, true)))),
+            None
+        );
+        assert_eq!(line(Ok(FileOutcome::Older(vec![1]))), None);
+        assert_eq!(line(Ok(FileOutcome::Differs(vec![1], false))), None);
+        assert_eq!(
+            line(Ok(FileOutcome::Conflict(vec![1], false, 3, None))),
+            None
+        );
+        assert_eq!(line(Err(O2Error::Api("x".into()))), None);
     }
 
     #[test]

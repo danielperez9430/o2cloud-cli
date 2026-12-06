@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// Bumped when the format changes; an older file is ignored (2: files
-/// carry `modificationdate`).
-const VERSION: u32 = 2;
+/// carry `modificationdate`; 3: `uploaded`).
+const VERSION: u32 = 3;
 
 /// After this long the whole account is listed again, in case the change
 /// log ever missed something.
@@ -52,6 +52,9 @@ pub struct CachedItem {
     pub folderid: Option<u64>,
     pub size: Option<u64>,
     pub date: Option<u64>,
+    /// When the file was added to the account (`MediaItem::uploaded`).
+    #[serde(default)]
+    pub uploaded: Option<u64>,
     pub creationdate: Option<u64>,
     pub modificationdate: Option<u64>,
 }
@@ -277,6 +280,7 @@ mod tests {
             folderid: Some(9),
             size: Some(3),
             date: Some(1),
+            uploaded: Some(1),
             creationdate: Some(1),
             modificationdate: Some(1),
         }

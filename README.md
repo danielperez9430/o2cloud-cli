@@ -163,7 +163,8 @@ o2cloud ls 12345678            # a folder by ID
 o2cloud ls -t                  # tree view
 o2cloud ls -a                  # every file, flat
 o2cloud ls -a /Photos          # every file under /Photos
-o2cloud ls -l -s date -r       # with dates, newest first
+o2cloud ls -l -s date -r       # with dates, newest first (-s sorts oldest first; -r reverses it)
+o2cloud ls -a -l -s added -r --limit 20   # the last 20 files added to the account
 o2cloud ls -s size -r --limit 10   # the 10 biggest files
 o2cloud ls -n '*.heic'         # only names matching a pattern
 o2cloud ls --json | jq '.files[].id'   # JSON for scripts
@@ -186,7 +187,7 @@ o2cloud upload-dir ./holidays                    # again: skips what's already t
 o2cloud upload-dir ./holidays --ext jpg,mp4      # only these extensions
 o2cloud upload-dir ./holidays --update --dry-run # what changed since the last upload
 o2cloud upload-dir ./holidays --update           # upload new and changed files
-o2cloud upload-dir ./holidays --update --delete --dry-run -v  # what mirroring would delete
+o2cloud upload-dir ./holidays --update --delete --dry-run  # what mirroring would upload, update and delete
 o2cloud upload-dir ./holidays --update --delete  # mirror: also trash what is no longer local
 o2cloud upload-zip ./project                     # uploads project.zip (run again to carry on if it fails)
 o2cloud upload ./disk.iso                        # over 4 GB: disk.iso.001, disk.iso.002, …
@@ -435,8 +436,8 @@ $ o2cloud mkdir -p /Backups --json 2>/dev/null
 { "id": 12345679, "path": "/Backups", "created": false }
 ```
 
-- `ls`: `path`, `folders` (`id`, `name`, and the `files` and `size` they hold, `null` with `--folder-only`) and `files` (`id`, `name`, `size`, `date`). `ls -a --json` is a list of files with their `path`.
-- `find`: `folders` (`id`, `name`, `path`) and `files` (`id`, `name`, `size`, `date`, `path`), as in `ls --json`.
+- `ls`: `path`, `folders` (`id`, `name`, and the `files` and `size` they hold, `null` with `--folder-only`) and `files` (`id`, `name`, `size`, `date`, `added`). `date` is when the file was taken or created (else when it was uploaded), `added` when it was added to the account, as the web's "added date" (a rename or move doesn't change it; a copy is added when it's made). `ls -a --json` is a list of files with their `path`.
+- `find`: `folders` (`id`, `name`, `path`) and `files` (`id`, `name`, `size`, `date`, `added`, `path`), as in `ls --json`.
 - `upload` and `upload-zip`: one object for one file, a list for several: `local` (the path given), `name`, `folderid`, `size`, `action` (`uploaded`, `skipped` if it was already there, `updated` with `replaced`, `differs`, `conflict` with `cloud` and `modified`, or `failed` with `error` for one of several), `ids` (always a list), `skipped`, and `id` (or `parts`, one ID per part, for a file uploaded in parts). If a single file fails (other than a conflict), there's no entry: stdout has the JSON error instead. Use the IDs in scripts: a new upload takes up to a minute to show up in `ls`, `find` and paths, but `rm`, `mv`, `rename`, `cp`, `share` and `download` accept its ID right away (waiting a few seconds for the server if needed).
 - `upload-dir`: an array with one object per file: `local` (its path inside the directory), `name`, `folderid`, `size`, `skipped`, and `id` (or `parts`), or `error` if that file failed. An empty image isn't sent: it has `"skipped": true, "empty": true` and no `id`. Each entry also has `ids` (always a list) and `action`: `uploaded`, `skipped`, `empty`, `failed`, `differs` (another size than in the cloud, left alone with `--on-conflict skip`), `conflict` (another size, not uploaded), `updated` (plus `replaced`, the IDs of the old version now in the trash) or, with `--update`, `older`. An `older` entry has the cloud copy's `id`, and a `differs` entry its `id`, or `parts` if it's in parts. With `--dry-run` the entries have `"dry_run": true`, no `skipped`, and `action` is what it would do: `upload`, `update` (plus `replaces`), `resume`, `unchanged`, `differs`, `conflict`, `older`, `empty`, or `failed` for a file beyond O2 Cloud's limits; `folderid` is `null` for a folder that doesn't exist yet. With `--delete`, each file or folder moved to the trash has an entry with `action` `deleted` (`delete` with `--dry-run`, `failed` with an `error`), `cloud` (its path inside the uploaded folder), `id`, `folder` (`true` for a folder), `files` (how many files it held) and `folders` (how many folders, itself included); the `--json-lines` summary adds `deleted`, `deleted_folders`, `delete_failed` and `delete_withheld` (why deletions were held back, if they were; `delete` and `delete_folders` with `--dry-run`). A file there more than once (its parts, or under its very name, all alike) has `duplicates` (the extra copies' IDs: with `--dry-run`, or those left in a real run) and `duplicates_trashed` when they went to the trash.
 - `download`: `id` (or `parts`, for a file uploaded in parts), `ids`, `name`, `path` (where it was saved, absolute), `size` and `"action": "downloaded"`.
@@ -525,7 +526,7 @@ and attach the `o2cloud-report-….zip` it writes to an [issue](https://github.c
 
 Every error ends with the run's ID (`… [run 3fa9c1d2]`), which finds its log. Each run keeps a small log in the cache folder (`~/Library/Caches/o2cli/logs` on macOS, `~/.cache/o2cli/logs` on Linux, `%LOCALAPPDATA%\o2cli\logs` on Windows): the last 10 runs of commands that change or transfer something (`ls`, `find`, `status` and the like keep none), at most 5 MB each (50 MB with `--debug`; past that, only warnings and errors), removed by `o2cloud logout`. `O2CLOUD_LOG_FILE=0` turns it off.
 
-Long transfers show a progress bar (files, bytes, speed, time left); `-v` adds a line for each file, and `-q` shows only warnings and errors. To see what a command does step by step (each request, retries, and why each file is uploaded, skipped or left alone), add `--debug`: it shows it on stderr and keeps it in the run log in full. `O2CLOUD_LOG=debug` does the same for apps and scripts, and `O2CLOUD_TRACE=1` shows only the requests. Session keys, tokens and signed download links never appear, on screen or in the logs; nor does your phone number in logs, reports or error messages (`status` and `login` show it, as they're meant to).
+Long transfers show a progress bar (files, bytes, speed, time left); `-v` adds a line for each file, and `-q` shows only warnings and errors. `upload-dir --update` (and `--delete`) always lists what it changed: `+ path` for a file uploaded, `↻ path` for one updated, `🗑 path` for one moved to the trash; files already there aren't listed (`-v` adds them, as `=`). On a first `--update` of a large folder that is a line per file; `-q` hides them. Without `--update` those lines come with `-v` (a replacement is always listed). `--dry-run` lists what it would do: `+`, `↻`, `…` to resume, `−` to trash. To see what a command does step by step (each request, retries, and why each file is uploaded, skipped or left alone), add `--debug`: it shows it on stderr and keeps it in the run log in full. `O2CLOUD_LOG=debug` does the same for apps and scripts, and `O2CLOUD_TRACE=1` shows only the requests. Session keys, tokens and signed download links never appear, on screen or in the logs; nor does your phone number in logs, reports or error messages (`status` and `login` show it, as they're meant to).
 
 </details>
 
