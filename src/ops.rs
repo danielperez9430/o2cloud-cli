@@ -139,6 +139,74 @@ mod tests {
     }
     use super::*;
 
+    #[test]
+    fn test_upload_item() {
+        let root = std::env::temp_dir();
+        // A file in parts, from upload-dir: `ids`, `rel`, `path`, absolute
+        // `local`; schema 1's fields gone.
+        let e = serde_json::json!({
+            "local": "sub/a.bin", "name": "a.bin", "folderid": 9, "size": 5,
+            "skipped": false, "action": "uploaded", "parts": [1, 2], "ids": [1, 2],
+        });
+        let v = upload_item(e, Some(&root), Some("/Fotos/pics"));
+        assert_eq!(v["kind"], "file");
+        assert_eq!(v["ids"], serde_json::json!([1, 2]));
+        assert_eq!(v["rel"], "sub/a.bin");
+        assert_eq!(v["path"], "/Fotos/pics/sub/a.bin");
+        assert!(Path::new(v["local"].as_str().unwrap()).is_absolute());
+        assert!(v["local"].as_str().unwrap().ends_with("a.bin"));
+        for gone in ["parts", "id", "skipped", "dry_run", "empty"] {
+            assert!(v.get(gone).is_none(), "{gone}");
+        }
+        // Skips say why; a dry run's words are a real run's.
+        for (was, action, reason) in [
+            ("skipped", "skipped", Some("same")),
+            ("unchanged", "skipped", Some("same")),
+            ("older", "skipped", Some("older")),
+            ("differs", "skipped", Some("differs")),
+            ("empty", "skipped", Some("empty")),
+            ("upload", "uploaded", None),
+            ("update", "updated", None),
+            ("resume", "resumed", None),
+            ("failed", "failed", None),
+        ] {
+            let e = serde_json::json!({ "local": "a", "name": "a", "action": was, "id": 3 });
+            let v = upload_item(e, None, Some("/"));
+            assert_eq!(v["action"], action, "{was}");
+            assert_eq!(v["reason"].as_str(), reason, "{was}");
+            assert_eq!(v["ids"], serde_json::json!([3]), "{was}");
+            assert_eq!(v["path"], "/a");
+        }
+        // An empty image of a dry run has no action of its own.
+        let v = upload_item(
+            serde_json::json!({ "local": "e.jpg", "empty": true }),
+            None,
+            None,
+        );
+        assert_eq!(
+            (v["action"].as_str(), v["reason"].as_str()),
+            (Some("skipped"), Some("empty"))
+        );
+        assert_eq!(v["ids"], serde_json::json!([]));
+        assert!(v.get("path").is_none());
+        // A conflict: what is there, and its error as an object.
+        let e = serde_json::json!({
+            "local": "a", "name": "a", "action": "conflict", "error": "taken",
+            "cloud": { "size": 4, "modified": null, "parts": [7, 8] }, "replaces": [5],
+        });
+        let v = upload_item(e, None, Some("/"));
+        assert_eq!(v["existing"]["ids"], serde_json::json!([7, 8]));
+        assert_eq!(v["existing"]["size"], 4);
+        assert_eq!(v["replaced"], serde_json::json!([5]));
+        assert_eq!(v["error"]["code"], "conflict");
+        assert_eq!(v["error"]["message"], "taken");
+        assert!(v.get("cloud").is_none());
+        // An error already an object is kept.
+        let err = O2Error::api_status(reqwest::StatusCode::BAD_GATEWAY, "x").item_json();
+        let e = serde_json::json!({ "local": "a", "action": "failed", "error": err });
+        assert_eq!(upload_item(e, None, None)["error"]["status"], 502);
+    }
+
     /// A SAPI code is the same with any status.
     #[test]
     fn test_sapi_code_with_any_status() {
@@ -1485,13 +1553,15 @@ mod tests {
         assert_eq!(shown_date(&media[3], &added), None);
 
         // JSON has both.
-        let v = file_json(&media[0], None);
+        let v = serde_json::to_value(file_item(&media[0], "/a".into())).unwrap();
         assert_eq!(v["date"], "1970-01-01T00:00:00Z");
         assert_eq!(v["added"], "1970-01-01T00:00:01Z");
         // Not said by O2 Cloud: null, not the last change.
-        assert!(file_json(&media[3], None)["added"].is_null());
+        assert!(
+            serde_json::to_value(file_item(&media[3], "/a".into())).unwrap()["added"].is_null()
+        );
         let none: crate::api::MediaItem = serde_json::from_str(r#"{"id": 5}"#).unwrap();
-        assert!(file_json(&none, None)["added"].is_null());
+        assert!(serde_json::to_value(file_item(&none, "/a".into())).unwrap()["added"].is_null());
     }
 
     #[test]

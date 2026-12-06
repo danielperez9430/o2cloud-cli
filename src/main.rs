@@ -8,6 +8,7 @@ mod filetype;
 mod jpeg;
 mod log;
 mod ops;
+mod output;
 mod redact;
 mod report;
 mod testing;
@@ -47,11 +48,18 @@ struct Cli {
     #[arg(short, long, global = true, conflicts_with = "verbose")]
     quiet: bool,
 
-    /// For apps: print events as they happen, one JSON object per line
-    /// (start, progress, file, retry, summary, error), instead of one
-    /// JSON value at the end. For upload, upload-dir, upload-zip,
-    /// download and download-dir
-    #[arg(long, global = true)]
+    /// Output: human (text), json (one object for the run) or jsonl (one
+    /// object per line as things happen: start, item, progress, retry,
+    /// end). See docs/SCHEMA.md
+    #[arg(long, global = true, value_enum, value_name = "FORMAT")]
+    format: Option<output::Format>,
+
+    /// The same as --format json
+    #[arg(long, global = true, conflicts_with_all = ["format", "json_lines"])]
+    json: bool,
+
+    /// The same as --format jsonl
+    #[arg(long, global = true, conflicts_with = "format")]
     json_lines: bool,
 
     /// Limit how fast uploads and downloads go, all of the run together
@@ -75,10 +83,6 @@ struct UploadFlags {
     #[arg(long, value_enum, value_name = "WHAT")]
     on_conflict: Option<ops::OnConflict>,
 
-    /// The same as --on-conflict skip
-    #[arg(long)]
-    skip_existing: bool,
-
     /// Size in bytes above which a file is uploaded in parts (default:
     /// just under the server's 4 GB limit). For testing.
     #[arg(long, hide = true)]
@@ -88,11 +92,10 @@ struct UploadFlags {
 impl UploadFlags {
     fn options(&self, jobs: usize) -> ops::UploadOptions {
         use ops::OnConflict;
-        let on_conflict = match (self.on_conflict, self.skip_existing) {
-            (Some(OnConflict::Ask), _) | (None, false) if ops::can_ask() => OnConflict::Ask,
-            (Some(OnConflict::Ask), _) | (None, false) => OnConflict::Fail,
-            (Some(policy), _) => policy,
-            (None, true) => OnConflict::Skip,
+        let on_conflict = match self.on_conflict {
+            Some(OnConflict::Ask) | None if ops::can_ask() => OnConflict::Ask,
+            Some(OnConflict::Ask) | None => OnConflict::Fail,
+            Some(policy) => policy,
         };
         ops::UploadOptions {
             skip_existing: on_conflict != OnConflict::Duplicate,
@@ -149,11 +152,6 @@ enum TrashAction {
 enum Commands {
     /// Log in to O2 Cloud (opens a login window)
     Login {
-        /// No longer used: the phone number is entered in the login window.
-        /// Kept so existing scripts don't break.
-        #[arg(short, long, hide = true)]
-        phone: Option<String>,
-
         /// Log in without the login window, using the JSESSIONID cookie of
         /// a logged-in browser session (needs --validationkey too)
         #[arg(
@@ -198,11 +196,7 @@ enum Commands {
     },
 
     /// Show current login status
-    Status {
-        /// Print JSON instead of messages
-        #[arg(long)]
-        json: bool,
-    },
+    Status {},
 
     /// Log out (clear stored tokens)
     Logout,
@@ -217,7 +211,7 @@ enum Commands {
         all: bool,
 
         /// Tree view (hierarchical)
-        #[arg(short = 't', long, conflicts_with_all = ["all", "json", "limit"])]
+        #[arg(short = 't', long, conflicts_with_all = ["all", "limit"])]
         tree: bool,
 
         /// Sort files by name, size, date (when taken or created) or added
@@ -244,10 +238,6 @@ enum Commands {
         /// Show at most N files
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
-
-        /// Print JSON instead of a table
-        #[arg(long)]
-        json: bool,
 
         /// Only the files directly in the folder, without listing the
         /// whole account: much faster on a large one, but subfolders show
@@ -278,10 +268,6 @@ enum Commands {
 
         #[command(flatten)]
         upload: UploadFlags,
-
-        /// Print JSON instead of messages
-        #[arg(long)]
-        json: bool,
     },
 
     /// Upload a directory recursively
@@ -334,10 +320,6 @@ enum Commands {
         /// created, uploaded or moved to the trash
         #[arg(long)]
         dry_run: bool,
-
-        /// Print JSON instead of messages
-        #[arg(long)]
-        json: bool,
     },
 
     /// Zip a directory and upload it as a single file
@@ -358,10 +340,6 @@ enum Commands {
         /// nothing
         #[arg(long)]
         discard: bool,
-
-        /// Print JSON instead of messages
-        #[arg(long)]
-        json: bool,
     },
 
     /// Delete a file or folder (move to trash)
@@ -383,28 +361,16 @@ enum Commands {
     Find {
         /// Search query (case-insensitive substring match)
         query: String,
-
-        /// Print JSON instead of a list
-        #[arg(long)]
-        json: bool,
     },
 
     /// Create a public link to a file or folder and print its URL
     Share {
         /// File/folder ID, path (e.g. /docs or /docs/a.txt), or unique file name
         target: String,
-
-        /// Print JSON instead of messages
-        #[arg(long)]
-        json: bool,
     },
 
     /// List shared folders (public links)
-    Shares {
-        /// Print JSON instead of a table
-        #[arg(long)]
-        json: bool,
-    },
+    Shares {},
 
     /// Remove the public link of a folder
     Unshare {
@@ -432,10 +398,6 @@ enum Commands {
         /// Name for the copy (default: the same name)
         #[arg(short, long)]
         name: Option<String>,
-
-        /// Print JSON instead of messages
-        #[arg(long)]
-        json: bool,
     },
 
     /// Rename a file or folder
@@ -455,10 +417,6 @@ enum Commands {
         /// Create missing parent folders too, and don't fail if the folder exists
         #[arg(short, long)]
         parents: bool,
-
-        /// Print JSON instead of messages
-        #[arg(long)]
-        json: bool,
     },
 
     /// Find files whose extension doesn't match what they are (photos,
@@ -471,8 +429,8 @@ enum Commands {
     /// --apply, rename the first to the right extension, repair the second
     /// and rename the third to the name O2 Cloud keeps, without touching
     /// their contents. Works on local files only; no login needed
-    #[command(name = "fix", visible_alias = "fix-jpeg")]
-    FixJpeg {
+    #[command(name = "fix")]
+    Fix {
         /// Files or folders to check (folders are searched recursively)
         #[arg(required = true)]
         paths: Vec<String>,
@@ -481,10 +439,6 @@ enum Commands {
         /// without it, only list them
         #[arg(long)]
         apply: bool,
-
-        /// Print JSON instead of messages
-        #[arg(long)]
-        json: bool,
     },
 
     /// Make a report to attach to a bug report: version, system, settings
@@ -514,10 +468,6 @@ enum Commands {
         /// Which labels to list
         #[arg(long, value_enum, default_value_t = ops::LabelKind::All)]
         kind: ops::LabelKind,
-
-        /// Print JSON instead of messages
-        #[arg(long)]
-        json: bool,
     },
 
     /// List the account's photos, videos, music or documents, wherever
@@ -526,12 +476,6 @@ enum Commands {
         /// Which kind of files
         #[arg(value_enum)]
         kind: ops::MediaKind,
-
-        /// Print JSON instead of a list (with each file's thumbnails,
-        /// location, a song's duration, and a signed URL that opens the
-        /// file without the session for a while: keep the output private)
-        #[arg(long)]
-        json: bool,
     },
 
     /// Show the thumbnails of the files with these IDs (as `ls --json`
@@ -542,13 +486,11 @@ enum Commands {
         /// File IDs (up to thousands; IDs that don't exist are left out)
         #[arg(required = true, num_args = 1..)]
         ids: Vec<u64>,
-
-        /// Print JSON instead of a list (`id`, `type`, `thumbnail`,
-        /// `preview`: signed URLs that open without the session for a
-        /// while; keep the output private)
-        #[arg(long)]
-        json: bool,
     },
+
+    /// What this version of the CLI can do, for apps: its commands, output
+    /// formats and schema version (use it with --format json)
+    Capabilities,
 
     /// What is in O2 Cloud's trash; restore it, delete it for good, or
     /// empty the trash. Folders in the trash still count toward the
@@ -556,18 +498,10 @@ enum Commands {
     Trash {
         #[command(subcommand)]
         action: Option<TrashAction>,
-
-        /// Print JSON instead of messages
-        #[arg(long, global = true)]
-        json: bool,
     },
 
     /// Show storage used, free and in the trash
-    Quota {
-        /// Print JSON instead of messages
-        #[arg(long)]
-        json: bool,
-    },
+    Quota {},
 
     /// Download a folder and everything in it (or with `/`, the whole
     /// account) into a local folder; files uploaded in parts are joined
@@ -591,12 +525,6 @@ enum Commands {
         #[arg(short, long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..=8))]
         jobs: u16,
 
-        /// Kept for scripts from before 1.0: files already there with the
-        /// same size are always skipped now, and cut downloads resumed
-        /// (nothing local is ever overwritten)
-        #[arg(long, hide = true)]
-        skip_existing: bool,
-
         /// Only files with these extensions (comma-separated or repeated,
         /// any case, with or without the dot), e.g. --ext jpg,mp4
         #[arg(long, value_delimiter = ',', value_name = "EXT")]
@@ -605,10 +533,6 @@ enum Commands {
         /// Only say how many files and how much would be downloaded
         #[arg(long)]
         dry_run: bool,
-
-        /// Print JSON instead of messages
-        #[arg(long)]
-        json: bool,
     },
 
     /// Download a file from O2 Cloud
@@ -620,10 +544,6 @@ enum Commands {
         /// Output file path (defaults to current directory)
         #[arg(short, long)]
         output: Option<String>,
-
-        /// Print JSON instead of messages
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -760,27 +680,6 @@ fn split_destination(paths: &mut Vec<String>) -> Option<String> {
     }
 }
 
-/// Why `--json-lines` can't be used with this command line, if it can't.
-fn json_lines_problem(cli: &Cli) -> Option<&'static str> {
-    if !cli.json_lines {
-        return None;
-    }
-    if std::env::args().any(|a| a == "--json") {
-        return Some("use --json or --json-lines, not both");
-    }
-    match cli.command {
-        Commands::Upload { .. }
-        | Commands::UploadDir { .. }
-        | Commands::UploadZip { .. }
-        | Commands::Download { .. }
-        | Commands::DownloadDir { .. } => None,
-        _ => Some(
-            "--json-lines is for upload, upload-dir, upload-zip, download and download-dir; \
-             use --json with other commands",
-        ),
-    }
-}
-
 /// Whether someone at a terminal runs the CLI (stdin is one), or
 /// `O2CLOUD_LOGIN_WINDOW=1` says to behave as if so.
 fn interactive() -> bool {
@@ -817,19 +716,16 @@ async fn login_like(old: &config::AuthConfig) -> Result<config::AuthConfig, O2Er
 }
 
 async fn run(cli: Cli) -> Result<(), O2Error> {
+    // Whether the output is for a program: commands print JSON then, and
+    // their text only to stderr.
+    let json = output::machine();
     match cli.command {
         Commands::Login {
-            phone,
             jsessionid,
             validationkey,
             oauth_client_id,
             oauth_client_secret,
         } => {
-            if phone.is_some() {
-                eprintln!(
-                    "Note: --phone is no longer needed; enter the number in the login window."
-                );
-            }
             let config = match (
                 oauth_client_id,
                 oauth_client_secret,
@@ -848,14 +744,16 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                     Err(_) => auth::login().await?,
                 },
             };
-            if config.msisdn.is_empty() {
+            if json {
+                output::item(&account_item(&config, "logged_in"));
+            } else if config.msisdn.is_empty() {
                 println!("Logged in");
             } else {
                 println!("Logged in as +34 {}", config.msisdn);
             }
         }
 
-        Commands::Status { json } => match config::load_auth() {
+        Commands::Status {} => match config::load_auth() {
             Ok(cfg) => {
                 // Check the session against the server, without renewing it.
                 let mut storage = None;
@@ -882,17 +780,11 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                     Err(e) => ("unknown", format!("unknown ({e})")),
                 };
                 if json {
-                    ops::print_json(&serde_json::json!({
-                        "logged_in": true,
-                        "phone": (!cfg.msisdn.is_empty()).then(|| format!("+34{}", cfg.msisdn)),
-                        "since": ops::format_date_iso(
-                            (cfg.logged_in_at > 0).then(|| cfg.logged_in_at * 1000)
-                        ),
-                        "session": state,
-                        "renews_silently": cfg.sapi_auth_header().is_some(),
-                        "login": if cfg.sapi_auth_header().is_some() { "app" } else { "web" },
-                        "storage": storage,
-                    }));
+                    let mut item = account_item(&cfg, "");
+                    item.as_object_mut().map(|m| m.remove("action"));
+                    item["session"] = state.into();
+                    output::item(&item);
+                    output::summary(serde_json::json!({ "storage": storage }));
                     return Ok(());
                 }
                 println!("✓ Logged in");
@@ -921,7 +813,7 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                 }
             }
             Err(_) if json => {
-                ops::print_json(&serde_json::json!({ "logged_in": false }));
+                output::item(&serde_json::json!({ "kind": "account", "logged_in": false }));
             }
             Err(_) => {
                 println!("✗ Not logged in. Run `o2cloud login` to authenticate.");
@@ -944,7 +836,11 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             if let Err(e) = cache::clear() {
                 eprintln!("Failed to remove the file cache: {}", e);
             }
-            println!("✓ Logged out — tokens removed");
+            if json {
+                output::item(&serde_json::json!({ "kind": "account", "action": "logged_out" }));
+            } else {
+                println!("✓ Logged out — tokens removed");
+            }
         }
 
         Commands::Ls {
@@ -956,10 +852,14 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             long,
             pattern,
             limit,
-            json,
             folder_only,
             no_folder,
         } => {
+            if tree && json {
+                return Err(O2Error::Invalid(
+                    "--tree is for people; use -a for every file with its path".into(),
+                ));
+            }
             let (client, auth) = require_client_and_auth().await?;
             let opts = ops::ListOptions {
                 all,
@@ -986,7 +886,6 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             delete,
             delete_max,
             dry_run,
-            json,
         } => {
             let local_path = PathBuf::from(&path);
             if !local_path.is_dir() {
@@ -1015,7 +914,6 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                     }
                 },
                 &extensions,
-                json,
                 delete.then(|| {
                     (
                         delete_max.unwrap_or(ops::DEFAULT_DELETE_MAX),
@@ -1031,15 +929,20 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             folder,
             upload,
             discard,
-            json,
         } => {
             let local_path = PathBuf::from(&path);
             if discard {
                 let gone = ops::discard_zip(&local_path)?;
                 if json {
-                    ops::print_json(&serde_json::json!({
-                        "discarded": gone.is_some(), "size": gone,
-                    }));
+                    if let Some(size) = gone {
+                        // The zip kept for this directory.
+                        output::item(&serde_json::json!({
+                            "action": "deleted",
+                            "local": std::path::absolute(&local_path).unwrap_or_default(),
+                            "size": size,
+                        }));
+                    }
+                    output::summary(serde_json::json!({ "discarded": gone.is_some() }));
                 } else if let Some(size) = gone {
                     println!(
                         "✓ Deleted the zip kept for {} ({})",
@@ -1086,18 +989,25 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             let mut first_error = None;
             let mut failed = 0;
             for target in &targets {
-                if let Err(e) =
-                    ops::delete_target(&client, &auth, target, recursive, yes, &folders).await
-                {
-                    if matches!(e, O2Error::SessionExpired) {
-                        return Err(e);
+                match ops::delete_target(&client, &auth, target, recursive, yes, &folders).await {
+                    Ok(item) => output::item(&item),
+                    Err(e) => {
+                        if matches!(e, O2Error::SessionExpired | O2Error::Cancelled) {
+                            return Err(e);
+                        }
+                        if targets.len() > 1 {
+                            crate::warn!("  ⚠ {}: {}", target, redact::text(&e.to_string()));
+                        }
+                        output::item(&serde_json::json!({
+                            "action": "failed", "target": target, "error": e.item_json(),
+                        }));
+                        failed += 1;
+                        first_error.get_or_insert(e);
                     }
-                    if targets.len() > 1 {
-                        crate::warn!("  ⚠ {}: {}", target, redact::text(&e.to_string()));
-                    }
-                    failed += 1;
-                    first_error.get_or_insert(e);
                 }
+                output::summary(serde_json::json!({
+                    "deleted": output::items() - failed, "failed": failed,
+                }));
             }
             match first_error {
                 // None deleted: what went wrong, as it is.
@@ -1117,7 +1027,6 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             mut paths,
             folder,
             upload,
-            json,
         } => {
             let destination = split_destination(&mut paths);
             if destination.is_some() && folder.is_some() {
@@ -1150,29 +1059,20 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                     )),
                     e => e,
                 })?;
-            ops::upload_files(
-                &client,
-                &auth,
-                &files,
-                folder,
-                &upload.options(1),
-                json,
-                "upload",
-            )
-            .await?;
+            ops::upload_files(&client, &auth, &files, folder, &upload.options(1), json).await?;
         }
 
-        Commands::Find { query, json } => {
+        Commands::Find { query } => {
             let (client, auth) = require_client_and_auth().await?;
             ops::find(&client, &auth, &query, json).await?;
         }
 
-        Commands::Share { target, json } => {
+        Commands::Share { target } => {
             let (client, auth) = require_client_and_auth().await?;
             ops::share(&client, &auth, &target, json).await?;
         }
 
-        Commands::Shares { json } => {
+        Commands::Shares {} => {
             let (client, auth) = require_client_and_auth().await?;
             ops::list_shares(&client, &auth, json).await?;
         }
@@ -1199,22 +1099,17 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             source,
             destination,
             name,
-            json,
         } => {
             let (client, auth) = require_client_and_auth().await?;
             ops::copy_item(&client, &auth, &source, &destination, name.as_deref(), json).await?;
         }
 
-        Commands::Mkdir {
-            path,
-            parents,
-            json,
-        } => {
+        Commands::Mkdir { path, parents } => {
             let (client, auth) = require_client_and_auth().await?;
             ops::make_folder(&client, &auth, &path, parents, json).await?;
         }
 
-        Commands::FixJpeg { paths, apply, json } => {
+        Commands::Fix { paths, apply } => {
             let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
             ops::fix_jpeg(&paths, apply, json)?;
         }
@@ -1224,10 +1119,8 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             label,
             output,
             jobs,
-            skip_existing,
             ext,
             dry_run,
-            json,
         } => {
             let extensions = ops::normalize_extensions(&ext);
             if !ext.is_empty() && extensions.is_empty() {
@@ -1236,8 +1129,6 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                 ));
             }
             let (client, auth) = require_client_and_auth().await?;
-            // Always on since 1.0; the flag stays so old scripts still run.
-            let _ = skip_existing;
             let opts = ops::DownloadDirOptions {
                 jobs: jobs.into(),
                 skip_existing: true,
@@ -1256,26 +1147,18 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                         &media,
                         output.map(PathBuf::from),
                         &opts,
-                        json,
                     )
                     .await?;
                 }
                 (None, Some(target)) => {
-                    ops::download_dir(
-                        &client,
-                        &auth,
-                        &target,
-                        output.map(PathBuf::from),
-                        &opts,
-                        json,
-                    )
-                    .await?;
+                    ops::download_dir(&client, &auth, &target, output.map(PathBuf::from), &opts)
+                        .await?;
                 }
                 (None, None) => unreachable!("clap requires one"),
             }
         }
 
-        Commands::Labels { label, kind, json } => {
+        Commands::Labels { label, kind } => {
             let (client, auth) = require_client_and_auth().await?;
             match label {
                 Some(label) => ops::show_label(&client, &auth, &label, json).await?,
@@ -1283,17 +1166,36 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             }
         }
 
-        Commands::Media { kind, json } => {
+        Commands::Media { kind } => {
             let (client, auth) = require_client_and_auth().await?;
             ops::list_media_kind(&client, &auth, kind, json).await?;
         }
 
-        Commands::Thumbnails { ids, json } => {
+        Commands::Capabilities => {
+            let caps = capabilities();
+            if json {
+                output::summary(caps);
+            } else {
+                println!("o2cloud {}", caps["version"].as_str().unwrap_or(""));
+                println!("  JSON schema: {}", caps["schema"]);
+                for key in ["formats", "commands", "features"] {
+                    let list: Vec<&str> = caps[key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str())
+                        .collect();
+                    println!("  {key}: {}", list.join(", "));
+                }
+            }
+        }
+
+        Commands::Thumbnails { ids } => {
             let (client, auth) = require_client_and_auth().await?;
             ops::show_thumbnails(&client, &auth, &ids, json).await?;
         }
 
-        Commands::Trash { action, json } => {
+        Commands::Trash { action } => {
             let (client, auth) = require_client_and_auth().await?;
             match action {
                 None | Some(TrashAction::List) => {
@@ -1311,16 +1213,12 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             }
         }
 
-        Commands::Quota { json } => {
+        Commands::Quota {} => {
             let (client, auth) = require_client_and_auth().await?;
             ops::show_quota(&client, &auth, json).await?;
         }
 
-        Commands::Download {
-            target,
-            output,
-            json,
-        } => {
+        Commands::Download { target, output } => {
             let (client, auth) = require_client_and_auth().await?;
             let output_path = output.map(PathBuf::from);
             ops::download_file(&client, &auth, &target, output_path, json).await?;
@@ -1342,7 +1240,44 @@ async fn main() {
         eprintln!("✗ {e}");
         std::process::exit(2);
     }
-    let cli = Cli::parse();
+    let args: Vec<String> = std::env::args().collect();
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(e) => {
+            use clap::error::ErrorKind;
+            let asked = output::asked_in(&args[1..]);
+            let help = matches!(
+                e.kind(),
+                ErrorKind::DisplayHelp
+                    | ErrorKind::DisplayVersion
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            );
+            if asked == output::Format::Human || help {
+                e.exit();
+            }
+            // A mistake in the command line, as the format asked for says.
+            output::init(asked, &command_name_from(&args[1..]));
+            let detail = e.render().to_string();
+            let err = O2Error::Invalid(
+                detail
+                    .lines()
+                    .next()
+                    .unwrap_or("invalid command line")
+                    .trim_start_matches("error: ")
+                    .to_string(),
+            );
+            output::end(Some(&err));
+            eprint!("{detail}");
+            std::process::exit(2);
+        }
+    };
+    let format = match (cli.format, cli.json, cli.json_lines) {
+        (Some(f), _, _) => f,
+        (None, true, _) => output::Format::Json,
+        (None, _, true) => output::Format::Jsonl,
+        _ => output::Format::Human,
+    };
+    output::init(format, &command_name(&cli.command));
     // Commands that only look don't keep a log (unless --debug): they'd
     // push the logs of transfers out of the last ten.
     let only_looks = matches!(
@@ -1360,15 +1295,30 @@ async fn main() {
             | Commands::Media { .. }
             | Commands::Thumbnails { .. }
             | Commands::DebugReport { .. }
+            | Commands::Capabilities
     );
     log::init(cli.debug, !only_looks);
     ui::set_level(cli.quiet, cli.verbose);
     if let Some(rate) = cli.bwlimit {
         throttle::set(rate);
     }
-    if cli.json_lines {
+    if format != output::Format::Human {
         events::enable();
     }
+    // Ctrl-C or SIGTERM: the run is cancelled; programs get its end.
+    tokio::spawn(async {
+        cancelled().await;
+        let e = O2Error::Cancelled;
+        output::end(Some(&e));
+        log::error(
+            "run",
+            &e.to_string(),
+            serde_json::json!({ "code": e.code() }),
+        );
+        log::flush();
+        eprintln!("\n{e}");
+        std::process::exit(e.exit_code());
+    });
     // A crash leaves a report next to the run logs.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -1401,10 +1351,7 @@ async fn main() {
             "interactive": ops::can_ask(),
         }),
     );
-    let result = match json_lines_problem(&cli) {
-        Some(problem) => Err(O2Error::Invalid(problem.into())),
-        None => run(cli).await,
-    };
+    let result = run(cli).await;
     if api::tracing() {
         eprintln!("[trace] {} requests", api::requests_sent());
     }
@@ -1421,6 +1368,9 @@ async fn main() {
         serde_json::json!({ "exit_code": exit_code, "requests": api::requests_sent() }),
     );
     log::flush();
+    if result.is_ok() {
+        output::end(None);
+    }
     if let Err(e) = result {
         // The run ID finds this run's log (`o2cloud debug-report`).
         let message = redact::text(&e.to_string());
@@ -1429,17 +1379,137 @@ async fn main() {
         } else {
             eprintln!("Error: {message}");
         }
-        // With --json, the error as JSON on stdout too, where the result
-        // would have gone.
-        if events::on() {
-            events::emit("error", e.to_json()["error"].clone());
-        } else if std::env::args().any(|a| a == "--json")
-            && !ops::PRINTED_JSON.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            println!("{}", e.to_json());
-        }
+        output::end(Some(&e));
         std::process::exit(e.exit_code());
     }
+}
+
+/// What `capabilities` says: this version, its schema, formats, commands
+/// (as clap knows them: a new command shows up by itself) and features.
+fn capabilities() -> serde_json::Value {
+    use clap::CommandFactory;
+    let cli = Cli::command();
+    let mut commands = Vec::new();
+    for c in cli
+        .get_subcommands()
+        .filter(|c| !c.is_hide_set() && c.get_name() != "help")
+    {
+        let subs: Vec<_> = c
+            .get_subcommands()
+            .filter(|s| s.get_name() != "help")
+            .collect();
+        commands.push(c.get_name().to_string());
+        for sub in subs {
+            commands.push(format!("{} {}", c.get_name(), sub.get_name()));
+        }
+    }
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "schema": output::SCHEMA,
+        "formats": ["human", "json", "jsonl"],
+        "commands": commands,
+        "features": [
+            // Items written as they come, in json too.
+            "streaming",
+            // Ctrl-C and SIGTERM end the output with `cancelled`, exit 130.
+            "cancel",
+            // An item's error is an object with status and sapi_code.
+            "item_errors",
+            "retry_events",
+            "dry_run",
+            "login_app",
+            "login_web",
+            "login_session",
+        ],
+    })
+}
+
+/// The account logged in, as an item of the output for programs.
+fn account_item(cfg: &config::AuthConfig, action: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "account",
+        "action": action,
+        "logged_in": true,
+        "phone": (!cfg.msisdn.is_empty()).then(|| format!("+34{}", cfg.msisdn)),
+        "since": ops::format_date_iso((cfg.logged_in_at > 0).then(|| cfg.logged_in_at * 1000)),
+        "renews_silently": cfg.sapi_auth_header().is_some(),
+        "login": if cfg.sapi_auth_header().is_some() { "app" } else { "web" },
+    })
+}
+
+/// Ctrl-C, or SIGTERM where there is one.
+async fn cancelled() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(term) => term,
+                Err(_) => return std::future::pending().await,
+            };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// The command's name in the output (`ls`, `trash empty`…).
+fn command_name(command: &Commands) -> String {
+    use clap::CommandFactory;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let name = command_name_from(&args);
+    // As clap knows it, not as typed (an alias): `fix-jpeg` is `fix`.
+    let cmd = Cli::command();
+    let found = cmd.get_subcommands().find(|c| {
+        c.get_name() == name.split(' ').next().unwrap_or("")
+            || c.get_all_aliases()
+                .any(|a| a == name.split(' ').next().unwrap_or(""))
+    });
+    let mut out = found.map(|c| c.get_name().to_string()).unwrap_or(name);
+    if let Commands::Trash { action } = command {
+        out = format!(
+            "trash {}",
+            match action {
+                None | Some(TrashAction::List) => "list",
+                Some(TrashAction::Restore { .. }) => "restore",
+                Some(TrashAction::Rm { .. }) => "rm",
+                Some(TrashAction::Empty { .. }) => "empty",
+            }
+        );
+    }
+    out
+}
+
+/// The command typed: its first word that isn't an option (or an
+/// option's value).
+fn command_name_from(args: &[String]) -> String {
+    use clap::CommandFactory;
+    let cmd = Cli::command();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if let Some(flag) = a.strip_prefix("--") {
+            // An option that takes a value, given apart, skips it.
+            let name = flag.split('=').next().unwrap_or("");
+            let takes = cmd
+                .get_arguments()
+                .any(|arg| arg.get_long() == Some(name) && arg.get_action().takes_values());
+            if takes && !flag.contains('=') {
+                it.next();
+            }
+            continue;
+        }
+        if a.starts_with('-') {
+            continue;
+        }
+        return a.clone();
+    }
+    String::new()
 }
 
 #[cfg(test)]
@@ -1449,11 +1519,7 @@ mod tests {
     #[test]
     fn test_ls_sort_added() {
         use clap::Parser;
-        for (arg, key) in [
-            ("added", ops::SortKey::Added),
-            ("uploaded", ops::SortKey::Added),
-            ("date", ops::SortKey::Date),
-        ] {
+        for (arg, key) in [("added", ops::SortKey::Added), ("date", ops::SortKey::Date)] {
             let cli = Cli::try_parse_from(["o2cloud", "ls", "-s", arg]).unwrap();
             match cli.command {
                 Commands::Ls { sort, .. } => assert_eq!(sort, key),
@@ -1461,6 +1527,8 @@ mod tests {
             }
         }
         assert!(Cli::try_parse_from(["o2cloud", "ls", "-s", "added-date"]).is_err());
+        // Gone in 2.0.
+        assert!(Cli::try_parse_from(["o2cloud", "ls", "-s", "uploaded"]).is_err());
     }
 
     #[test]
@@ -1486,22 +1554,21 @@ mod tests {
     #[test]
     fn test_upload_options() {
         use ops::OnConflict;
-        let flags = |on_conflict, skip_existing| UploadFlags {
+        let flags = |on_conflict| UploadFlags {
             on_conflict,
-            skip_existing,
             part_size: Some(100),
         };
         // Tests run without a terminal: no one to ask, so fail.
-        let o = flags(None, false).options(1);
+        let o = flags(None).options(1);
         assert_eq!((o.on_conflict, o.skip_existing), (OnConflict::Fail, true));
-        let o = flags(Some(OnConflict::Ask), false).options(1);
+        let o = flags(Some(OnConflict::Ask)).options(1);
         assert_eq!(o.on_conflict, OnConflict::Fail);
-        let o = flags(None, true).options(1);
+        let o = flags(Some(OnConflict::Skip)).options(1);
         assert_eq!(o.on_conflict, OnConflict::Skip);
-        let o = flags(Some(OnConflict::Overwrite), true).options(1);
+        let o = flags(Some(OnConflict::Overwrite)).options(1);
         assert_eq!(o.on_conflict, OnConflict::Overwrite);
         // Only duplicate uploads what's already there again.
-        let o = flags(Some(OnConflict::Duplicate), false).options(1);
+        let o = flags(Some(OnConflict::Duplicate)).options(1);
         assert!(!o.skip_existing);
     }
 }

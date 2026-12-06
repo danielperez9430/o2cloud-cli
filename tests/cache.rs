@@ -27,10 +27,11 @@ async fn account(o2: &O2) {
 fn names(o2: &O2) -> Vec<Value> {
     let out = o2.cmd().args(["ls", "/Fotos", "--json"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
-    json_out(&out)["files"]
+    json_out(&out)["items"]
         .as_array()
         .unwrap()
         .iter()
+        .filter(|f| f["kind"] == "file")
         .map(|f| f["name"].clone())
         .collect()
 }

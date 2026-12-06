@@ -36,16 +36,33 @@ async fn ls_folder_json() {
     let out = o2.cmd().args(["ls", "/Fotos", "--json"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     let v = json_out(&out);
-    assert_eq!(v["path"], "/Fotos");
-    let names: Vec<_> = v["files"]
+    // Schema 2: one object, header first.
+    let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, ["schema", "command", "run", "items", "summary"]);
+    assert_eq!(
+        (v["schema"].as_u64(), v["command"].as_str()),
+        (Some(2), Some("ls"))
+    );
+    assert_eq!(v["summary"]["path"], "/Fotos");
+    assert_eq!(
+        (
+            v["summary"]["files"].as_u64(),
+            v["summary"]["bytes"].as_u64()
+        ),
+        (Some(2), Some(40))
+    );
+    let names: Vec<_> = v["items"]
         .as_array()
         .unwrap()
         .iter()
         .map(|f| f["name"].clone())
         .collect();
     assert_eq!(names, [json!("a.jpg"), json!("b.jpg")]);
-    let b = &v["files"][1];
-    assert_eq!(b["id"], 10);
+    let b = &v["items"][1];
+    assert_eq!(b["kind"], "file");
+    assert_eq!(b["ids"], json!([10]));
+    assert_eq!(b["path"], "/Fotos/b.jpg");
+    assert_eq!(b["folderid"], FOTOS);
     assert_eq!(b["size"], 30);
     assert_eq!(b["date"], "2020-09-13T12:26:40Z");
     assert_eq!(b["added"], "2023-11-14T22:15:00Z");
@@ -78,7 +95,8 @@ async fn ls_sorted_by_added_newest_first() {
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     let v = json_out(&out);
-    let paths: Vec<_> = v
+    assert_eq!(v["summary"]["total"], 3);
+    let paths: Vec<_> = v["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -103,9 +121,16 @@ async fn quota_json() {
     let out = o2.cmd().args(["quota", "--json"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     let v = json_out(&out);
+    assert_eq!(v["items"], json!([]));
+    let q = &v["summary"];
     assert_eq!(
-        (v["quota"].as_u64(), v["used"].as_u64(), v["free"].as_u64()),
-        (Some(1000), Some(400), Some(600))
+        (
+            q["quota"].as_u64(),
+            q["used"].as_u64(),
+            q["free"].as_u64(),
+            q["trash"].as_u64()
+        ),
+        (Some(1000), Some(400), Some(600), Some(50))
     );
 }
 
@@ -139,7 +164,7 @@ async fn a_read_whose_connection_drops_is_tried_again() {
     let out = quota(&dropping(&o2, "get-storage-space", 2));
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(dropped(&out), 2, "{}", stderr(&out));
-    assert_eq!(json_out(&out)["used"], 400);
+    assert_eq!(json_out(&out)["summary"]["used"], 400);
 
     // Dropped every time: the error, after three retries.
     let out = quota(&dropping(&o2, "get-storage-space", usize::MAX));
@@ -215,6 +240,8 @@ async fn errors_are_told_by_their_status_and_code() {
     let v = json_out(&out);
     assert_eq!(v["error"]["code"], "server_error");
     assert_eq!(v["error"]["retryable"], true);
+    assert_eq!(v["error"]["status"], 502);
+    assert_eq!(v["error"]["sapi_code"], json!(null));
 
     // Refused, with SAPI's error envelope: not the server's fault, even
     // if its message mentions a status 5xx.
@@ -233,6 +260,8 @@ async fn errors_are_told_by_their_status_and_code() {
     let v = json_out(&out);
     assert_eq!(v["error"]["code"], "api_error");
     assert_eq!(v["error"]["retryable"], false);
+    assert_eq!(v["error"]["status"], 400);
+    assert_eq!(v["error"]["sapi_code"], "COM-1001");
 }
 
 #[tokio::test]
@@ -302,9 +331,17 @@ async fn upload_small_file() {
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     let v = json_out(&out);
-    assert_eq!(v["action"], "uploaded");
-    assert_eq!(v["id"], 555);
-    assert_eq!(v["folderid"], FOTOS);
+    assert_eq!(v["command"], "upload");
+    let item = &v["items"][0];
+    assert_eq!(item["kind"], "file");
+    assert_eq!(item["action"], "uploaded");
+    assert_eq!(item["ids"], json!([555]));
+    assert_eq!(item["folderid"], FOTOS);
+    assert_eq!(item["path"], "/Fotos/a.txt");
+    assert!(item["local"].as_str().unwrap().ends_with("a.txt"));
+    assert!(std::path::Path::new(item["local"].as_str().unwrap()).is_absolute());
+    assert_eq!(v["summary"]["uploaded"], 1);
+    assert_eq!(v["summary"]["bytes"], 3);
 
     // Sent as multipart, with the file's bytes and its name and folder.
     let reqs = o2.server.received_requests().await.unwrap();
@@ -367,8 +404,8 @@ async fn upload_answered_504_then_listed_is_found() {
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     let v = json_out(&out);
-    assert_eq!(v["action"], "uploaded");
-    assert_eq!(v["id"], 900);
+    assert_eq!(v["items"][0]["action"], "uploaded");
+    assert_eq!(v["items"][0]["ids"], json!([900]));
 }
 
 #[tokio::test]

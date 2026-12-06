@@ -123,13 +123,7 @@ pub async fn download_file(
         crate::api::create_new_file(&output_path).await?
     };
     let have = file.metadata().await?.len();
-    crate::events::emit(
-        "start",
-        serde_json::json!({
-            "command": "download", "files": 1, "bytes": size,
-            "schema": crate::events::SCHEMA, "run": crate::log::run_id(),
-        }),
-    );
+    crate::output::start(Some(1), size);
     let bar = crate::ui::start("Downloading", 1, size.unwrap_or(0).saturating_sub(have));
     match (resuming, pieces.len()) {
         (true, _) => crate::info!(
@@ -151,7 +145,8 @@ pub async fn download_file(
             .collect(),
         _ => HashMap::new(),
     };
-    let key = serde_json::json!({ "name": name });
+    let local = plain_path(std::path::absolute(&output_path).unwrap_or(output_path.clone()));
+    let key = serde_json::json!({ "local": local.display().to_string() });
     let bytes_written = crate::events::track(
         key,
         size.unwrap_or(0),
@@ -174,26 +169,25 @@ pub async fn download_file(
         format_size(bytes_written),
         output_path.display()
     );
-    if json || crate::events::on() {
-        let path = plain_path(output_path.canonicalize().unwrap_or(output_path));
-        let mut out = serde_json::json!({
-            "name": name,
-            "path": path.display().to_string(),
-            "size": bytes_written,
+    if json {
+        let local = plain_path(output_path.canonicalize().unwrap_or(output_path));
+        let name = name.unwrap_or_default();
+        let folder = pieces[0]
+            .folderid
+            .filter(|f| folder_name.contains_key(f))
+            .map(|f| resolve_path(f, &folder_name, &folders))
+            .unwrap_or_else(|| "/".into());
+        crate::output::item(&serde_json::json!({
+            "kind": "file",
+            "action": "downloaded",
             "ids": ids,
-        });
-        if ids.len() > 1 {
-            out["parts"] = ids.into();
-        } else {
-            out["id"] = ids[0].into();
-        }
-        out["action"] = "downloaded".into();
-        if crate::events::on() {
-            crate::events::emit("file", out);
-            crate::events::emit("summary", serde_json::json!({ "files": 1 }));
-        } else {
-            print_json(&out);
-        }
+            "name": name,
+            "path": join_path(&folder, &name),
+            "folderid": pieces[0].folderid,
+            "local": local.display().to_string(),
+            "size": bytes_written,
+        }));
+        crate::output::summary(serde_json::json!({ "downloaded": 1, "bytes": bytes_written }));
     }
     Ok(())
 }

@@ -85,6 +85,31 @@ impl O2 {
         cmd
     }
 
+    /// `o2cloud args` started (as `cmd` sets it up) and left running,
+    /// its stdout and stderr piped: to signal it.
+    pub fn spawn(&self, args: &[&str]) -> std::process::Child {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("o2cloud"));
+        cmd.env_clear();
+        for var in ["PATH", "SYSTEMROOT", "TEMP", "TMP"] {
+            if let Some(v) = std::env::var_os(var) {
+                cmd.env(var, v);
+            }
+        }
+        cmd.env("O2CLOUD_TEST_SERVER", self.server.uri())
+            .env("O2CLOUD_TEST_DIR", self.dir.path())
+            .env("O2CLOUD_LOG_FILE", "0")
+            .env("NO_COLOR", "1")
+            .env("HOME", self.dir.path())
+            .env("XDG_CONFIG_HOME", self.dir.path().join("xdg-config"))
+            .env("XDG_CACHE_HOME", self.dir.path().join("xdg-cache"))
+            .current_dir(self.local())
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        cmd.spawn().unwrap()
+    }
+
     /// The folder list (`/sapi/media/folder?action=get`): `(id, name,
     /// parent)`, the root being `(root, "/", 0)`.
     pub async fn folders(&self, folders: &[(u64, &str, u64)]) {

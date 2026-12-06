@@ -19,10 +19,10 @@ where
 }
 
 /// Upload `files` to `folder_id` one after another (`upload`, and the zip
-/// of `upload-zip`), going on past a failure. With `--json` the result is
-/// one entry for one file, a list for more; with `--json-lines`, events.
-/// Ends with the first conflict or failure's error if there were any:
-/// a failure as `Partial` when some files went up.
+/// of `upload-zip`), going on past a failure. For programs, an item for
+/// each file as it's done. Ends with the first conflict or failure's
+/// error if there were any: a failure as `Partial` when some files went
+/// up.
 pub async fn upload_files(
     client: &O2Client,
     auth: &AuthConfig,
@@ -30,20 +30,30 @@ pub async fn upload_files(
     folder_id: Option<u64>,
     opts: &UploadOptions,
     json: bool,
-    command: &str,
 ) -> Result<(), O2Error> {
     let bytes: u64 = files
         .iter()
         .filter_map(|f| std::fs::metadata(f).ok())
         .map(|m| m.len())
         .sum();
-    crate::events::emit(
-        "start",
-        serde_json::json!({
-            "command": command, "files": files.len(), "bytes": bytes,
-            "schema": crate::events::SCHEMA, "run": crate::log::run_id(),
-        }),
-    );
+    crate::output::start(Some(files.len() as u64), Some(bytes));
+    // The folder's path, for the items' `path`.
+    let cloud_dir = if json {
+        let folders = client.get_all_folders(auth).await?;
+        let root = folders.iter().find(|f| f.name == "/").map(|f| f.id);
+        folder_id.or(root).map(|id| {
+            let names: HashMap<u64, String> =
+                folders.iter().map(|f| (f.id, f.name.clone())).collect();
+            resolve_path(id, &names, &folders)
+        })
+    } else {
+        None
+    };
+    let emit_from = |entries: &[serde_json::Value], from: usize| {
+        for e in &entries[from..] {
+            crate::output::item(&upload_item(e.clone(), None, cloud_dir.as_deref()));
+        }
+    };
     let mut entries = Vec::new();
     let (mut failed, mut conflicts, mut first_error) = (0usize, 0usize, None);
     let single = files.len() == 1;
@@ -105,6 +115,7 @@ pub async fn upload_files(
         .await
         {
             Ok(()) => {
+                emit_from(&entries, before);
                 // What went up, for the next files of this command.
                 if let (Some(listing), Some(entry)) = (listing.as_mut(), entries.last()) {
                     let local_ms = std::fs::metadata(file)
@@ -122,13 +133,11 @@ pub async fn upload_files(
             }
             Err(O2Error::SessionExpired) => {
                 // This one and the rest weren't uploaded.
-                if !single {
-                    for rest in &files[n..] {
-                        let entry = failed_entry(rest, "not uploaded: the session expired");
-                        crate::events::emit("file", entry.clone());
-                        entries.push(entry);
-                    }
+                let from = entries.len();
+                for rest in &files[n..] {
+                    entries.push(failed_entry(rest, &O2Error::SessionExpired));
                 }
+                emit_from(&entries, from);
                 first_error = Some(O2Error::SessionExpired);
                 break;
             }
@@ -142,14 +151,11 @@ pub async fn upload_files(
                         crate::warn!("  ⚠ {}: {}", file.display(), message);
                     }
                 }
-                // A conflict has its entry already; a failure of one of
-                // several gets one. A single file's failure is the error
-                // itself (`{"error": …}` with --json).
-                if entries.len() == before && !single {
-                    let entry = failed_entry(file, &message);
-                    crate::events::emit("file", entry.clone());
-                    entries.push(entry);
+                // A conflict has its entry already; a failure gets one.
+                if entries.len() == before {
+                    entries.push(failed_entry(file, &e));
                 }
+                emit_from(&entries, before);
                 crate::log::warn(
                     "upload",
                     "file failed",
@@ -159,20 +165,19 @@ pub async fn upload_files(
             }
         }
     }
-    if json && !crate::events::on() {
-        match (single, entries.first()) {
-            (true, Some(one)) => print_json(one),
-            (true, None) => {}
-            (false, _) => print_json(&serde_json::Value::Array(entries.clone())),
-        }
-    }
     let count = |action: &str| entries.iter().filter(|e| e["action"] == action).count();
+    let bytes: u64 = entries
+        .iter()
+        .filter(|e| e["action"] == "uploaded" || e["action"] == "updated")
+        .filter_map(|e| e["size"].as_u64())
+        .sum();
     crate::events::emit(
         "summary",
         serde_json::json!({
             "files": files.len(), "uploaded": count("uploaded"), "updated": count("updated"),
-            "skipped": count("skipped"), "differs": count("differs"),
-            "conflicts": conflicts, "failed": failed,
+            "skipped": count("skipped") + count("differs"), "conflict": conflicts,
+            "failed": count("failed"),
+            "bytes": bytes,
         }),
     );
     match first_error {
@@ -191,12 +196,12 @@ pub async fn upload_files(
     }
 }
 
-/// The `--json` entry of a file that wasn't uploaded, with why.
-pub(super) fn failed_entry(file: &Path, error: &str) -> serde_json::Value {
+/// The entry of a file that wasn't uploaded, with why.
+pub(super) fn failed_entry(file: &Path, error: &O2Error) -> serde_json::Value {
     serde_json::json!({
         "local": file.display().to_string(),
         "name": file.file_name().map(|n| n.to_string_lossy().into_owned()),
         "action": "failed",
-        "error": error,
+        "error": error.item_json(),
     })
 }

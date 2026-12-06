@@ -74,6 +74,11 @@ pub enum O2Error {
     #[error("{0}")]
     Conflict(String),
 
+    /// The run was cancelled: Ctrl-C, SIGTERM, or a confirmation
+    /// answered no.
+    #[error("Cancelled")]
+    Cancelled,
+
     /// Some files of a run failed; the others were done.
     #[error("{0}")]
     Partial(String),
@@ -179,6 +184,7 @@ impl O2Error {
             O2Error::NotLoggedIn => "not_logged_in",
             O2Error::Conflict(_) => "conflict",
             O2Error::Partial(_) => "partial_failure",
+            O2Error::Cancelled => "cancelled",
             O2Error::Parse(_) => "bad_response",
         }
     }
@@ -195,6 +201,7 @@ impl O2Error {
             O2Error::SessionExpired | O2Error::NotLoggedIn | O2Error::Auth(_) => 4,
             O2Error::Conflict(_) => 5,
             O2Error::Partial(_) => 6,
+            O2Error::Cancelled => 130,
             O2Error::Http(_) | O2Error::Parse(_) | O2Error::Stalled(_) => 7,
             O2Error::Api(_) if self.server_side() => 7,
             _ => 1,
@@ -215,16 +222,27 @@ impl O2Error {
         e.status.is_some_and(|s| s >= 500 || s == 429) || e.code.as_deref() == Some("FOL-1000")
     }
 
-    /// The error as JSON, for `--json`.
+    /// The error as JSON, for the output for programs: `{"error": …}`.
     pub fn to_json(&self) -> serde_json::Value {
+        let mut error = self.item_json();
+        error["exit_code"] = self.exit_code().into();
+        error["run"] = crate::log::run_json();
+        serde_json::json!({ "error": error })
+    }
+
+    /// The error of one item (a file that failed): as `to_json`, without
+    /// what belongs to the run (`exit_code`, `run`).
+    pub fn item_json(&self) -> serde_json::Value {
+        let (status, sapi_code) = match self {
+            O2Error::Api(e) => (e.status, e.code.clone()),
+            _ => (None, None),
+        };
         serde_json::json!({
-            "error": {
-                "code": self.code(),
-                "message": crate::redact::text(&self.to_string()),
-                "retryable": self.retryable(),
-                "exit_code": self.exit_code(),
-                "run": crate::log::run_id(),
-            }
+            "code": self.code(),
+            "message": crate::redact::text(&self.to_string()),
+            "retryable": self.retryable(),
+            "status": status,
+            "sapi_code": sapi_code,
         })
     }
 }

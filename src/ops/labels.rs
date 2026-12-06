@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use super::{format_date, format_date_iso, print_json, Tree};
+use super::{format_date, format_date_iso, Tree};
 use crate::api::{Label, MediaDetails, MediaItem, O2Client};
 use crate::config::AuthConfig;
 use crate::error::O2Error;
@@ -84,9 +84,10 @@ fn label_json(label: &Label, cover: Option<&MediaDetails>) -> serde_json::Value 
         .and_then(|c| c.thumbnail_and_preview().0)
         .map(|t| t.absolute_url());
     serde_json::json!({
-        "id": label.id,
+        "kind": "label",
+        "ids": [label.id],
         "name": label.name,
-        "kind": kind_of(label),
+        "label_kind": kind_of(label),
         "origin": label.origin,
         "count": label.items.len(),
         "date": format_date_iso(label.date),
@@ -148,12 +149,10 @@ pub async fn list_labels(
                 HashMap::new()
             }
         };
-        print_json(&serde_json::Value::Array(
-            labels
-                .iter()
-                .map(|l| label_json(l, covers.get(&l.id)))
-                .collect(),
-        ));
+        for l in &labels {
+            crate::output::item(&label_json(l, covers.get(&l.id)));
+        }
+        crate::output::summary(serde_json::json!({ "labels": labels.len() }));
         return Ok(());
     }
     if labels.is_empty() {
@@ -253,28 +252,31 @@ pub async fn show_label(
     media.sort_by_key(|(m, _)| m.creationdate.or(m.date).unwrap_or(0));
     let paths = Paths::new(client, auth).await?;
     if json {
-        let files: Vec<serde_json::Value> = media
-            .iter()
-            .map(|(m, details)| {
-                let mut file = serde_json::json!({
-                    "id": m.id,
-                    "name": m.name,
-                    "size": m.size,
-                    "date": format_date_iso(m.creationdate.or(m.date)),
-                    "path": paths.of(m),
-                });
-                merge(&mut file, details_json(details));
-                file
-            })
-            .collect();
+        let mut bytes = 0;
+        for (m, details) in &media {
+            bytes += m.size.unwrap_or(0);
+            let mut file = serde_json::json!({
+                "kind": "file",
+                "ids": [m.id],
+                "name": m.name,
+                "path": paths.of(m),
+                "folderid": m.folderid,
+                "size": m.size,
+                "date": format_date_iso(m.creationdate.or(m.date)),
+            });
+            merge(&mut file, details_json(details));
+            crate::output::item(&file);
+        }
         // Its cover, or its first photo as O2 lists them (as `labels`).
         let by_id = |id: Option<u64>| media.iter().find(|(m, _)| Some(m.id) == id);
         let cover = by_id(label.coverid)
             .or_else(|| by_id(label.items.first().copied()))
             .map(|(_, d)| d);
-        let mut out = label_json(&label, cover);
-        out["files"] = files.into();
-        print_json(&out);
+        crate::output::summary(serde_json::json!({
+            "files": media.len(),
+            "bytes": bytes,
+            "label": label_json(&label, cover),
+        }));
         return Ok(());
     }
     let media: Vec<MediaItem> = media.into_iter().map(|(m, _)| m).collect();
@@ -414,7 +416,7 @@ mod tests {
         let json = label_json(&label("flashback"), None);
         assert!(json["location"].is_null() && json["thumbnail"].is_null());
         assert_eq!(
-            (json["kind"].as_str(), json["count"].as_u64()),
+            (json["label_kind"].as_str(), json["count"].as_u64()),
             (Some("moment"), Some(2))
         );
     }

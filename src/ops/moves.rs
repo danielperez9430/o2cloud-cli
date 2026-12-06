@@ -25,11 +25,24 @@ pub async fn move_item(
         Item::Parts(name, parts) => {
             let dest_id = resolve_target(Some(destination.to_string()), &folders, &folder_name)?;
             let dest_path = resolve_path(dest_id, &folder_name, &folders);
+            let ids: Vec<u64> = parts.iter().map(|p| p.id).collect();
+            let from = file_path(parts[0], &folders, &folder_name);
+            let from = from.strip_suffix(".001").unwrap_or(&from).to_string();
+            let to = join_path(&dest_path, &name);
             if parts[0].folderid == Some(dest_id) {
                 crate::info!("{} is already in {}", name, dest_path);
+                changed_item(
+                    "file",
+                    "skipped",
+                    &ids,
+                    &name,
+                    &to,
+                    Some(dest_id),
+                    &from,
+                    &name,
+                );
                 return Ok(());
             }
-            let ids: Vec<u64> = parts.iter().map(|p| p.id).collect();
             let there = files_in(client, auth, Some(dest_id), &media, complete).await?;
             if name_taken(&there, &name, &ids) {
                 return Err(O2Error::Conflict(format!(
@@ -47,15 +60,37 @@ pub async fn move_item(
             )
             .await?;
             crate::info!("✓ Moved {} ({} parts) → {}", name, parts.len(), dest_path);
+            changed_item(
+                "file",
+                "moved",
+                &ids,
+                &name,
+                &to,
+                Some(dest_id),
+                &from,
+                &name,
+            );
             return Ok(());
         }
     };
     let dest_id = resolve_target(Some(destination.to_string()), &folders, &folder_name)?;
     let dest_path = resolve_path(dest_id, &folder_name, &folders);
     let from = file_path(item, &folders, &folder_name);
+    let name = item.name.as_deref().unwrap_or("?");
+    let to = join_path(&dest_path, name);
 
     if item.folderid == Some(dest_id) {
         crate::info!("{} is already in {}", from, dest_path);
+        changed_item(
+            "file",
+            "skipped",
+            &[item.id],
+            name,
+            &to,
+            Some(dest_id),
+            &from,
+            name,
+        );
         return Ok(());
     }
     if files_in(client, auth, Some(dest_id), &media, complete)
@@ -79,7 +114,42 @@ pub async fn move_item(
         )
         .await?;
     crate::info!("✓ Moved {} → {}", from, dest_path);
+    changed_item(
+        "file",
+        "moved",
+        &[item.id],
+        name,
+        &to,
+        Some(dest_id),
+        &from,
+        name,
+    );
     Ok(())
+}
+
+/// A file or folder moved or renamed, as an item of the output for
+/// programs: where it is now, and `from` where it was.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn changed_item(
+    kind: &str,
+    action: &str,
+    ids: &[u64],
+    name: &str,
+    path: &str,
+    folderid: Option<u64>,
+    from_path: &str,
+    from_name: &str,
+) {
+    let mut item = serde_json::json!({
+        "kind": kind, "action": action, "ids": ids, "name": name,
+        "path": path, "folderid": folderid,
+    });
+    if action == "skipped" {
+        item["reason"] = "same".into();
+    } else {
+        item["from"] = serde_json::json!({ "path": from_path, "name": from_name });
+    }
+    crate::output::item(&item);
 }
 
 /// Move folder `folder_id` (and everything in it) into `destination`.
@@ -102,8 +172,22 @@ pub(super) async fn move_folder(
     let from = resolve_path(folder_id, folder_name, folders);
     let dest_path = resolve_path(dest_id, folder_name, folders);
 
+    let to = join_path(&dest_path, &folder.name);
+    let done = |action: &str| {
+        changed_item(
+            "folder",
+            action,
+            &[folder_id],
+            &folder.name,
+            &to,
+            Some(dest_id),
+            &from,
+            &folder.name,
+        )
+    };
     if folder.parentid == dest_id {
         crate::info!("{}/ is already in {}", from, dest_path);
+        done("skipped");
         return Ok(());
     }
     if subtree_ids(folder_id, folders).contains(&dest_id) {
@@ -126,6 +210,7 @@ pub(super) async fn move_folder(
         .update_folder(folder_id, &folder.name, dest_id, auth)
         .await?;
     crate::info!("✓ Moved {}/ → {}", from, dest_path);
+    done("moved");
     Ok(())
 }
 
@@ -207,6 +292,23 @@ pub async fn rename_item(
             )
             .await?;
             crate::info!("✓ Renamed {} → {} ({} parts)", name, new_name, parts.len());
+            let from = file_path(parts[0], &folders, &folder_name);
+            let from = from.strip_suffix(".001").unwrap_or(&from).to_string();
+            let folder = from
+                .rsplit_once('/')
+                .map(|(f, _)| f)
+                .filter(|f| !f.is_empty());
+            let to = join_path(folder.unwrap_or("/"), new_name);
+            changed_item(
+                "file",
+                "renamed",
+                &ids,
+                new_name,
+                &to,
+                parts[0].folderid,
+                &from,
+                &name,
+            );
             return Ok(());
         }
     };
@@ -241,6 +343,21 @@ pub async fn rename_item(
         )
         .await?;
     crate::info!("✓ Renamed {} → {}", from, new_name);
+    let folder = from
+        .rsplit_once('/')
+        .map(|(f, _)| f)
+        .filter(|f| !f.is_empty());
+    let to = join_path(folder.unwrap_or("/"), new_name);
+    changed_item(
+        "file",
+        "renamed",
+        &[item.id],
+        new_name,
+        &to,
+        item.folderid,
+        &from,
+        current_name,
+    );
     Ok(())
 }
 
@@ -262,8 +379,23 @@ pub(super) async fn rename_folder(
         .find(|f| f.id == folder_id)
         .ok_or_else(|| O2Error::NotFound(format!("folder {}", folder_id)))?;
     let from = resolve_path(folder_id, folder_name, folders);
+    let parent = resolve_path(folder.parentid, folder_name, folders);
+    let to = join_path(&parent, new_name);
+    let done = |action: &str| {
+        changed_item(
+            "folder",
+            action,
+            &[folder_id],
+            new_name,
+            &to,
+            Some(folder.parentid),
+            &from,
+            &folder.name,
+        )
+    };
     if folder.name == new_name {
         crate::info!("{}/ is already called '{}'", from, new_name);
+        done("skipped");
         return Ok(());
     }
     if folders
@@ -280,5 +412,6 @@ pub(super) async fn rename_folder(
         .update_folder(folder_id, new_name, folder.parentid, auth)
         .await?;
     crate::info!("✓ Renamed {}/ → {}/", from, new_name);
+    done("renamed");
     Ok(())
 }

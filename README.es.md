@@ -24,7 +24,7 @@
 - 🔗 **Comparte** archivos y carpetas con un enlace público, y quítalo cuando quieras
 - 🖼️ **Fotos, vídeos y música** estén donde estén, los momentos y lugares de O2 Cloud, y miniaturas
 - 🩹 **Arregla** archivos cuya extensión miente (una foto HEIC llamada `.jpg`) y JPEG que O2 Cloud rechaza
-- 🧩 **Para scripts y apps**: `--json`, eventos `--json-lines` y códigos de salida estables
+- 🧩 **Para scripts y apps**: salida JSON en todos los comandos (un objeto, o eventos a medida que ocurren) y códigos de salida estables
 
 ## 📦 Instalación
 
@@ -167,7 +167,7 @@ o2cloud ls -l -s date -r       # con fechas, los más nuevos primero (-s ordena 
 o2cloud ls -a -l -s added -r --limit 20   # los 20 últimos archivos añadidos a la cuenta
 o2cloud ls -s size -r --limit 10   # los 10 archivos más grandes
 o2cloud ls -n '*.heic'         # solo los nombres que encajan con un patrón
-o2cloud ls --json | jq '.files[].id'   # JSON para scripts
+o2cloud ls --json | jq '.items[].ids[0]'   # JSON para scripts
 o2cloud ls /Fotos --folder-only       # rápido en una cuenta grande (sin totales de subcarpetas)
 o2cloud ls --no-folder                # solo las fotos y vídeos que subió la app del móvil
 o2cloud find factura           # búsqueda sin distinguir mayúsculas
@@ -288,7 +288,7 @@ o2cloud fix ./fotos --apply     # los renombra y repara los JPEG, conservando su
 > **Los enlaces compartidos son públicos**: cualquiera con la URL puede abrir el archivo o la carpeta. Compartir la carpeta raíz no se permite, porque publicaría la cuenta entera.
 
 - **Lo que borras va a la papelera**, y se puede recuperar: `o2cloud trash` la lista y `o2cloud trash restore <id>` devuelve una carpeta (con todo lo que tiene) o un archivo a donde estaba. Lo que hay dentro de una carpeta de la papelera no sale por separado; vuelve con la carpeta. Una carpeta vuelve como `nombre (1)` si en su sitio vuelve a haber una carpeta con ese nombre, y un archivo, junto a otro más nuevo con su nombre (se quedan los dos). O2 Cloud borra para siempre lo que hay en la papelera pasado un tiempo (60 días; lo dice `quota`).
-- **Una cuenta puede tener como mucho 10.000 carpetas**, sin contar la raíz (crear una más falla con `FOL-1035`), y **las de la papelera también cuentan** hasta que se borran para siempre. `upload-dir` cuenta las carpetas que necesita una subida antes de empezar: si no caben, no empieza (con `--dry-run` lo avisa; el resumen de `--json-lines` lleva `new_folders`). Las de la papelera se liberan con `o2cloud trash rm <id>` o `o2cloud trash empty`. Los dos preguntan antes (o llevan `-y`) y no se pueden deshacer. `trash rm` solo acepta IDs que la papelera lista en ese momento y que no están en uso, porque O2 Cloud borraría cualquier cosa que se le diera; si el mismo ID es una carpeta y un archivo, indica `folder:<id>` o `file:<id>`.
+- **Una cuenta puede tener como mucho 10.000 carpetas**, sin contar la raíz (crear una más falla con `FOL-1035`), y **las de la papelera también cuentan** hasta que se borran para siempre. `upload-dir` cuenta las carpetas que necesita una subida antes de empezar: si no caben, no empieza (con `--dry-run` lo avisa; su resumen JSON lleva `new_folders`). Las de la papelera se liberan con `o2cloud trash rm <id>` o `o2cloud trash empty`. Los dos preguntan antes (o llevan `-y`) y no se pueden deshacer. `trash rm` solo acepta IDs que la papelera lista en ese momento y que no están en uso, porque O2 Cloud borraría cualquier cosa que se le diera; si el mismo ID es una carpeta y un archivo, indica `folder:<id>` o `file:<id>`.
 - **No se sobrescribe nada**: `download` nunca reemplaza un archivo local, y `mkdir`, `mv`, `cp` y `rename` no crean un segundo elemento con el mismo nombre en el mismo sitio.
 - **Repetir una transferencia sigue donde se quedó**: las subidas se saltan lo que ya está, y las descargas se reanudan.
 - **Lo recién subido tarda hasta un minuto en aparecer** en los listados. Sus IDs funcionan al momento.
@@ -301,13 +301,13 @@ o2cloud fix ./fotos --apply     # los renombra y repara los JPEG, conservando su
 
 - **Archivos que ya están:** `upload`, `upload-dir` y `upload-zip` se saltan un archivo (o una parte) que la carpeta de destino ya tiene con el mismo nombre y tamaño (no se compara el contenido), así que volver a ejecutarlos sigue donde se quedaron. Un archivo con el mismo nombre pero otro tamaño (entero, o en partes, también si cruzó el tamaño de parte de 4 GB) es un conflicto, que decide `--on-conflict`:
   - `ask` (por defecto en una terminal): muestra el tamaño y la fecha de las dos copias y pregunta: sobrescribir, saltar, sobrescribir todos, saltar todos o salir. `upload-dir` lo pregunta todo antes de subir nada, así que después sigue solo.
-  - `fail` (por defecto en lo demás: un script, una app, o con los mensajes enviados a un archivo): no lo sube y termina con el código 5. Con `--json` la entrada lleva `"action": "conflict"`, el `size` y `modified` locales, y `cloud` con el `id` (o `parts`), `size` y `modified` de la copia de la nube, para que una app pueda preguntar a su usuario y repetir con `overwrite` o `skip`.
-  - `skip` (o `--skip-existing`): deja la copia de la nube como está (`"action": "differs"`).
+  - `fail` (por defecto en lo demás: un script, una app, o con los mensajes enviados a un archivo): no lo sube y termina con el código 5. En JSON el elemento lleva `"action": "conflict"`, el `size` y `modified` locales, y `existing` con los `ids`, `size` y `modified` de la copia de la nube, para que una app pueda preguntar a su usuario y repetir con `overwrite` o `skip`.
+  - `skip`: deja la copia de la nube como está (`"action": "skipped"`, `"reason": "differs"`).
   - `overwrite`: sube la versión nueva y, cuando ha funcionado, manda la antigua a la papelera y le da su nombre a la nueva (`"action": "updated"`, con `replaced`).
   - `duplicate`: lo sube todo igualmente, como antes de la 1.0: O2 Cloud guarda las dos y llama a la nueva `nombre (1)`, y lo que ya estaba se vuelve a subir.
 - **`upload-dir --update`** sube también los archivos que han cambiado en local: otro tamaño, o una fecha de modificación más de 2 segundos posterior a la que tenía la copia de la nube al subirse. Primero sube la versión nueva y, solo si ha funcionado, manda la antigua a la papelera y le da su nombre a la nueva, así que una subida fallida deja la versión antigua intacta. Un archivo más antiguo en local que en la nube se deja como está, aunque tenga otro tamaño: `--update` nunca pone una versión antigua encima de una más nueva. `overwrite` y `--update` reemplazan también un archivo del mismo tamaño que es más nuevo en local (un contenedor o una base de datos que ha cambiado por dentro). Los archivos se comparan por nombre, tamaño y fecha, no por contenido. `--dry-run` muestra qué haría: conviene ejecutarlo antes en una carpeta grande.
-- **Una subida a la que O2 Cloud no responde puede haber llegado igualmente.** Cuando O2 Cloud responde `502`/`504` después de enviar el archivo (o la parte) entero, la conexión muere esperando la respuesta, o la respuesta no se puede leer, puede que lo haya guardado igualmente (se ha visto aparecer minutos después de un `504`). En vez de fallar, `upload`, `upload-dir` y `upload-zip` esperan a que aparezca en su carpeta: 2 minutos, más 4 por GB, hasta 20 (`O2CLOUD_LANDED_WAIT` lo cambia, en segundos). Solo se toma por ese archivo si tiene su nombre, tamaño y fecha y se subió después de enviarlo (nunca una copia antigua que se está reemplazando); entonces la ejecución sigue. Si no aparece, falla como antes, diciendo que conviene esperar un rato antes de repetirla; tras dos esperas en vano en una ejecución, ya no espera a las demás. `--json-lines` tiene un evento `waiting` (`reason: "unanswered"`, `patience_s`).
-- **`upload-zip` conserva su zip hasta que termina la subida.** Crea el `.zip` en una carpeta propia (`O2CLOUD_ZIP_DIR`, o la carpeta de caché del usuario: `~/Library/Caches/o2cli/zips` en macOS, `~/.cache/o2cli/zips` en Linux, `%LOCALAPPDATA%\o2cli\zips` en Windows) y lo borra cuando está subido. Si la subida falla (un zip grande se sube en partes, y O2 Cloud puede responder con un error al final de una), el zip se conserva, y el mensaje dice dónde: volver a ejecutar el mismo `upload-zip`, con el directorio sin cambios (los mismos archivos, tamaños y fechas), sube ese mismo zip y se salta las partes ya subidas, en vez de comprimir de nuevo. Si el directorio ha cambiado, vuelve a comprimir y lo avisa; las partes del zip anterior son entonces otra versión (un conflicto, como con cualquier archivo). `--discard` borra el zip conservado (aunque el directorio ya no exista); uno guardado más de 30 días, o uno a medias de una ejecución cortada hace más de 2 días, lo borra el siguiente `upload-zip`. Un directorio que contiene esa carpeta (`upload-zip ~`) se comprime sin ella. `O2CLOUD_ZIP_DIR` tiene que ser una carpeta que solo tú puedas modificar. Los archivos ya comprimidos (fotos, vídeos, música, archivos comprimidos, documentos de Office) se guardan tal cual en vez de comprimirlos otra vez, que es mucho más rápido. En `--json`, `local` es la ruta del zip en esa carpeta; `--json-lines` tiene los eventos `zipping` (`files`, `bytes`) y `zipped` (`path`, `size`), y `zip_kept` (`path`, `size`) cuando se conserva.
+- **Una subida a la que O2 Cloud no responde puede haber llegado igualmente.** Cuando O2 Cloud responde `502`/`504` después de enviar el archivo (o la parte) entero, la conexión muere esperando la respuesta, o la respuesta no se puede leer, puede que lo haya guardado igualmente (se ha visto aparecer minutos después de un `504`). En vez de fallar, `upload`, `upload-dir` y `upload-zip` esperan a que aparezca en su carpeta: 2 minutos, más 4 por GB, hasta 20 (`O2CLOUD_LANDED_WAIT` lo cambia, en segundos). Solo se toma por ese archivo si tiene su nombre, tamaño y fecha y se subió después de enviarlo (nunca una copia antigua que se está reemplazando); entonces la ejecución sigue. Si no aparece, falla como antes, diciendo que conviene esperar un rato antes de repetirla; tras dos esperas en vano en una ejecución, ya no espera a las demás. `--format jsonl` tiene un evento `waiting` (`reason: "unanswered"`, `patience_s`).
+- **`upload-zip` conserva su zip hasta que termina la subida.** Crea el `.zip` en una carpeta propia (`O2CLOUD_ZIP_DIR`, o la carpeta de caché del usuario: `~/Library/Caches/o2cli/zips` en macOS, `~/.cache/o2cli/zips` en Linux, `%LOCALAPPDATA%\o2cli\zips` en Windows) y lo borra cuando está subido. Si la subida falla (un zip grande se sube en partes, y O2 Cloud puede responder con un error al final de una), el zip se conserva, y el mensaje dice dónde: volver a ejecutar el mismo `upload-zip`, con el directorio sin cambios (los mismos archivos, tamaños y fechas), sube ese mismo zip y se salta las partes ya subidas, en vez de comprimir de nuevo. Si el directorio ha cambiado, vuelve a comprimir y lo avisa; las partes del zip anterior son entonces otra versión (un conflicto, como con cualquier archivo). `--discard` borra el zip conservado (aunque el directorio ya no exista); uno guardado más de 30 días, o uno a medias de una ejecución cortada hace más de 2 días, lo borra el siguiente `upload-zip`. Un directorio que contiene esa carpeta (`upload-zip ~`) se comprime sin ella. `O2CLOUD_ZIP_DIR` tiene que ser una carpeta que solo tú puedas modificar. Los archivos ya comprimidos (fotos, vídeos, música, archivos comprimidos, documentos de Office) se guardan tal cual en vez de comprimirlos otra vez, que es mucho más rápido. En JSON, `local` es la ruta del zip en esa carpeta; `--format jsonl` tiene eventos `phase`: `zipping` (`files`, `bytes`), `zipped` (`local`, `size`), y `zip_kept` cuando se conserva.
 - **Lo subido hace un momento:** `upload`, `upload-zip` y `upload-dir` recuerdan lo que ha subido este ordenador y esperan (hasta 2 minutos) a que aparezca en los listados antes de decidir, así que repetirlos enseguida, por ejemplo tras caducar la sesión, no sube esos archivos dos veces. Lo subido desde otro sitio hace unos segundos puede no verse todavía.
 - **Lo que se salta:** `upload-dir` se salta los archivos y carpetas ocultos (`.git`, `.DS_Store`…), porque O2 Cloud los rechaza, y los que el sistema guarda para sí (`Thumbs.db`, `desktop.ini`, `$RECYCLE.BIN`…). `upload-zip` los incluye dentro del zip. Tampoco envía archivos `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp` o `.heic` vacíos (O2 Cloud rechaza las imágenes vacías); los demás archivos vacíos sí se suben.
 - **Enlaces simbólicos:** los enlaces a archivos se siguen; los enlaces a carpetas se saltan con un aviso, para que un enlace a una carpeta superior no provoque un bucle infinito. Un enlace a algo que ya no existe se salta.
@@ -331,7 +331,7 @@ Cuando terminan las subidas, lo que tiene la carpeta de la nube y ya no tiene el
 - Antes de borrar, pregunta al registro de cambios de O2 Cloud (a los 10 s: tarda unos segundos en reflejar un cambio) qué ha cambiado en la cuenta desde el plan, aparte de las subidas de esta ejecución. Un archivo cambiado, movido o renombrado entretanto no se borra; y si ha cambiado algo, no se borra ninguna carpeta, porque podría tener dentro un archivo nuevo o movido. Las carpetas se borran como con `rm -r`. Algo subido desde otro sitio en los últimos segundos antes de borrar una carpeta aún puede irse con ella, a la papelera.
 - Más de 1.000 archivos y carpetas, o sin `--delete-max` más de la mitad de los archivos de la carpeta de la nube, para la ejecución antes de subir nada; `--delete-max <n>` permite hasta `n` (y entonces no se aplica la regla de la mitad). Si el segundo plan supera el límite, no se borra nada.
 - Dos nombres locales que O2 Cloud guardaría como uno (`a😀.jpg` y `a.jpg`, o `"a.jpg"` y `a.jpg`), o que solo se diferencian en cómo están codificadas sus tildes: la subida sigue, pero no se borra nada, porque no se puede saber qué copia de la nube es cuál. Se rechaza un directorio sin archivos, o cuyo propio nombre tenga emoji o comillas alrededor.
-- Siempre que se retienen los borrados por uno de estos motivos, se dice por qué y la ejecución termina como parcial (código 6); el resumen de `--json-lines` lleva los motivos en `delete_withheld`.
+- Siempre que se retienen los borrados por uno de estos motivos, se dice por qué y la ejecución termina como parcial (código 6); el resumen JSON lleva los motivos en `delete_withheld`.
 - `--delete` no se puede usar con `--ext`. `--dry-run -v` lista lo que borraría; cada borrado también se avisa cuando ocurre.
 
 </details>
@@ -378,15 +378,37 @@ Cuando terminan las subidas, lo que tiene la carpeta de la nube y ya no tiene el
 
 ## 🧩 Para scripts y apps
 
-La mayoría de comandos aceptan `--json` y escriben un único valor JSON en stdout; los mensajes de progreso van a stderr. `upload`, `upload-dir`, `upload-zip`, `download` y `download-dir` pueden escribir en su lugar eventos a medida que ocurren, con `--json-lines`. Todo error es `Error: …` en stderr y, con `--json`, también un valor JSON en stdout:
+Todos los comandos aceptan `--format json` (o `--json`): un único objeto JSON en stdout por ejecución, escrito a medida que avanza, así que un listado de toda la cuenta no espera a tenerla entera (ni la guarda en memoria). `--format jsonl` (o `--json-lines`) escribe un objeto JSON por línea a medida que ocurren las cosas, para una app que sigue una transferencia. Los mensajes y el progreso van a stderr. El formato completo, campo a campo, está en [docs/SCHEMA.md](docs/SCHEMA.md); `o2cloud capabilities --json` dice qué versión de él escribe este binario, y sus comandos.
 
-```json
-{ "error": { "code": "session_expired", "message": "Session expired: …", "retryable": false, "exit_code": 4, "run": "3fa9c1d2" } }
+```console
+$ o2cloud upload ./pelicula.mkv /Videos --json 2>/dev/null | jq .
+{
+  "schema": 2,
+  "command": "upload",
+  "run": "3fa9c1d2",
+  "items": [
+    { "kind": "file", "action": "uploaded", "ids": [1234567890], "name": "pelicula.mkv",
+      "path": "/Videos/pelicula.mkv", "folderid": 12345678, "local": "/home/ana/pelicula.mkv",
+      "size": 1048576, "sha256": "9f2c…" }
+  ],
+  "summary": { "files": 1, "uploaded": 1, "updated": 0, "skipped": 0, "conflict": 0, "failed": 0, "bytes": 1048576 }
+}
 ```
 
-Cuando la sesión ha caducado, la ventana de acceso solo se abre sola en una terminal. Un script o una app recibe el código de salida 4, e inicia sesión con `o2cloud login` cuando le convenga (con `O2CLOUD_LOGIN_WINDOW=1` se abre igualmente).
+- `items`: uno por cada archivo, carpeta, enlace… listado o tratado. Los mismos nombres significan lo mismo en todas partes: `kind`, `action` (lo que se hizo: `uploaded`, `skipped`, `deleted`…), `reason` (por qué se saltó: `same`, `older`, `differs`, `empty`), `ids` (siempre una lista: varios para un archivo guardado en partes), `name`, `path` (en la nube), `folderid`, `local` (en este ordenador, absoluta), `rel` (dentro del directorio transferido), `size`, y fechas en ISO 8601 UTC.
+- `summary`: recuentos y totales.
+- `error`: solo si la ejecución falló, después de los elementos que llegó a tratar. Una ejecución que falla a medias da igualmente el resultado de cada archivo; un archivo que falló lleva su propio `error`.
+- Una simulación (`--dry-run`) lleva `"dry_run": true` y usa las mismas palabras para lo que haría.
 
-> **¿Vienes de la 0.x?** La 1.0 cambió los códigos de salida, los errores con `--json`, la ventana de acceso y la subida de archivos que ya están en la nube: mira [MIGRATING.md](MIGRATING.md).
+```json
+{ "code": "server_error", "message": "…", "retryable": true, "status": 502, "sapi_code": null, "exit_code": 7, "run": "3fa9c1d2" }
+```
+
+Un error dice de qué tipo es (`code`), si volver a intentarlo puede funcionar (`retryable`) y qué respondió O2 Cloud: su `status` HTTP y su código SAPI (`sapi_code`, como `MED-1017`), `null` si no hubo. Un error en la propia línea de comandos sale igual (`invalid`, código 2) cuando se pidió un formato JSON.
+
+Cuando la sesión ha caducado, la ventana de acceso solo se abre sola en una terminal. Un script o una app recibe el código 4, y entra con `o2cloud login` cuando decida (con `O2CLOUD_LOGIN_WINDOW=1` se abre igualmente).
+
+> **¿Vienes de la 1.x?** La 2.0 cambió la salida JSON (esquema 2) y quitó opciones que se mantenían para scripts antiguos: mira [MIGRATING.es.md](MIGRATING.es.md).
 
 <details>
 <summary><b>🚦 Códigos de salida</b></summary>
@@ -395,68 +417,65 @@ Cuando la sesión ha caducado, la ventana de acceso solo se abre sola en una ter
 |---|---|---|
 | `0` | Hecho | |
 | `1` | Cualquier otra cosa | `io`, `config`, `api_error`, `login_window`… |
-| `2` | Una petición que no hará tal cual (argumentos incorrectos, un nombre ambiguo, un cambio que O2 Cloud no permite) | `invalid`, `ambiguous` |
+| `2` | Una petición que no hará tal como se da (argumentos erróneos, un nombre ambiguo, un cambio que O2 Cloud no permite) | `invalid`, `ambiguous` |
 | `3` | No encontrado | `not_found` |
 | `4` | Sin sesión o sesión caducada: ejecuta `o2cloud login` | `not_logged_in`, `session_expired`, `auth_failed` |
 | `5` | Conflicto: ya hay algo con ese nombre | `conflict` |
-| `6` | Fallaron algunos archivos y el resto se hizo: vuelve a ejecutarlo, lo que ya está se salta | `partial_failure` |
-| `7` | Falló la red o O2 Cloud: merece la pena reintentarlo más tarde | `network`, `server_error`, `bad_response` |
+| `6` | Algunos archivos de la ejecución fallaron y el resto se hizo: repítela, lo que ya está se salta | `partial_failure` |
+| `7` | Falló la red u O2 Cloud: merece la pena reintentar más tarde | `network`, `server_error`, `bad_response` |
+| `130` | Cancelado: Ctrl-C, SIGTERM, o una confirmación respondida que no | `cancelled` |
 
-`retryable` es `true` para 6 y 7. Los códigos de salida son los mismos con `--json-lines`.
+`retryable` es `true` para 6 y 7. Una ejecución cancelada cierra igualmente su JSON: el objeto (o el evento `end`) con `cancelled`.
 
 </details>
 
 <details>
-<summary><b>📡 Eventos de <code>--json-lines</code></b></summary>
+<summary><b>📡 Eventos de <code>--format jsonl</code></b></summary>
 
 ```json
-{"event":"start","command":"upload-dir","files":3,"bytes":40000004,"schema":1,"run":"3fa9c1d2"}
-{"event":"progress","local":"big.bin","bytes":8126464,"size":20000000}
-{"event":"file","local":"big.bin","action":"uploaded","ids":[1615362889],"id":1615362889,"size":20000000,"sha256":"9f2c…"}
-{"event":"summary","files":3,"uploaded":3,"skipped":0,"conflicts":0,"failed":0}
+{"event":"start","schema":2,"command":"upload-dir","run":"3fa9c1d2","dry_run":false,"files":3,"bytes":40000004}
+{"event":"progress","rel":"grande.bin","bytes":8126464,"size":20000000}
+{"event":"item","kind":"file","action":"uploaded","ids":[1615362889],"name":"grande.bin","rel":"grande.bin","size":20000000,"sha256":"9f2c…"}
+{"event":"end","summary":{"files":3,"uploaded":3,"skipped":0,"conflict":0,"failed":0}}
 ```
 
-- `start` abre la ejecución, con `files`, `bytes` y la versión del formato, `schema`.
-- `progress` llega como mucho cuatro veces por segundo por archivo, con los bytes transferidos hasta el momento.
-- `file` es la misma entrada que da `--json`. Lleva `ids` (siempre una lista) y, para un archivo subido entero en esta ejecución, su `sha256`, calculado mientras se lee para enviarlo.
-- `retry` dice que el servidor estaba ocupado, fallando o aún procesando un archivo, y que la petición (o una subida) se repite.
-- `waiting` dice que un reemplazo espera a que O2 Cloud termine de revisar la copia de la nube (una subida hace un momento), hasta 2 minutos, con el `name` del archivo.
-- `summary` da los totales.
-- `error` cierra una ejecución que ha fallado, como en `--json`.
+- `start` abre la ejecución, con `files` y `bytes` cuando se saben, y la versión del formato, `schema`.
+- `item` es un elemento, como en `--format json`. Un archivo subido entero en esta ejecución lleva su `sha256`, calculado mientras se lee para enviarlo.
+- `progress` llega como mucho cuatro veces por segundo por archivo, con los bytes movidos hasta el momento.
+- `retry`: una petición se repite, con `reason` (`busy`, `server`, `connection`, `validating`, `outage`), `attempt`, `wait_ms`, `status` y `sapi_code`.
+- `waiting`: se espera a un archivo, con `name` y `reason` (`validating`: O2 Cloud aún lo está comprobando; `unanswered`: una subida sin respuesta, a la que se espera a que aparezca, `patience_s`).
+- `phase` (`upload-zip`): `zipping`, `zipped`, y `zip_kept` cuando el zip se conserva para la siguiente ejecución.
+- `end` es siempre la última línea, también en una ejecución que falló o se canceló: su `summary`, y `error` si falló.
 
 </details>
 
 <details>
-<summary><b>📋 Campos JSON de cada comando</b></summary>
+<summary><b>📋 Qué lista cada comando</b></summary>
 
-```console
-$ o2cloud upload ./pelicula.mkv --json 2>/dev/null
-{ "id": 1234567890, "name": "pelicula.mkv", "folderid": 12345678, "size": 1048576 }
-$ o2cloud mkdir -p /Copias --json 2>/dev/null
-{ "id": 12345679, "path": "/Copias", "created": false }
-```
+Usa los IDs en los scripts: una subida nueva tarda hasta un minuto en aparecer en `ls`, `find` y las rutas, pero `rm`, `mv`, `rename`, `cp`, `share` y `download` aceptan su ID al momento (esperando unos segundos al servidor si hace falta).
 
-- `ls`: `path`, `folders` (`id`, `name`, y los `files` y `size` que contienen, `null` con `--folder-only`) y `files` (`id`, `name`, `size`, `date`, `added`). `date` es cuándo se hizo o creó el archivo (si no, cuándo se subió), `added` cuándo se añadió a la cuenta, como la "fecha añadida" de la web (renombrarlo o moverlo no la cambia; una copia se añade al hacerla). `ls -a --json` es una lista de archivos con su `path`.
-- `find`: `folders` (`id`, `name`, `path`) y `files` (`id`, `name`, `size`, `date`, `added`, `path`), como en `ls --json`.
-- `upload` y `upload-zip`: un objeto para un archivo, una lista para varios: `local` (la ruta indicada), `name`, `folderid`, `size`, `action` (`uploaded`, `skipped` si ya estaba, `updated` con `replaced`, `differs`, `conflict` con `cloud` y `modified`, o `failed` con `error` para uno de varios), `ids` (siempre una lista), `skipped`, e `id` (o `parts`, un ID por parte, para un archivo subido en partes). Si falla un único archivo (salvo por un conflicto), no hay entrada: stdout lleva el error JSON. Usa los IDs en los scripts: una subida nueva tarda hasta un minuto en aparecer en `ls`, `find` y las rutas, pero `rm`, `mv`, `rename`, `cp`, `share` y `download` aceptan su ID al momento (esperando unos segundos al servidor si hace falta).
-- `upload-dir`: una lista con un objeto por archivo: `local` (su ruta dentro del directorio), `name`, `folderid`, `size`, `skipped`, e `id` (o `parts`), o `error` si ese archivo falló. Una imagen vacía no se envía: lleva `"skipped": true, "empty": true` y no tiene `id`. Cada entrada lleva también `ids` (siempre una lista) y `action`: `uploaded`, `skipped`, `empty`, `failed`, `differs` (otro tamaño que en la nube, dejado como está con `--on-conflict skip`), `conflict` (otro tamaño, no subido), `updated` (más `replaced`, los IDs de la versión antigua, ya en la papelera) o, con `--update`, `older`. Una entrada `older` lleva el `id` de la copia de la nube, y una `differs` su `id`, o `parts` si está en partes. Con `--dry-run` las entradas llevan `"dry_run": true`, no llevan `skipped`, y `action` es lo que haría: `upload`, `update` (más `replaces`), `resume`, `unchanged`, `differs`, `conflict`, `older`, `empty`, o `failed` para un archivo que supera los límites de O2 Cloud; `folderid` es `null` para una carpeta que aún no existe. Con `--delete`, cada archivo o carpeta mandado a la papelera tiene una entrada con `action` `deleted` (`delete` con `--dry-run`, `failed` con un `error`), `cloud` (su ruta dentro de la carpeta subida), `id`, `folder` (`true` para una carpeta), `files` (cuántos archivos tenía) y `folders` (cuántas carpetas, ella incluida); el resumen de `--json-lines` añade `deleted`, `deleted_folders`, `delete_failed` y `delete_withheld` (por qué se retuvieron los borrados, si se retuvieron; `delete` y `delete_folders` con `--dry-run`). Un archivo que está más de una vez (sus partes, o con su nombre exacto, todas iguales) lleva `duplicates` (los IDs de las copias sobrantes: con `--dry-run`, o las que quedan en una ejecución real) y `duplicates_trashed` cuando han ido a la papelera.
-- `download`: `id` (o `parts`, para un archivo subido en partes), `ids`, `name`, `path` (dónde se guardó, absoluta), `size` y `"action": "downloaded"`.
-- `download-dir`: una lista con un objeto por archivo: `id` (o `parts`), `name`, `cloud` (su ruta en la nube), `local` (su ruta dentro de la carpeta de salida, con `/`), `path` (dónde se guardó), `folderid`, `size`, `action` (`downloaded`, `skipped` o `failed`), `error` si falló, y `renamed: true` si su nombre local es distinto del de la nube. `path` es relativa si lo era `-o`. Con `--dry-run`, las entradas llevan `"dry_run": true` y `action` es lo que haría con lo que hay en el disco: `download`, `resume` (una descarga cortada que continuaría), `skipped` (ya está) o `failed` (un archivo local con ese nombre que no sobrescribirá).
-- `labels`: una lista de etiquetas: `id`, `name`, `kind` (`moment`, `place`, `person`, `album`), `origin` (el de O2 Cloud: `flashback`, `event`, `geolocalized`, `face`, `omh`, `shared_label`), `count`, `date`, `cover` (el ID de su foto de portada), `thumbnail` (la de su portada, o la de su primera foto), `location` (`{"lat", "lon"}`, dónde se hizo esa foto, si tiene datos GPS; si no, `null`) e `items` (los IDs de sus fotos y vídeos). `labels <etiqueta> --json` es una etiqueta con `files` (`id`, `name`, `size`, `date`, `path` —`/nombre` para archivos sin carpeta, como las fotos de la app del móvil, y `null` solo para uno aún sin listar—, `type` —`picture` o `video`—, `location`, `thumbnail` de unos 320 px y `preview` de unos 1440 px).
-- `media <tipo>`: una lista de archivos con `id`, `name`, `size`, `date`, `path`, `type` (`picture`, `video`, `audio`, `file`), `location`, `thumbnail`, `preview`, `url` (abre o reproduce el archivo; firmada como las miniaturas) y, para la música, `duration` en segundos y las etiquetas de la canción: `title`, `artist`, `album`, `track` (un número) y `genre` (`null` si el archivo no las tiene).
-- `thumbnails`: una lista con una entrada por cada ID que existe, en el orden indicado: `id`, `type` (`picture`, `video`, `audio`, `file`), `thumbnail` (unos 320 px) y `preview` (unos 1440 px), `null` para los archivos sin ellas (audio, documentos que no son PDF, y archivos que O2 guarda como archivos normales, como `.bmp` o `.3gp`). Un archivo subido hace unos segundos puede no aparecer mientras O2 lo procesa (un documento, unos 5–10 s); vuelve a pedirlo más tarde.
-- Las URLs de miniaturas y archivos (`thumbnail`, `preview`, `url`) van firmadas: se abren sin la sesión durante un tiempo (una petición sin `User-Agent` recibe un 403; los navegadores siempre lo envían). Trátalas como las propias fotos.
-- `fix`: una lista con un objeto por archivo (o carpeta) con un problema: `path`, `problem` (`name`, `extension`, `mislabelled` o `damaged`), `fixed`, y `error` si falló al renombrarlo o repararlo. Una entrada `name` lleva `stored_as` (cómo lo guarda O2 Cloud) y `rename_to` (`null` si no quedaría nada), además de `named_as` e `is` si su extensión también está mal; una entrada `extension` lleva `named_as`, `is` y `rename_to`; las demás llevan `chunks`.
-- `mkdir`: `id`, `path`, y `created` (`false` cuando `-p` la encontró ya creada).
-- `cp`: `id` de la copia, `name`, `folderid`, `path`, y `source` (el ID del original); para un archivo en partes, `parts` y `source_parts` en lugar de `id` y `source`.
-- `share`: `id` y `url` del enlace, `path`, y `folder` (`true` para una carpeta; su `id` es el que acepta `unshare`).
-- `shares`: una lista de enlaces: `id`, `url`, `uses`, `folderid`, `path` y `foldername`.
-- `quota`: `quota`, `used`, `free`, `softdeleted` (en la papelera; `used` también lo cuenta), en bytes, `nolimit`, y `limits`, como los da O2 Cloud (`null` si no lo dice): `trash_expiry_minutes` (cuánto guarda la papelera), `folder_move_items` y `folder_delete_items` (los elementos que admite como mucho mover o borrar una carpeta) y `max_upload_mb`.
-- `trash`: `items`, cada uno con `id`, `kind` (`folder`, `file`, o `unknown` para algo que esta versión no sabe tratar), `name`, `mediatype` (`picture`, `video`, `audio`, `file`; `null` en una carpeta), `size` (`null` en una carpeta), `deleted` y `deleted_ms` (cuándo se mandó ahí), `expires` y `expires_ms` (cuándo lo borra O2 Cloud para siempre, `null` si no se sabe) y `origin`; después `folders` y `files` (cuántos), `trash_size` (bytes, de `quota`: incluye lo que hay dentro de las carpetas de la papelera, así que no es la suma de `size`), `trash_expiry_minutes` y `truncated` (`true` si el listado se cortó antes de acabar). O2 Cloud no dice dónde estaba cada elemento.
-- `trash restore`: `restored` (`id`, `kind`, `name` — el nombre que tiene ahora, `o2t (1)` en una carpeta renombrada —, `folder_id` y `path` donde está ahora), `failed` (`id`, `kind`, `name`, `error`), `verified` (se listó la papelera después para comprobarlo) y `warnings`. Un ID que no está en la papelera hace que no se haga nada (código 3); si fallan algunos, código 6.
-- `trash rm`: `deleted` y `failed` (como en `restore`), `verified` y `aborted` (`true`, sin borrar nada, cuando a la pregunta se responde que no).
-- `trash empty`: `emptied`, `folders` y `files` (lo que listaba la papelera antes: lo que se mandara ahí entretanto también se va), `freed` y `trash_size` (bytes), `left` (elementos listados después), `purged` (cuántos de los que había antes dejó el vaciado de O2 Cloud y se borraron uno a uno, como hace `trash rm`, comprobando cada bloque justo antes; `null` si no se pudo volver a listar la papelera), `not_deleted` (los que siguen ahí, con `id`, `kind`, `name` y `error`; código 6 si hay alguno), `verified` y `aborted`.
-- `status`: `logged_in`, `phone`, `since`, `session` (`active`, `expired` o `unknown`), `renews_silently`, `login` (`app` para el login que se renueva sin SMS, `web` en otro caso), y `storage` (como en `quota`, o `null`).
+- `ls`: las subcarpetas de la carpeta (`kind: "folder"`, con `files` y `size`, lo que contienen; `null` con `--folder-only`), y después sus archivos: `ids`, `name`, `path`, `folderid`, `size`, `date`, `added`. `date` es cuándo se hizo o creó el archivo (si no, cuándo se subió), `added` cuándo se añadió a la cuenta, como la "fecha añadida" de la web (renombrarlo o moverlo no la cambia; una copia se añade al hacerla). El resumen lleva `path`, `folders`, `files`, `bytes` y `total` (cuántos coinciden, antes de `--limit`). `ls -a`: todos los archivos bajo la carpeta. `--tree` es solo para personas.
+- `find`: las carpetas y archivos cuyo nombre contiene el texto, como en `ls`; el resumen lleva `query`.
+- `upload`, `upload-zip`: un elemento por archivo, igual para uno que para varios. `action` es `uploaded`, `updated` (con `replaced`, los IDs de la versión antigua, ya en la papelera), `skipped` (con `reason`), `conflict` (con `existing`: los `ids`, `size` y `modified` de la copia de la nube, y el `modified` local) o `failed` (con `error`). En `upload-zip`, `local` es el zip, y el resumen lleva `zip` (`local`, `size`, `kept`).
+- `upload-dir`: como `upload`, con `rel` (la ruta dentro del directorio). `skipped` lleva `reason` `same`, `older` (con `--update`), `differs` (otro tamaño, dejado como está con `--on-conflict skip`) o `empty` (una imagen vacía, que no se envía). Un archivo que supera los límites de O2 Cloud es `failed`. Con `--dry-run`, lo que haría (`ids` va vacío para lo que aún no está, y `folderid` es `null` para una carpeta que aún no existe). Con `--delete`, cada archivo o carpeta mandado a la papelera es un elemento con `action` `deleted` (o `failed`), `path`, `files` (cuántos archivos tenía) y `folders` (cuántas carpetas, ella incluida); el resumen añade `deleted`, `deleted_folders`, `delete_failed` y `delete_withheld` (por qué se retuvieron los borrados, si se retuvieron). El resumen lleva también `not_done` (archivos que quedaron al caducar la sesión), `beyond_limits` y `new_folders`. Un archivo que está más de una vez (sus partes, o con su nombre exacto, todas iguales) lleva `duplicates` (los IDs de las copias sobrantes) y `duplicates_trashed` cuando han ido a la papelera.
+- `download`: el archivo, `action: "downloaded"`, con `local` (dónde se guardó).
+- `download-dir`: un elemento por archivo: `action` `downloaded`, `skipped` (`reason: "same"`, ya estaba) o `failed` (un archivo local con ese nombre que no sobrescribe, o un error), `path`, `local`, `rel`, y `renamed: true` si su nombre local difiere del de la nube. Con `--dry-run`, lo que haría con lo que hay en el disco, `resumed` para una descarga cortada que continuaría.
+- `labels`: un elemento por etiqueta: `kind: "label"`, `ids`, `name`, `label_kind` (`moment`, `place`, `person`, `album`), `origin` (el de O2 Cloud: `flashback`, `event`, `geolocalized`, `face`, `omh`, `shared_label`), `count`, `date`, `cover` (el ID de su foto de portada), `thumbnail` (la de su portada, o la de su primera foto), `location` (`{"lat", "lon"}`, dónde se hizo esa foto, si tiene datos GPS; si no, `null`) e `items` (los IDs de sus fotos y vídeos). `labels <etiqueta>`: sus archivos (`path` es `/nombre` para archivos sin carpeta, como las fotos de la app del móvil, y `null` solo para uno aún sin listar; `type` `picture` o `video`, `location`, `thumbnail` de unos 320 px y `preview` de unos 1440 px), con la etiqueta en el resumen.
+- `media <tipo>`: sus archivos, con `type` (`picture`, `video`, `audio`, `file`), `location`, `thumbnail`, `preview`, `url` (abre o reproduce el archivo; firmada como las miniaturas) y, para la música, `duration` en segundos y las etiquetas de la canción: `title`, `artist`, `album`, `track` (un número) y `genre` (`null` donde el archivo no las tiene).
+- `thumbnails`: un elemento por ID que existe, en el orden dado: `ids`, `type`, `thumbnail` (unos 320 px) y `preview` (unos 1440 px), `null` para archivos sin ellas (audio, documentos que no son PDF, y archivos que O2 guarda como archivos normales, como `.bmp` o `.3gp`). Un archivo subido hace unos segundos puede faltar mientras O2 lo procesa (un documento, unos 5–10 s); vuelve a pedirlo más tarde.
+- Las URL de miniaturas y archivos (`thumbnail`, `preview`, `url`) van firmadas: se abren sin la sesión durante un tiempo (una petición sin `User-Agent` recibe un 403; los navegadores siempre lo envían). Trátalas como las propias fotos.
+- `fix`: un elemento por archivo (o carpeta) con un problema: `local`, `problem` (`name`, `extension`, `mislabelled` o `damaged`), `action` (`found`, `fixed` con `--apply`, o `failed` con `error`). Un elemento `name` lleva `stored_as` (cómo lo guarda O2 Cloud) y `rename_to` (`null` si no quedaría nada), más `named_as` e `is` si su extensión también es errónea; uno `extension` lleva `named_as`, `is` y `rename_to`; los demás, `chunks`.
+- `mkdir`: cada carpeta de la ruta, `action` `created` o `exists`.
+- `cp`: la copia, `action: "copied"`, con `source_ids`.
+- `mv`, `rename`: el archivo o carpeta donde está ahora, `action` `moved` o `renamed` (`skipped` si ya estaba así), con `from` (`path`, `name`).
+- `rm`: cada objetivo, `action` `deleted` (a la papelera) o `failed` (con `target`, tal como se dio, y `error`).
+- `share`: el enlace, `kind: "link"`, `ids` (lo que acepta `unshare`), `url`, `path`, `target_kind` y `target_ids`. `unshare`: cada enlace quitado. `shares`: un elemento por enlace: `ids`, `url`, `uses`, `folderid`, `path` y `name`.
+- `quota`: solo el resumen: `quota`, `used`, `free`, `trash` (`used` también lo cuenta), en bytes, `nolimit`, y `limits`, tal como los da O2 Cloud (`null` si no): `trash_expiry_minutes` (cuánto guarda las cosas la papelera), `folder_move_items` y `folder_delete_items` (el máximo de elementos que admite mover o borrar una carpeta) y `max_upload_mb`.
+- `trash list` (o `trash`): un elemento por cosa en la papelera: `kind` (`folder`, `file`, o `unknown` para algo que esta versión no sabe tratar), `ids`, `name`, `type` (`null` para una carpeta), `size` (`null` para una carpeta), `deleted` (cuándo se mandó allí), `expires` (cuándo la borra O2 Cloud para siempre, `null` si no se sabe) y `origin`. El resumen lleva `folders`, `files`, `trash_size` (bytes, de `quota`: incluye lo que hay dentro de las carpetas, así que no es la suma de `size`), `trash_expiry_minutes` y `truncated` (`true` si el listado se cortó antes de tiempo). O2 Cloud no dice dónde estaba cada cosa.
+- `trash restore`: cada uno, `restored` (con el nombre que tiene ahora, `o2t (1)` para una carpeta renombrada, `folderid` y `path`) o `failed`; el resumen lleva `verified` (la papelera se listó después para comprobarlo) y `warnings`. Un ID que no está en la papelera hace que no haga nada (código 3); si fallan algunos, código 6.
+- `trash rm`: cada uno, `purged` o `failed`. `trash empty`: lo que sigue ahí después (`failed`); el resumen lleva `folders` y `files` (lo que listaba la papelera antes: lo que se mandó allí mientras tanto también se fue), `freed`, `trash_size`, `left`, `purged` (cuántos dejó el vaciado de O2 Cloud y se borraron uno a uno), `failed` y `verified`. Responder que no a la pregunta de cualquiera de los dos cancela (código 130).
+- `status`: la cuenta: `logged_in`, `phone`, `since`, `session` (`active`, `expired` o `unknown`), `renews_silently`, `login` (`app` para el acceso que se renueva sin SMS, `web` si no); `storage` en el resumen (como en `quota`, o `null`). `login` y `logout` también dicen la cuenta.
+- `capabilities`: en el resumen, `version`, `schema`, `formats`, `commands` y `features`.
 
 </details>
 
@@ -557,7 +576,7 @@ Proyectos de la comunidad que usan o2cloud-cli:
 
 - **[o2cloud-app](https://github.com/dcarnicer/o2cloud-app)**, de [dcarnicer](https://github.com/dcarnicer): un cliente de escritorio no oficial para O2 Cloud / Movistar Cloud, hecho con Tauri sobre este CLI. Tiene vistas de carpetas con miniaturas y vista previa, descarga de carpetas enteras y música por álbum.
 
-¿Estás haciendo algo con él? La salida `--json` y `--json-lines` y los códigos de salida (mira [Para scripts y apps](#-para-scripts-y-apps)) están pensados para apps. Abre una issue o una pull request para que aparezca aquí.
+¿Estás haciendo algo con él? La salida JSON ([docs/SCHEMA.md](docs/SCHEMA.md)) y los códigos de salida (mira [Para scripts y apps](#-para-scripts-y-apps)) están pensados para apps. Abre una issue o una pull request para que aparezca aquí.
 
 ## 📄 Licencia
 

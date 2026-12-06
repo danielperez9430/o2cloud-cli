@@ -1707,7 +1707,10 @@ where
                 }
                 crate::events::emit(
                     "waiting",
-                    serde_json::json!({ "name": name, "reason": "validating", "code": "MED-1017" }),
+                    serde_json::json!({
+                        "name": name, "reason": "validating", "sapi_code": "MED-1017",
+                        "patience_s": null,
+                    }),
                 );
                 tokio::time::sleep(crate::testing::wait(every)).await;
             }
@@ -2670,7 +2673,16 @@ pub fn fix_jpeg(paths: &[PathBuf], apply: bool, json: bool) -> Result<(), O2Erro
         );
     }
     if json {
-        print_json(&serde_json::Value::Array(results));
+        let found = results.len();
+        for entry in results {
+            crate::output::item(&fix_item(entry));
+        }
+        crate::output::summary(serde_json::json!({
+            "checked": files.len(),
+            "found": found,
+            "fixed": names.renamed + renamed + fixed,
+            "failed": failed,
+        }));
     }
     if failed > 0 {
         return Err(O2Error::Invalid(format!(
@@ -2679,6 +2691,38 @@ pub fn fix_jpeg(paths: &[PathBuf], apply: bool, json: bool) -> Result<(), O2Erro
         )));
     }
     Ok(())
+}
+
+/// A `fix` entry (`path` local, `fixed`, `error` said) as an item of the
+/// output for programs: `local` absolute, `action` (`fixed`, `found`,
+/// `failed`), the error as an object.
+fn fix_item(mut e: serde_json::Value) -> serde_json::Value {
+    let Some(map) = e.as_object_mut() else {
+        return e;
+    };
+    if let Some(serde_json::Value::String(path)) = map.remove("path") {
+        let path = PathBuf::from(path);
+        let abs = std::path::absolute(&path).unwrap_or(path);
+        map.insert(
+            "local".into(),
+            super::plain_path(abs).display().to_string().into(),
+        );
+    }
+    let fixed = map.remove("fixed").is_some_and(|f| f == true);
+    let error = map.remove("error");
+    let action = match (&error, fixed) {
+        (Some(serde_json::Value::String(message)), _) => {
+            map.insert(
+                "error".into(),
+                O2Error::Invalid(message.clone()).item_json(),
+            );
+            "failed"
+        }
+        (_, true) => "fixed",
+        _ => "found",
+    };
+    map.insert("action".into(), action.into());
+    e
 }
 
 /// Replace `path` with its repaired contents: written to a temporary
@@ -3038,9 +3082,108 @@ pub async fn upload_file(
     Ok(())
 }
 
-/// A file's result: a `file` event with `--json-lines`, and kept for
-/// `--json`.
+/// A file's result, kept for the caller (which writes it as an item, see
+/// `upload_item`).
 pub(super) fn output_entry(entries: &mut Vec<serde_json::Value>, entry: serde_json::Value) {
-    crate::events::emit("file", entry.clone());
     entries.push(entry);
+}
+
+/// An upload's entry (as the upload code builds it: `id` or `parts`,
+/// `local` as given or, with `root`, relative to it, `cloud`, …) as an
+/// item of the output for programs (`docs/SCHEMA.md`): `ids` always, the
+/// actions of schema 2 with `reason`, `local` absolute, `rel`, `path` in
+/// the cloud (`cloud_dir` is the folder the files go into, or the one
+/// that stands for `root`), `existing` and the error as an object.
+pub(super) fn upload_item(
+    mut e: serde_json::Value,
+    root: Option<&Path>,
+    cloud_dir: Option<&str>,
+) -> serde_json::Value {
+    use serde_json::Value;
+    let Some(map) = e.as_object_mut() else {
+        return e;
+    };
+    let ids_of = |m: &mut serde_json::Map<String, Value>| -> Option<Value> {
+        let id = m.remove("id");
+        let parts = m.remove("parts");
+        match (parts, id) {
+            (Some(Value::Array(parts)), _) => Some(Value::Array(parts)),
+            (_, Some(id)) if id.is_u64() => Some(Value::Array(vec![id])),
+            _ => None,
+        }
+    };
+    let ids = ids_of(map);
+    if !map.contains_key("ids") {
+        map.insert(
+            "ids".into(),
+            ids.unwrap_or_else(|| Value::Array(Vec::new())),
+        );
+    }
+    map.remove("skipped");
+    map.remove("dry_run");
+    let empty = map.remove("empty").is_some_and(|v| v == true);
+    // Where it is here and in the cloud.
+    let given = map
+        .get("local")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let (local, rel) = match root {
+        Some(root) => (root.join(&given), Some(given.clone())),
+        None => (PathBuf::from(&given), None),
+    };
+    let local = std::path::absolute(&local).unwrap_or(local);
+    map.insert(
+        "local".into(),
+        super::plain_path(local).display().to_string().into(),
+    );
+    if let Some(rel) = &rel {
+        map.insert("rel".into(), rel.clone().into());
+    }
+    let name = map.get("name").and_then(Value::as_str).map(str::to_string);
+    if let (Some(dir), Some(name)) = (cloud_dir, &name) {
+        let mut folder = dir.to_string();
+        if let Some((sub, _)) = rel.as_deref().and_then(|r| r.rsplit_once('/')) {
+            folder = join_path(&folder, sub);
+        }
+        map.insert("path".into(), join_path(&folder, name).into());
+    }
+    // What was there already, on a conflict.
+    if let Some(Value::Object(mut there)) = map.remove("cloud") {
+        let ids = ids_of(&mut there).unwrap_or_else(|| Value::Array(Vec::new()));
+        there.insert("ids".into(), ids);
+        map.insert("existing".into(), Value::Object(there));
+    }
+    if let Some(old) = map.remove("replaces") {
+        map.insert("replaced".into(), old);
+    }
+    let action = map.get("action").and_then(Value::as_str).unwrap_or("");
+    let (action, reason) = match action {
+        "" if empty => ("skipped", Some("empty")),
+        "empty" => ("skipped", Some("empty")),
+        "skipped" | "unchanged" => ("skipped", Some("same")),
+        "older" => ("skipped", Some("older")),
+        "differs" => ("skipped", Some("differs")),
+        "upload" => ("uploaded", None),
+        "update" => ("updated", None),
+        "resume" => ("resumed", None),
+        other => (other, None),
+    };
+    let action = action.to_string();
+    if let Some(reason) = reason {
+        map.insert("reason".into(), reason.into());
+    }
+    if let Some(Value::String(message)) = map.get("error").cloned() {
+        let err = if action == "conflict" {
+            O2Error::Conflict(message)
+        } else {
+            O2Error::api(message)
+        };
+        map.insert("error".into(), err.item_json());
+    }
+    if !action.is_empty() {
+        map.insert("action".into(), action.into());
+    }
+    map.insert("kind".into(), "file".into());
+    e
 }

@@ -19,7 +19,6 @@ pub async fn upload_dir(
     parent_folder_id: Option<u64>,
     opts: &UploadOptions,
     extensions: &[String],
-    json: bool,
     mirror: Option<(usize, bool)>,
 ) -> Result<(), O2Error> {
     use futures_util::StreamExt;
@@ -352,13 +351,21 @@ pub async fn upload_dir(
     };
     let opts = &with_delete;
 
-    crate::events::emit(
-        "start",
-        serde_json::json!({
-            "command": "upload-dir", "files": file_count, "bytes": total_size,
-            "dry_run": opts.dry_run, "schema": crate::events::SCHEMA, "run": crate::log::run_id(),
-        }),
-    );
+    crate::output::set_dry_run(opts.dry_run);
+    crate::output::start(Some(file_count as u64), Some(total_size));
+    // The cloud folder that stands for `local_dir`, for the items' `path`.
+    let cloud_dir = {
+        let names: HashMap<u64, String> = existing_folders
+            .iter()
+            .map(|f| (f.id, f.name.clone()))
+            .collect();
+        let target = resolve_path(root_parent, &names, &existing_folders);
+        match &top_name {
+            Some(top) => join_path(&target, &crate::util::composed(top)),
+            None => target,
+        }
+    };
+    let cloud_dir = cloud_dir.as_str();
     crate::info!(
         "→ {} {} ({}) — {} files, {} dirs{}...",
         if opts.dry_run {
@@ -827,7 +834,10 @@ pub async fn upload_dir(
                     let replaced = matches!(done.2, Ok(FileOutcome::Updated(..)));
                     say_change(changes_by_default || replaced, &line);
                 }
-                crate::events::emit("file", done.1.clone());
+                crate::events::emit(
+                    "item",
+                    upload_item(done.1.clone(), Some(local_dir), Some(cloud_dir)),
+                );
                 let (_, result, outcome) = &done;
                 let moved = match outcome {
                     Ok(FileOutcome::Updated(..)) => true,
@@ -835,11 +845,9 @@ pub async fn upload_dir(
                     _ => false,
                 };
                 crate::ui::file_done(result["size"].as_u64().unwrap_or(0), moved);
-                // Kept only for --json: for 288k files they'd take
-                // hundreds of MB.
-                if !json {
-                    done.1 = serde_json::Value::Null;
-                }
+                // Written already: only its size is kept (for 288k files
+                // the entries would take hundreds of MB).
+                done.1 = serde_json::json!({ "size": done.1["size"] });
                 done
             })
             .buffer_unordered(opts.jobs.max(1))
@@ -860,9 +868,9 @@ pub async fn upload_dir(
     // Files there more than once under their name, all alike, left so.
     let mut duplicated = 0usize;
     let mut planned: HashMap<&'static str, usize> = HashMap::new();
-    let results: Vec<serde_json::Value> = results
-        .into_iter()
-        .map(|(_, result, uploaded)| {
+    let mut bytes = 0u64;
+    for (_, result, uploaded) in results {
+        {
             match &uploaded {
                 Ok(FileOutcome::Uploaded(up)) if up.empty => empty_images += 1,
                 Ok(FileOutcome::Uploaded(up)) => {
@@ -870,6 +878,7 @@ pub async fn upload_dir(
                         skipped += 1;
                     } else {
                         succeeded += 1;
+                        bytes += result["size"].as_u64().unwrap_or(0);
                     }
                     uploaded_ids.extend(up.sent.iter().cloned());
                     trashed_ids.extend(up.trashed.iter().copied());
@@ -877,6 +886,7 @@ pub async fn upload_dir(
                 }
                 Ok(FileOutcome::Updated(up, old)) => {
                     updated += 1;
+                    bytes += result["size"].as_u64().unwrap_or(0);
                     uploaded_ids.extend(up.sent.iter().cloned());
                     trashed_ids.extend(up.trashed.iter().chain(old).copied());
                 }
@@ -887,11 +897,8 @@ pub async fn upload_dir(
                 Err(O2Error::SessionExpired) => not_done += 1,
                 Err(_) => failed += 1,
             }
-            result
-        })
-        // Kept only for --json: on a large folder they take hundreds of MB.
-        .filter(|_| json)
-        .collect();
+        }
+    }
     let beyond_limits: Vec<serde_json::Value> = rejected
         .iter()
         .filter(|(_, is_dir, _)| !is_dir)
@@ -909,31 +916,31 @@ pub async fn upload_dir(
         })
         .collect();
     for entry in &beyond_limits {
-        crate::events::emit("file", entry.clone());
+        crate::events::emit(
+            "item",
+            upload_item(entry.clone(), Some(local_dir), Some(cloud_dir)),
+        );
     }
-    let mut results = results;
     if opts.dry_run {
         for d in &plan.deletions {
             say_change(
                 opts.update,
                 &format!("  − {}{}", d.path, if d.is_folder { "/" } else { "" }),
             );
-            let entry = deletion_entry(d, "delete", true);
-            crate::events::emit("file", entry.clone());
-            if json {
-                results.push(entry);
-            }
+            crate::events::emit("item", deletion_entry(d, "deleted"));
         }
         let n = |k| planned.get(k).copied().unwrap_or(0);
         let mut summary = serde_json::json!({
-            "dry_run": true, "upload": n("upload"), "update": n("update"),
-            "resume": n("resume"), "unchanged": n("unchanged"), "older": n("older"),
-            "differs": n("differs"), "conflicts": n("conflict"), "empty": empty_images,
+            "files": file_count, "uploaded": n("upload"), "updated": n("update"),
+            "resumed": n("resume"),
+            "skipped": n("unchanged") + n("older") + n("differs") + empty_images,
+            "conflict": n("conflict"), "failed": n("failed") + beyond_limits.len(),
+            "bytes": serde_json::Value::Null,
             "beyond_limits": beyond_limits.len(), "new_folders": new_folders,
         });
         if mirror.is_some() {
-            summary["delete"] = to_delete.into();
-            summary["delete_folders"] = folders_to_delete.into();
+            summary["deleted"] = to_delete.into();
+            summary["deleted_folders"] = folders_to_delete.into();
         }
         crate::events::emit("summary", summary);
         crate::info!(
@@ -963,10 +970,6 @@ pub async fn upload_dir(
                 folders_to_delete,
                 local_dir.display(),
             );
-        }
-        if json {
-            results.extend(beyond_limits);
-            print_json(&serde_json::Value::Array(results));
         }
         return Ok(());
     }
@@ -1096,7 +1099,7 @@ pub async fn upload_dir(
                                 Ok(()) => {
                                     deleted += d.files;
                                     deleted_folders += d.folders;
-                                    report_deletion(d, "deleted", None, json, &mut results);
+                                    report_deletion(d, "deleted", None);
                                 }
                                 Err(O2Error::SessionExpired) => {
                                     session_lost = true;
@@ -1110,7 +1113,7 @@ pub async fn upload_dir(
                                         e
                                     )
                                     });
-                                    report_deletion(d, "failed", Some(&e), json, &mut results);
+                                    report_deletion(d, "failed", Some(&e));
                                 }
                             }
                         }
@@ -1125,14 +1128,14 @@ pub async fn upload_dir(
                                 Ok(()) => {
                                     deleted += ids.len();
                                     for d in batch {
-                                        report_deletion(d, "deleted", None, json, &mut results);
+                                        report_deletion(d, "deleted", None);
                                     }
                                 }
                                 Err(O2Error::SessionExpired) => session_lost = true,
                                 Err(e) => {
                                     delete_failed += ids.len();
                                     for d in batch {
-                                        report_deletion(d, "failed", Some(&e), json, &mut results);
+                                        report_deletion(d, "failed", Some(&e));
                                     }
                                 }
                             }
@@ -1150,10 +1153,12 @@ pub async fn upload_dir(
         }
     }
     let mut summary = serde_json::json!({
-        "files": file_count, "uploaded": succeeded, "skipped": skipped,
-        "updated": updated, "older": older, "differs": differs, "conflicts": conflicts,
-        "empty": empty_images, "failed": failed + rejected.iter().filter(|r| !r.1).count(),
-        "not_done": not_done,
+        "files": file_count, "uploaded": succeeded, "updated": updated, "resumed": 0,
+        "skipped": skipped + older + differs + empty_images, "conflict": conflicts,
+        "failed": failed + rejected.iter().filter(|r| !r.1).count(),
+        "bytes": bytes, "not_done": not_done,
+        "beyond_limits": rejected.iter().filter(|r| !r.1).count(),
+        "new_folders": new_folders,
     });
     if mirror.is_some() {
         summary["deleted"] = deleted.into();
@@ -1279,11 +1284,6 @@ pub async fn upload_dir(
             not_done
         );
     }
-    if json {
-        results.extend(beyond_limits);
-        print_json(&serde_json::Value::Array(results));
-    }
-
     if not_done > 0 || session_lost {
         return Err(O2Error::SessionExpired);
     }
@@ -1453,46 +1453,29 @@ pub(super) async fn replan(
 }
 
 /// Say, and add to `--json`, what became of a `--delete`.
-pub(super) fn report_deletion(
-    d: &mirror::Deletion,
-    action: &str,
-    error: Option<&O2Error>,
-    json: bool,
-    results: &mut Vec<serde_json::Value>,
-) {
+pub(super) fn report_deletion(d: &mirror::Deletion, action: &str, error: Option<&O2Error>) {
     let shown = format!("{}{}", d.path, if d.is_folder { "/" } else { "" });
-    let mut entry = deletion_entry(d, action, false);
+    let mut entry = deletion_entry(d, action);
     match error {
         None => crate::info!("  🗑 {}", shown),
         Some(e) => {
             crate::warn!("  ⚠ Couldn't move {} to the trash: {}", shown, e);
-            entry["error"] = e.to_string().into();
+            entry["error"] = e.item_json();
         }
     }
-    crate::events::emit("file", entry.clone());
-    if json {
-        results.push(entry);
-    }
+    crate::events::emit("item", entry);
 }
 
 /// A `--delete` entry for `--json` and `--json-lines`.
-pub(super) fn deletion_entry(
-    d: &mirror::Deletion,
-    action: &str,
-    dry_run: bool,
-) -> serde_json::Value {
-    let mut entry = serde_json::json!({
+pub(super) fn deletion_entry(d: &mirror::Deletion, action: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": if d.is_folder { "folder" } else { "file" },
         "action": action,
-        "cloud": d.path,
-        "id": d.id,
-        "folder": d.is_folder,
+        "ids": [d.id],
+        "path": d.path,
         "files": d.files,
         "folders": d.folders,
-    });
-    if dry_run {
-        entry["dry_run"] = true.into();
-    }
-    entry
+    })
 }
 
 /// The line `upload-dir` prints for a file it changed in the cloud:
@@ -1585,7 +1568,7 @@ pub(super) fn describe(result: &mut serde_json::Value, outcome: &Result<FileOutc
             result["cloud"] = there;
         }
         Err(e) => {
-            result["error"] = crate::redact::text(&e.to_string()).into();
+            result["error"] = e.item_json();
             result["action"] = "failed".into();
         }
     }

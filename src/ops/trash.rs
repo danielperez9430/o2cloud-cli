@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{can_ask, format_date, format_date_iso, print_json, resolve_path};
+use super::{can_ask, format_date, format_date_iso, resolve_path};
 use crate::api::{O2Client, TrashItem, TrashKind, TrashListing, TRASH_CHUNK};
 use crate::config::AuthConfig;
 use crate::error::O2Error;
@@ -149,15 +149,13 @@ fn shown_name(item: &TrashItem) -> String {
 fn item_json(item: &TrashItem, expiry_minutes: Option<u64>) -> serde_json::Value {
     let expires = expires_ms(item, expiry_minutes);
     serde_json::json!({
-        "id": item.id,
         "kind": kind_name(item),
+        "ids": [item.id],
         "name": item.name,
-        "mediatype": item.mediatype,
+        "type": item.mediatype,
         "size": item.size,
         "deleted": format_date_iso(item.deleted_ms),
-        "deleted_ms": item.deleted_ms,
         "expires": format_date_iso(expires),
-        "expires_ms": expires,
         "origin": item.origin,
     })
 }
@@ -191,10 +189,10 @@ pub async fn list_trash(client: &O2Client, auth: &AuthConfig, json: bool) -> Res
     sort_items(&mut listing.items);
     let (folders, files) = count(&listing.items);
     if json {
-        let items: Vec<serde_json::Value> =
-            listing.items.iter().map(|i| item_json(i, expiry)).collect();
-        print_json(&serde_json::json!({
-            "items": items,
+        for i in &listing.items {
+            crate::output::item(&item_json(i, expiry));
+        }
+        crate::output::summary(serde_json::json!({
             "folders": folders,
             "files": files,
             "trash_size": trash_size,
@@ -267,13 +265,31 @@ struct Outcome {
 }
 
 fn entry(item: &TrashItem) -> serde_json::Value {
-    serde_json::json!({ "id": item.id, "kind": kind_name(item), "name": item.name })
+    serde_json::json!({ "kind": kind_name(item), "ids": [item.id], "name": item.name })
 }
 
 fn failed_entry(item: &TrashItem, why: &str) -> serde_json::Value {
     let mut e = entry(item);
-    e["error"] = crate::redact::text(why).into();
+    e["action"] = "failed".into();
+    e["error"] = O2Error::api(why).item_json();
     e
+}
+
+/// What an entry's error says.
+fn error_text(e: &serde_json::Value) -> &str {
+    e["error"]["message"].as_str().unwrap_or("")
+}
+
+/// The outcome's items, `done` with `action`, then those that failed.
+fn emit_outcome(outcome: &Outcome, action: &str) {
+    for e in &outcome.done {
+        let mut e = e.clone();
+        e["action"] = action.into();
+        crate::output::item(&e);
+    }
+    for e in &outcome.failed {
+        crate::output::item(e);
+    }
 }
 
 /// Whether `item` is still listed in `listing`.
@@ -315,10 +331,7 @@ fn outcome_error(outcome: &mut Outcome, what: &str) -> Option<O2Error> {
         if let Some(e) = outcome.first_error.take() {
             return Some(e);
         }
-        let first = outcome.failed[0]["error"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
+        let first = error_text(&outcome.failed[0]).to_string();
         return Some(O2Error::api(format!(
             "nothing could be {}: {}",
             what, first
@@ -499,12 +512,12 @@ pub async fn restore(
             }
             e["path"] = path_in(folder.parentid, &now).into();
             e["name"] = now.into();
-            e["folder_id"] = folder.parentid.into();
+            e["folderid"] = folder.parentid.into();
         } else if let Some(m) = back_file {
             match m.folderid {
                 Some(fid) if folder_name.contains_key(&fid) => {
                     let path = path_in(fid, &item.name);
-                    e["folder_id"] = fid.into();
+                    e["folderid"] = fid.into();
                     e["path"] = path.clone().into();
                     if let std::collections::hash_map::Entry::Vacant(slot) = siblings.entry(fid) {
                         slot.insert(client.get_folder_media(fid, auth).await.unwrap_or_default());
@@ -541,9 +554,9 @@ pub async fn restore(
                             item.name, fid
                         )),
                     }
-                    e["folder_id"] = fid.into();
+                    e["folderid"] = fid.into();
                 }
-                other => e["folder_id"] = other.into(),
+                other => e["folderid"] = other.into(),
             }
         }
         outcome.done.push(e);
@@ -554,23 +567,24 @@ pub async fn restore(
             .push("the trash couldn't be listed afterwards to check what came back".to_string());
     }
     if json {
-        print_json(&serde_json::json!({
-            "restored": outcome.done,
-            "failed": outcome.failed,
+        emit_outcome(&outcome, "restored");
+        crate::output::summary(serde_json::json!({
+            "restored": outcome.done.len(),
+            "failed": outcome.failed.len(),
             "verified": outcome.verified,
             "warnings": warnings,
         }));
     } else {
         for e in &outcome.done {
             let shown = e["path"].as_str().or(e["name"].as_str()).unwrap_or("");
-            println!("✓ Restored {} ({})", shown, e["id"]);
+            println!("✓ Restored {} ({})", shown, e["ids"][0]);
         }
         for e in &outcome.failed {
             crate::warn!(
                 "  ⚠ {} ({}): {}",
                 e["name"].as_str().unwrap_or(""),
-                e["id"],
-                e["error"].as_str().unwrap_or("")
+                e["ids"][0],
+                error_text(e)
             );
         }
         for w in &warnings {
@@ -669,14 +683,7 @@ pub async fn purge(
     let targets = parse_targets(args)?;
     let chosen = select(&targets, &client.trash_items(auth).await?)?;
     if !confirm(&format!("delete for good {}", describe(&chosen)), yes)? {
-        if json {
-            print_json(&serde_json::json!({
-                "deleted": [], "failed": [], "verified": false, "aborted": true,
-            }));
-        } else {
-            eprintln!("Aborted.");
-        }
-        return Ok(());
+        return Err(O2Error::Cancelled);
     }
     // The question may have waited a while: list again, and send only what
     // is still in the trash and not in use.
@@ -740,26 +747,26 @@ pub async fn purge(
         }
     }
     if json {
-        print_json(&serde_json::json!({
-            "deleted": outcome.done,
-            "failed": outcome.failed,
+        emit_outcome(&outcome, "purged");
+        crate::output::summary(serde_json::json!({
+            "purged": outcome.done.len(),
+            "failed": outcome.failed.len(),
             "verified": outcome.verified,
-            "aborted": false,
         }));
     } else {
         for e in &outcome.done {
             println!(
                 "✓ Deleted for good {} ({})",
                 e["name"].as_str().unwrap_or(""),
-                e["id"]
+                e["ids"][0]
             );
         }
         for e in &outcome.failed {
             crate::warn!(
                 "  ⚠ {} ({}): {}",
                 e["name"].as_str().unwrap_or(""),
-                e["id"],
-                e["error"].as_str().unwrap_or("")
+                e["ids"][0],
+                error_text(e)
             );
         }
         if !outcome.verified {
@@ -785,10 +792,9 @@ pub async fn empty(
     let (folders, files) = count(&listing.items);
     if listing.items.is_empty() && !listing.truncated {
         if json {
-            print_json(&serde_json::json!({
+            crate::output::summary(serde_json::json!({
                 "emptied": false, "folders": 0, "files": 0, "freed": 0,
-                "trash_size": before, "left": 0, "purged": 0, "not_deleted": [],
-                "verified": true, "aborted": false,
+                "trash_size": before, "left": 0, "purged": 0, "failed": 0, "verified": true,
             }));
         } else {
             println!("The trash is empty.");
@@ -808,16 +814,7 @@ pub async fn empty(
         ),
     };
     if !confirm(&what, yes)? {
-        if json {
-            print_json(&serde_json::json!({
-                "emptied": false, "folders": folders, "files": files, "freed": 0,
-                "trash_size": before, "left": listing.items.len(), "purged": 0,
-                "not_deleted": [], "verified": false, "aborted": true,
-            }));
-        } else {
-            eprintln!("Aborted.");
-        }
-        return Ok(());
+        return Err(O2Error::Cancelled);
     }
     crate::log::info(
         "trash",
@@ -883,7 +880,10 @@ pub async fn empty(
     let left = after.as_ref().ok().map(|l| l.items.len());
     let new_since = left.map(|n| n.saturating_sub(not_deleted.len()));
     if json {
-        print_json(&serde_json::json!({
+        for e in &not_deleted {
+            crate::output::item(e);
+        }
+        crate::output::summary(serde_json::json!({
             "emptied": true,
             // What the trash listed before: anything moved there meanwhile
             // went too.
@@ -895,9 +895,8 @@ pub async fn empty(
             // Of what was there, what O2 Cloud's empty left and was then
             // deleted one by one, and what is still there.
             "purged": purged,
-            "not_deleted": not_deleted,
+            "failed": not_deleted.len(),
             "verified": verified,
-            "aborted": false,
         }));
     } else {
         match freed {
@@ -914,8 +913,8 @@ pub async fn empty(
             crate::warn!(
                 "  ⚠ still in the trash: {} ({}): {}",
                 e["name"].as_str().unwrap_or(""),
-                e["id"],
-                e["error"].as_str().unwrap_or("")
+                e["ids"][0],
+                error_text(e)
             );
         }
         if let Some(n) = new_since.filter(|&n| n > 0) {

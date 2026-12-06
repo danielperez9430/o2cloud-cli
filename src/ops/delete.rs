@@ -15,14 +15,24 @@ pub async fn delete_target(
     recursive: bool,
     assume_yes: bool,
     folders: &[crate::api::FolderEntry],
-) -> Result<(), O2Error> {
+) -> Result<serde_json::Value, O2Error> {
     let Lookup { media, .. } =
         media_for_target(client, auth, target, folders, Needs::ItemAndFolderContents).await?;
     let folder_name: HashMap<u64, String> =
         folders.iter().map(|f| (f.id, f.name.clone())).collect();
 
+    // What was deleted, as an item of the output for programs.
+    let file_path = |m: &crate::api::MediaItem, name: &str| {
+        let folder = m
+            .folderid
+            .filter(|f| folder_name.contains_key(f))
+            .map(|f| resolve_path(f, &folder_name, folders))
+            .unwrap_or_else(|| "/".into());
+        super::join_path(&folder, name)
+    };
     match resolve_item(target, folders, &folder_name, &media)? {
         Item::Folder(id) => {
+            let path = resolve_path(id, &folder_name, folders);
             delete_folder_checked(
                 client,
                 auth,
@@ -33,15 +43,29 @@ pub async fn delete_target(
                 recursive,
                 assume_yes,
             )
-            .await
+            .await?;
+            Ok(serde_json::json!({
+                "kind": "folder", "action": "deleted", "ids": [id],
+                "name": folder_name.get(&id), "path": path,
+            }))
         }
-        Item::File(item) => delete_file(client, auth, item).await,
+        Item::File(item) => {
+            delete_file(client, auth, item).await?;
+            let name = item.name.as_deref().unwrap_or("?");
+            Ok(serde_json::json!({
+                "kind": "file", "action": "deleted", "ids": [item.id],
+                "name": name, "path": file_path(item, name), "folderid": item.folderid,
+            }))
+        }
         Item::Parts(name, parts) => {
             let ids: Vec<u64> = parts.iter().map(|p| p.id).collect();
             crate::info!("→ Deleting {} ({} parts)...", name, ids.len());
             delete_files_batched(client, auth, &ids).await?;
             crate::info!("✓ Deleted {} ({} parts)", name, ids.len());
-            Ok(())
+            Ok(serde_json::json!({
+                "kind": "file", "action": "deleted", "ids": ids,
+                "name": name, "path": file_path(parts[0], &name), "folderid": parts[0].folderid,
+            }))
         }
     }
 }

@@ -68,6 +68,12 @@ pub fn debug_report(
             .collect()
     };
 
+    if to_stdout && crate::output::machine() {
+        return Err(O2Error::Invalid(
+            "--stdout prints the report as text; without it, the JSON says where it was written"
+                .into(),
+        ));
+    }
     if to_stdout {
         println!("{}", summary);
         for (name, text) in &files {
@@ -102,6 +108,11 @@ pub fn debug_report(
         zip.write_all(text.as_bytes()).map_err(io)?;
     }
     zip.finish().map_err(zip_err)?;
+    crate::output::item(&serde_json::json!({
+        "action": "created",
+        "local": std::path::absolute(&path).unwrap_or(path.clone()).display().to_string(),
+        "size": std::fs::metadata(&path).map(|m| m.len()).ok(),
+    }));
     eprintln!("✓ Report written to {}", path.display());
     eprintln!(
         "  It has the version, your system, settings (no keys) and the logs of the last {} \

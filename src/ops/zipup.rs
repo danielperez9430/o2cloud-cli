@@ -402,8 +402,10 @@ impl PreparedZip {
     /// Say that the zip stays, and where, for the next run.
     pub fn say_kept(&self) {
         crate::events::emit(
-            "zip_kept",
-            serde_json::json!({ "path": self.zip.display().to_string(), "size": self.size }),
+            "phase",
+            serde_json::json!({
+                "phase": "zip_kept", "local": self.zip.display().to_string(), "size": self.size,
+            }),
         );
         crate::warn!(
             "  ⚠ The zip is kept at {} ({}): run the same `o2cloud upload-zip` again to \
@@ -488,8 +490,8 @@ async fn prepare_zip_in(store: &Path, local_dir: &Path) -> Result<PreparedZip, O
         entries.len()
     );
     crate::events::emit(
-        "zipping",
-        serde_json::json!({ "files": entries.len(), "bytes": bytes }),
+        "phase",
+        serde_json::json!({ "phase": "zipping", "files": entries.len(), "bytes": bytes }),
     );
     let partial = slot.join(format!("{}.partial", name));
     let size = {
@@ -519,8 +521,8 @@ async fn prepare_zip_in(store: &Path, local_dir: &Path) -> Result<PreparedZip, O
     std::fs::write(slot.join(KEPT_FILE), json).map_err(O2Error::Io)?;
     crate::info!("  Created {} ({})", zip.display(), format_size(size));
     crate::events::emit(
-        "zipped",
-        serde_json::json!({ "path": zip.display().to_string(), "size": size }),
+        "phase",
+        serde_json::json!({ "phase": "zipped", "local": zip.display().to_string(), "size": size }),
     );
     Ok(PreparedZip {
         slot,
@@ -548,9 +550,16 @@ pub async fn upload_prepared_zip(
         folder_id,
         opts,
         json,
-        "upload-zip",
     )
     .await;
+    // The zip, and whether it stays for the next run.
+    crate::output::summary(serde_json::json!({
+        "zip": {
+            "local": prepared.zip.display().to_string(),
+            "size": prepared.size,
+            "kept": result.is_err(),
+        }
+    }));
     match &result {
         Ok(()) => {
             let (slot, zip) = (prepared.slot.clone(), prepared.zip.clone());
