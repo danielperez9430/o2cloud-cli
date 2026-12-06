@@ -285,12 +285,17 @@ impl AuthLock {
                     return Some(AuthLock { path });
                 }
                 // Windows refuses to create a file still being deleted
-                // (the other run just let go) with "access denied":
-                // waited for like one that is there.
+                // (the other run just let go) with "access denied", for a
+                // few milliseconds: tried again for up to 2 s, so a real
+                // permission problem doesn't wait the whole `wait`.
                 Err(e)
-                    if e.kind() == std::io::ErrorKind::AlreadyExists
-                        || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                    if cfg!(windows)
+                        && e.kind() == std::io::ErrorKind::PermissionDenied
+                        && start.elapsed() < std::time::Duration::from_secs(2) =>
                 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let old = fs::metadata(&path)
                         .and_then(|m| m.modified())
                         .ok()
