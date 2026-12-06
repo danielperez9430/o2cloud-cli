@@ -110,6 +110,75 @@ async fn quota_json() {
 }
 
 #[tokio::test]
+async fn a_read_whose_connection_drops_is_tried_again() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    Mock::given(method("GET"))
+        .and(path("/sapi/media"))
+        .and(query_param("action", "get-storage-space"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"quota": 1000, "used": 400, "free": 600, "softdeleted": 50}
+        })))
+        .mount(&o2.server)
+        .await;
+    // Two dropped: answered on the third try.
+    let (proxy, _) = dropping_proxy(&o2, 2);
+    let out = o2
+        .cmd()
+        .env("O2CLOUD_TEST_SERVER", &proxy)
+        .env("O2CLOUD_TRACE", "1")
+        .args(["quota", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let errors = stderr(&out).matches("→ error after").count();
+    assert_eq!(errors, 2, "{}", stderr(&out));
+
+    // Dropped every time: the error, after three retries.
+    let (proxy, seen) = dropping_proxy(&o2, usize::MAX);
+    let out = o2
+        .cmd()
+        .env("O2CLOUD_TEST_SERVER", &proxy)
+        .env("O2CLOUD_TRACE", "1")
+        .args(["quota", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(stderr(&out).matches("→ error after").count(), 4);
+}
+
+#[tokio::test]
+async fn a_write_whose_connection_drops_is_not_sent_again() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([])).await;
+    // The folder list (a read) gets through; the folder's creation is
+    // dropped, and not sent again: it may have been made.
+    let (proxy, _) = dropping_requests(&o2, "action=save");
+    let out = o2
+        .cmd()
+        .env("O2CLOUD_TEST_SERVER", &proxy)
+        .args(["mkdir", "Nueva"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
+    let saves = o2
+        .requests()
+        .await
+        .iter()
+        .filter(|r| r.contains("action=save"))
+        .count();
+    assert_eq!(saves, 0);
+    assert_eq!(
+        stderr(&out).matches("error sending request").count(),
+        1,
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[tokio::test]
 async fn mkdir_creates_under_root() {
     let o2 = O2::start().await;
     account(&o2).await;

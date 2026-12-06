@@ -242,6 +242,9 @@ const BUSY_RETRIES: u32 = 3;
 /// about a minute and a half answered 500, or 200 with `FOL-1000`). With
 /// the backoff, about 30 s in all.
 const READ_RETRIES: u32 = 5;
+/// Retries for a request that only reads whose connection failed or
+/// dropped (a Wi-Fi change, a reset): fewer, as a timeout is slow.
+const DROPPED_RETRIES: u32 = 3;
 /// Longest `Retry-After` honoured, so a bad header can't stall the CLI.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
@@ -443,13 +446,29 @@ fn busy_wait(resp: &reqwest::Response, retry: u32) -> Duration {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|s| Duration::from_secs(s).min(MAX_RETRY_AFTER));
-    retry_after.unwrap_or_else(|| {
-        let jitter = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos() % 400)
-            .unwrap_or(0);
-        Duration::from_secs(1 << retry) + Duration::from_millis(100 + jitter as u64)
-    })
+    retry_after.unwrap_or_else(|| backoff(retry))
+}
+
+/// Wait before retry number `retry` (0-based): 1, 2, 4… s, plus a little
+/// jitter so parallel requests don't come back all at once.
+fn backoff(retry: u32) -> Duration {
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() % 400)
+        .unwrap_or(0);
+    Duration::from_secs(1 << retry) + Duration::from_millis(100 + jitter as u64)
+}
+
+/// Whether `e` means the request never got an answer through, quickly:
+/// the connection failed or dropped. Worth trying again for a request
+/// that only reads. Not a timeout (it already waited a minute), a refused
+/// redirect nor a malformed request.
+fn connection_dropped(e: &reqwest::Error) -> bool {
+    !e.is_builder()
+        && !e.is_redirect()
+        && !e.is_status()
+        && !e.is_timeout()
+        && (e.is_connect() || e.is_request())
 }
 
 /// The `upload/<kind>` route SAPI wants for a file's metadata changes:
@@ -475,10 +494,7 @@ fn media_kind(name: &str) -> &'static str {
 /// name and ID. Output that keeps this order (`find`, files with the same
 /// name in `ls`) is then the same either way.
 fn in_listing_order(mut media: Vec<MediaItem>) -> Vec<MediaItem> {
-    media.sort_by_cached_key(|m| {
-        let name = m.name.clone().unwrap_or_default();
-        (name.to_lowercase(), name, m.id)
-    });
+    crate::cache::sort(&mut media);
     media
 }
 
@@ -1038,11 +1054,27 @@ impl O2Client {
         let reads = built.as_ref().is_some_and(only_reads);
         let retries = if reads { READ_RETRIES } else { BUSY_RETRIES };
         let mut retry = 0;
+        let mut dropped = 0;
         loop {
             let Some(attempt) = builder.try_clone() else {
                 return Ok(builder.send_traced().await?);
             };
-            let resp = attempt.send_traced().await?;
+            let resp = match attempt.send_traced().await {
+                Ok(resp) => resp,
+                Err(e) if reads && dropped < DROPPED_RETRIES && connection_dropped(&e) => {
+                    let wait = backoff(dropped);
+                    dropped += 1;
+                    let fields = serde_json::json!({
+                        "error": "connection", "attempt": dropped,
+                        "wait_ms": wait.as_millis() as u64,
+                    });
+                    crate::events::emit("retry", fields.clone());
+                    crate::log::info("retry", &format!("no answer ({e}); trying again"), fields);
+                    tokio::time::sleep(crate::testing::wait(wait)).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             if !worth_retrying(resp.status(), creates, reads) || retry >= retries {
                 return Ok(resp);
             }
@@ -1496,7 +1528,7 @@ impl O2Client {
         }
         if let Some(cache) = crate::cache::load(account) {
             match self.update_cache(cache, auth).await {
-                Ok(media) => return Ok(in_listing_order(media)),
+                Ok(media) => return Ok(media),
                 Err(e) => {
                     if tracing() {
                         eprintln!("[trace] cache not updated ({e}); listing everything");
@@ -1512,16 +1544,12 @@ impl O2Client {
         // The cursor is taken before listing, so changes made meanwhile
         // are applied again next time rather than missed.
         let cursor = self.changes_since(FAR_FUTURE_MS, auth).await.ok();
-        let media = self.list_media(None, auth).await?;
+        let media = in_listing_order(self.list_media(None, auth).await?);
         if let Some(changes) = cursor {
-            let cached = media.iter().map(MediaItem::to_cached).collect();
-            crate::cache::save(&crate::cache::MediaCache::new(
-                account,
-                changes.requesttime,
-                cached,
-            ));
+            let mut cache = crate::cache::MediaCache::new(account, changes.requesttime);
+            crate::cache::save(&mut cache, &media);
         }
-        Ok(in_listing_order(media))
+        Ok(media)
     }
 
     /// The server's time now, as the change log counts it (Unix ms): where
@@ -1595,8 +1623,8 @@ impl O2Client {
         }
     }
 
-    /// Apply the change log since `cache.cursor` to the cache, save it and
-    /// return its files.
+    /// Apply the change log since `cache.cursor` to the cache, save it if
+    /// that changed anything, and return its files, in listing order.
     async fn update_cache(
         &self,
         mut cache: crate::cache::MediaCache,
@@ -1626,67 +1654,101 @@ impl O2Client {
         wanted.sort_unstable();
         wanted.dedup();
 
-        let mut fresh: std::collections::HashMap<u64, crate::cache::CachedItem> =
-            Default::default();
+        let mut fresh: std::collections::HashMap<u64, MediaItem> = Default::default();
         for batch in wanted.chunks(MEDIA_PAGE_SIZE) {
             // A file still being validated (MED-1017) is just still
             // pending: no waiting for it here.
             match self.media_by_ids(batch, auth, false).await {
                 Ok(items) => {
-                    for item in items {
-                        fresh.insert(item.id, item.to_cached());
+                    for mut item in items {
+                        // Download URLs expire: not kept.
+                        item.url = None;
+                        fresh.insert(item.id, item);
                     }
                 }
                 Err(e) if is_validating(&e) => {}
                 Err(e) => return Err(e),
             }
         }
+        // The list, only now that the change log was read.
+        let Some(mut media) = crate::cache::load_media(&cache) else {
+            return Err(O2Error::Api(
+                "the cached list doesn't match its state".into(),
+            ));
+        };
         // Drop deleted files and the old version of changed ones; those
         // the server didn't return stay out until it does.
         let wanted_set: std::collections::HashSet<u64> = wanted.iter().copied().collect();
-        cache
-            .media
-            .retain(|m| !deleted.contains(&m.id) && !wanted_set.contains(&m.id));
-        cache.pending = wanted
+        let mut removed: std::collections::HashMap<u64, MediaItem> = Default::default();
+        media.retain(|m| {
+            let drop = deleted.contains(&m.id) || wanted_set.contains(&m.id);
+            if drop {
+                removed.insert(m.id, m.clone());
+            }
+            !drop
+        });
+        let pending: Vec<(u64, u64)> = wanted
             .iter()
             .filter(|id| !fresh.contains_key(id))
             .map(|&id| (id, since.get(&id).copied().unwrap_or(now)))
             .collect();
+        // Whether the list changed: a file in it gone, or back different.
+        let mut list_changed = false;
         for id in &wanted {
             if let Some(item) = fresh.remove(id) {
-                cache.media.push(item);
+                list_changed |= removed.remove(id).as_ref() != Some(&item);
+                crate::cache::insert_sorted(&mut media, item);
             }
         }
+        list_changed |= !removed.is_empty();
         // What this CLI uploaded stays listed as sent until the server
         // returns it (or gives up on it, and everything is listed again).
-        let pending: std::collections::HashSet<u64> =
-            cache.pending.iter().map(|(id, _)| *id).collect();
-        cache.provisional.retain(|p| pending.contains(&p.id));
-        cache.cursor = changes.requesttime;
-        crate::cache::save(&cache);
+        let still: std::collections::HashSet<u64> = pending.iter().map(|(id, _)| *id).collect();
+        let provisional: Vec<crate::cache::CachedItem> = cache
+            .provisional
+            .iter()
+            .filter(|p| still.contains(&p.id))
+            .cloned()
+            .collect();
+        let state_changed = pending != cache.pending || provisional != cache.provisional;
+        cache.pending = pending;
+        cache.provisional = provisional;
+        // Nothing changed: nothing written, and the change log is read
+        // from the same point next time.
+        if list_changed || state_changed {
+            cache.cursor = changes.requesttime;
+        }
+        if list_changed {
+            crate::cache::save(&mut cache, &media);
+        } else if state_changed {
+            crate::cache::save_state(&cache);
+        }
         crate::log::info(
             "cache",
             "updated",
             serde_json::json!({
-                "files": cache.media.len(), "changed": wanted.len(),
+                "files": media.len(), "changed": wanted.len(),
                 "deleted": deleted.len(), "pending": cache.pending.len(),
+                "saved": list_changed || state_changed,
             }),
         );
         if tracing() {
             eprintln!(
-                "[trace] cache: {} files, {} changed, {} deleted, {} pending",
-                cache.media.len(),
+                "[trace] cache: {} files, {} changed, {} deleted, {} pending{}",
+                media.len(),
                 wanted.len(),
                 deleted.len(),
-                cache.pending.len()
+                cache.pending.len(),
+                if list_changed {
+                    ", list saved"
+                } else if state_changed {
+                    ", state saved"
+                } else {
+                    ""
+                }
             );
         }
-        Ok(cache
-            .media
-            .iter()
-            .chain(&cache.provisional)
-            .map(MediaItem::from_cached)
-            .collect())
+        Ok(crate::cache::with_provisional(&cache, media))
     }
 
     /// What changed in the account since `from` (Unix ms, server time):
@@ -3930,7 +3992,7 @@ fn gps_degrees(value: &str, reference: Option<&str>) -> Option<f64> {
     Some(if negative { -magnitude } else { magnitude })
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct MediaItem {
     #[serde(deserialize_with = "deserialize_id")]
     pub id: u64,
@@ -3972,6 +4034,7 @@ pub struct MediaItem {
 }
 
 impl MediaItem {
+    #[cfg(test)]
     fn to_cached(&self) -> crate::cache::CachedItem {
         crate::cache::CachedItem {
             id: self.id,

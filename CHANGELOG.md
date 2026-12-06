@@ -4,6 +4,20 @@ All notable changes to o2cloud-cli will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Faster and lighter on large accounts: the file list cache is now two
+  files, its state (`media-cache.json`) and the files (`media-list.json`,
+  one compact row each, kept in listing order). Checks for pending
+  uploads read only the state, a run that changed nothing writes
+  nothing, and the list is read as it is shown, without converting or
+  sorting it. On a mock account of 300,000 files, `ls` of one folder and
+  `find` take a third of the time and half the memory, and
+  `upload-dir --update` a third less of both. The old cache is ignored,
+  and the account listed once again.
+- Requests that only read are also tried again (up to 3 times) when the
+  connection fails or drops; a timeout isn't, nor a request that
+  changes something.
+
 ### Internal
 - Integration tests (`tests/`) run the binary against a mock O2 Cloud:
   listings, quota, folders, uploads (a 504 that was stored all the

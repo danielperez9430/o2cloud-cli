@@ -537,7 +537,7 @@ O2 Cloud funciona sobre **Synchronoss OneMediaHub**. `o2cloud` habla con la mism
 <details>
 <summary>Dónde guarda la sesión y la lista de archivos, y velocidad en cuentas grandes</summary>
 
-La sesión se guarda en `auth.json`, y una caché de la lista de archivos de la cuenta (nombres, tamaños, fechas y carpetas) en `media-cache.json`:
+La sesión se guarda en `auth.json`, y una caché de la lista de archivos de la cuenta (nombres, tamaños, fechas y carpetas) en `media-cache.json` (su estado) y `media-list.json` (los archivos):
 
 | Sistema | Sesión | Caché de la lista de archivos |
 |---|---|---|
@@ -547,7 +547,7 @@ La sesión se guarda en `auth.json`, y una caché de la lista de archivos de la 
 
 En macOS y Linux los dos archivos solo los puede leer tu usuario (`0600`). `o2cloud logout` los borra.
 
-**Velocidad en cuentas grandes:** listar todos los archivos cuesta una petición por cada 1.000 archivos, así que los comandos lo evitan cuando pueden. Un archivo o carpeta indicado por ID o ruta (`/docs/a.txt`) se busca por sí solo, y solo un nombre suelto (`a.txt`), `ls`, `upload-dir` y `rm` de una carpeta listan la cuenta entera. `ls --folder-only` lista solo la carpeta, sin los totales de sus subcarpetas; en la raíz deja fuera las fotos y vídeos que subió la app del móvil, que no tienen carpeta (`ls --no-folder` los lista). Esos comandos guardan la lista de archivos en la caché de arriba y, a partir de la primera vez, solo preguntan al servidor qué ha cambiado desde entonces (dos peticiones en total para un `ls`); la cuenta entera se vuelve a listar una vez por semana, o cuando la caché no se puede poner al día. Con `O2CLOUD_CACHE=0` se lista siempre todo y no se toca la caché. Las peticiones que solo leen (listados, el registro de cambios) se reintentan durante unos 30 s ante un error del servidor, porque O2 Cloud tiene cortes breves. Con `O2CLOUD_TRACE=1` ves cada petición que envía un comando (método, ruta, estado y tiempo; nunca las claves de sesión) y cuántas fueron.
+**Velocidad en cuentas grandes:** listar todos los archivos cuesta una petición por cada 1.000 archivos, así que los comandos lo evitan cuando pueden. Un archivo o carpeta indicado por ID o ruta (`/docs/a.txt`) se busca por sí solo, y solo un nombre suelto (`a.txt`), `ls`, `upload-dir` y `rm` de una carpeta listan la cuenta entera. `ls --folder-only` lista solo la carpeta, sin los totales de sus subcarpetas; en la raíz deja fuera las fotos y vídeos que subió la app del móvil, que no tienen carpeta (`ls --no-folder` los lista). Esos comandos guardan la lista de archivos en la caché de arriba y, a partir de la primera vez, solo preguntan al servidor qué ha cambiado desde entonces (dos peticiones en total para un `ls`), y solo escriben la caché cuando algo ha cambiado; la cuenta entera se vuelve a listar una vez por semana, o cuando la caché no se puede poner al día. Con `O2CLOUD_CACHE=0` se lista siempre todo y no se toca la caché. Las peticiones que solo leen (listados, el registro de cambios) se reintentan durante unos 30 s ante un error del servidor, porque O2 Cloud tiene cortes breves, y hasta 3 veces cuando la conexión falla o se corta (un cambio de Wi-Fi); una petición que cambia algo no se reenvía, porque puede haber llegado. Con `O2CLOUD_TRACE=1` ves cada petición que envía un comando (método, ruta, estado y tiempo; nunca las claves de sesión) y cuántas fueron.
 
 </details>
 

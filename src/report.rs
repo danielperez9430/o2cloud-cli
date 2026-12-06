@@ -187,7 +187,7 @@ fn summary() -> String {
                         "file cache",
                         format!(
                             "{} files, {} pending, listed {} h ago, updated {} min ago",
-                            cache.media.len(),
+                            cache.files,
                             cache.pending.len(),
                             crate::config::now_unix().saturating_sub(cache.listed_at) / 3600,
                             now_ms.saturating_sub(cache.cursor) / 60_000
