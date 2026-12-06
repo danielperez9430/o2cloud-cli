@@ -58,6 +58,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
         run: cargo test
+      # The binary itself, on its main thread (tests run on their own):
+      # a command that loads the session must not overflow the stack.
+      - name: Smoke test the binary
+        shell: pwsh
+        run: |
+          cargo build
+          ./target/debug/o2cloud.exe --version
+          ./target/debug/o2cloud.exe status
+          if ($LASTEXITCODE -eq -1073741571) { throw "stack overflow" }
+          exit 0
 
   build-macos:
     if: startsWith(github.ref, 'refs/tags/v')
