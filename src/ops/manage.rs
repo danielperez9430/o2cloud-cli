@@ -1,0 +1,496 @@
+use super::*;
+
+// ------------------------------------------------------------------
+// Copy / mkdir / quota
+// ------------------------------------------------------------------
+
+/// Copy a file into a folder on the server (nothing is downloaded),
+/// optionally under a new name.
+pub async fn copy_item(
+    client: &O2Client,
+    auth: &AuthConfig,
+    source: &str,
+    destination: &str,
+    new_name: Option<&str>,
+    json: bool,
+) -> Result<(), O2Error> {
+    let new_name = new_name.map(validate_name).transpose()?;
+
+    let folders = client.get_all_folders(auth).await?;
+    let Lookup { media, complete } =
+        media_for_target(client, auth, source, &folders, Needs::Item).await?;
+    let folder_name: HashMap<u64, String> =
+        folders.iter().map(|f| (f.id, f.name.clone())).collect();
+
+    let item = match resolve_item(source, &folders, &folder_name, &media)? {
+        Item::File(item) => item,
+        Item::Folder(_) => return Err(folder_unsupported("Copying")),
+        Item::Parts(base, parts) => {
+            let dest_id = resolve_target(Some(destination.to_string()), &folders, &folder_name)?;
+            let dest_path = resolve_path(dest_id, &folder_name, &folders);
+            let name = new_name.unwrap_or(&base);
+            if let Some(problem) = crate::api::file_name_problem(&part_name(name, 1)) {
+                return Err(O2Error::Invalid(format!(
+                    "its parts can't be named so ({}.001): {}",
+                    name, problem
+                )));
+            }
+            let there = files_in(client, auth, Some(dest_id), &media, complete).await?;
+            if name_taken(&there, name, &[]) {
+                return Err(O2Error::Conflict(format!(
+                    "{} already has a file named '{}' (or parts of one); use --name to \
+                     give the copy another name",
+                    dest_path, name
+                )));
+            }
+            let mut ids = Vec::new();
+            for (i, part) in parts.iter().enumerate() {
+                match client
+                    .copy_file(part.id, dest_id, Some(&part_name(name, i + 1)), auth)
+                    .await
+                {
+                    Ok(id) => ids.push(id),
+                    Err(e) => {
+                        // Half a copy is no copy.
+                        if !ids.is_empty() {
+                            let _ = delete_files_batched(client, auth, &ids).await;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let to = if dest_path == "/" {
+                format!("/{}", name)
+            } else {
+                format!("{}/{}", dest_path, name)
+            };
+            crate::info!("✓ Copied {} ({} parts) → {}", base, parts.len(), to);
+            if json {
+                print_json(&serde_json::json!({
+                    "parts": ids,
+                    "name": name,
+                    "folderid": dest_id,
+                    "path": to,
+                    "source_parts": parts.iter().map(|p| p.id).collect::<Vec<_>>(),
+                }));
+            }
+            return Ok(());
+        }
+    };
+    let dest_id = resolve_target(Some(destination.to_string()), &folders, &folder_name)?;
+    let dest_path = resolve_path(dest_id, &folder_name, &folders);
+    let from = file_path(item, &folders, &folder_name);
+    let name = new_name.or(item.name.as_deref()).unwrap_or("?");
+
+    if files_in(client, auth, Some(dest_id), &media, complete)
+        .await?
+        .iter()
+        .any(|m| m.name.as_deref() == Some(name))
+    {
+        return Err(O2Error::Conflict(format!(
+            "{} already has a file named '{}' (use --name to give the copy another name)",
+            dest_path, name
+        )));
+    }
+
+    let id = client.copy_file(item.id, dest_id, new_name, auth).await?;
+    let to = if dest_path == "/" {
+        format!("/{}", name)
+    } else {
+        format!("{}/{}", dest_path, name)
+    };
+    crate::info!("✓ Copied {} → {} (id:{})", from, to, id);
+    if json {
+        print_json(&serde_json::json!({
+            "id": id,
+            "name": name,
+            "folderid": dest_id,
+            "path": to,
+            "source": item.id,
+        }));
+    }
+    Ok(())
+}
+
+/// Create a folder. `path` is absolute (`/a/b`) or relative to the root
+/// (`a/b`). With `parents`, missing parent folders are created too and an
+/// existing folder isn't an error, as with `mkdir -p`.
+pub async fn make_folder(
+    client: &O2Client,
+    auth: &AuthConfig,
+    path: &str,
+    parents: bool,
+    json: bool,
+) -> Result<(), O2Error> {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return Err(O2Error::Invalid("the root folder already exists".into()));
+    }
+    for part in &parts {
+        if *part == "." || *part == ".." {
+            return Err(O2Error::Invalid(format!("invalid folder name '{}'", part)));
+        }
+    }
+
+    let folders = client.get_all_folders(auth).await?;
+    let mut current = folders
+        .iter()
+        .find(|f| f.name == "/")
+        .map(|f| f.id)
+        .ok_or_else(|| O2Error::NotFound("the root folder".into()))?;
+    let mut shown = String::new();
+
+    for (i, part) in parts.iter().enumerate() {
+        shown.push('/');
+        shown.push_str(part);
+        let last = i == parts.len() - 1;
+        // The server treats `Docs` and `docs` as different folders, but
+        // the same name with its accents encoded otherwise is the same to
+        // a person (#84): found as such, and a new one is made composed.
+        match find_folder_entry(&folders, part, current, false) {
+            Some(f) if last && !parents => {
+                return Err(O2Error::Conflict(format!(
+                    "{}/ already exists (id:{})",
+                    shown, f.id
+                )));
+            }
+            Some(f) => current = f.id,
+            None if !last && !parents => {
+                return Err(O2Error::NotFound(format!(
+                    "folder {}/ (use -p to create missing parents)",
+                    shown
+                )));
+            }
+            None => {
+                current = client
+                    .create_folder(&crate::util::composed(part), current, auth)
+                    .await?;
+                crate::info!("✓ Created folder {}/ (id:{})", shown, current);
+            }
+        }
+    }
+    let created = !folders.iter().any(|f| f.id == current);
+    if !created {
+        crate::info!("{}/ already exists (id:{})", shown, current);
+    }
+    if json {
+        print_json(&serde_json::json!({
+            "id": current,
+            "path": shown,
+            "created": created,
+        }));
+    }
+    Ok(())
+}
+
+/// Print the storage quota and usage.
+pub async fn show_quota(client: &O2Client, auth: &AuthConfig, json: bool) -> Result<(), O2Error> {
+    // The limits are extra: quota works without them.
+    let (space, limits) = tokio::join!(client.storage_space(auth), client.account_limits(auth));
+    let space = space?;
+    let limits = limits.unwrap_or_default();
+    if json {
+        let mut v = serde_json::json!(space);
+        v["limits"] = serde_json::json!(limits);
+        print_json(&v);
+        return Ok(());
+    }
+    if space.nolimit {
+        println!("Used:   {} (no storage limit)", format_size(space.used));
+    } else {
+        let pct = if space.quota > 0 {
+            space.used as f64 * 100.0 / space.quota as f64
+        } else {
+            0.0
+        };
+        println!(
+            "Used:   {} of {} ({:.1}%)",
+            format_size(space.used),
+            format_size(space.quota),
+            pct
+        );
+        println!("Free:   {}", format_size(space.free));
+    }
+    match limits.trash_expiry_minutes {
+        Some(minutes) => println!(
+            "Trash:  {} (deleted for good {} days after; `o2cloud trash` lists it)",
+            format_size(space.softdeleted),
+            minutes / (60 * 24)
+        ),
+        None => println!("Trash:  {}", format_size(space.softdeleted)),
+    }
+    Ok(())
+}
+
+/// Find exactly one file by path (`/docs/a.txt`) or by bare name
+/// (`a.txt`, searched across all folders). Errors if nothing matches, or
+/// if a bare name matches several files — deleting an arbitrary one of
+/// them would be a guess.
+pub(super) fn find_file<'a>(
+    target: &str,
+    folders: &[crate::api::FolderEntry],
+    folder_name: &HashMap<u64, String>,
+    media: &'a [crate::api::MediaItem],
+) -> Result<&'a crate::api::MediaItem, O2Error> {
+    let not_found = || {
+        O2Error::NotFound(format!(
+            "'{}'. Use a numeric ID, a folder path, or a file path.",
+            target
+        ))
+    };
+
+    let (folder, name) = match target.rsplit_once('/') {
+        Some((dir, name)) => {
+            let dir = if dir.is_empty() { "/" } else { dir };
+            let folder_id = resolve_target(Some(dir.to_string()), folders, folder_name)
+                .map_err(|_| not_found())?;
+            (Some(folder_id), name)
+        }
+        None => (None, target),
+    };
+    let in_place = |m: &&crate::api::MediaItem| folder.is_none() || m.folderid == folder;
+    let mut matches: Vec<&crate::api::MediaItem> = media
+        .iter()
+        .filter(in_place)
+        .filter(|m| m.name.as_deref() == Some(name))
+        .collect();
+    // Else the name with its accents encoded otherwise (a path pasted
+    // from macOS, #84); more than one is ambiguous, as below.
+    if matches.is_empty() {
+        let key = crate::util::match_key(name);
+        matches = media
+            .iter()
+            .filter(in_place)
+            .filter(|m| m.name.as_deref().map(crate::util::match_key) == Some(key.clone()))
+            .collect();
+    }
+
+    match matches.as_slice() {
+        [] => Err(not_found()),
+        [item] => Ok(item),
+        many => {
+            let listing: Vec<String> = many
+                .iter()
+                .map(|m| format!("  {:<12}  {}", m.id, file_path(m, folders, folder_name)))
+                .collect();
+            Err(O2Error::Ambiguous(format!(
+                "'{}' is ambiguous — {} files have that name:\n{}\nUse the ID or the full path.",
+                target,
+                many.len(),
+                listing.join("\n")
+            )))
+        }
+    }
+}
+
+/// The account's root folder (`/`). Deleting it would trash everything.
+pub(super) fn is_root_folder(folder_id: u64, folders: &[crate::api::FolderEntry]) -> bool {
+    folders.iter().any(|f| f.id == folder_id && f.name == "/")
+}
+
+/// Guard, confirm, then delete a folder.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn delete_folder_checked(
+    client: &O2Client,
+    auth: &AuthConfig,
+    folder_id: u64,
+    folders: &[crate::api::FolderEntry],
+    folder_name: &HashMap<u64, String>,
+    media: &[crate::api::MediaItem],
+    recursive: bool,
+    assume_yes: bool,
+) -> Result<(), O2Error> {
+    if is_root_folder(folder_id, folders) {
+        return Err(O2Error::Invalid(
+            "refusing to delete the root folder".into(),
+        ));
+    }
+    let path = resolve_path(folder_id, folder_name, folders);
+    if !confirm_recursive_delete(folder_id, &path, folders, media, recursive, assume_yes)? {
+        eprintln!("Aborted.");
+        return Ok(());
+    }
+    delete_folder(client, auth, folder_id, folders, media, recursive).await
+}
+
+/// Count all files and subfolders nested (at any depth) under `folder_id`.
+pub(super) fn count_recursive(
+    folder_id: u64,
+    folders: &[crate::api::FolderEntry],
+    media: &[crate::api::MediaItem],
+) -> (usize, usize) {
+    let mut files = media
+        .iter()
+        .filter(|m| m.folderid == Some(folder_id))
+        .count();
+    let mut dirs = 0usize;
+    for child in folders.iter().filter(|f| f.parentid == folder_id) {
+        dirs += 1;
+        let (child_files, child_dirs) = count_recursive(child.id, folders, media);
+        files += child_files;
+        dirs += child_dirs;
+    }
+    (files, dirs)
+}
+
+/// For a recursive delete with non-empty contents, ask the user to
+/// confirm before anything is destroyed. Returns `Ok(true)` if the
+/// delete should proceed. Non-recursive deletes and empty folders
+/// always proceed without prompting.
+pub(super) fn confirm_recursive_delete(
+    folder_id: u64,
+    path: &str,
+    folders: &[crate::api::FolderEntry],
+    media: &[crate::api::MediaItem],
+    recursive: bool,
+    assume_yes: bool,
+) -> Result<bool, O2Error> {
+    if !recursive || assume_yes {
+        return Ok(true);
+    }
+    let (files, dirs) = count_recursive(folder_id, folders, media);
+    if files == 0 && dirs == 0 {
+        return Ok(true);
+    }
+
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return Err(O2Error::Invalid(format!(
+            "refusing to delete {}/ ({} file(s), {} subfolder(s)) without a TTY; \
+                 re-run with --yes (-y) to confirm non-interactively",
+            path, files, dirs
+        )));
+    }
+
+    eprint!(
+        "⚠ This will move {}/ and its {} file(s) and {} subfolder(s) to the trash. Continue? [y/N] ",
+        path, files, dirs
+    );
+    let mut input = String::new();
+    std::io::stdin()
+        .read_line(&mut input)
+        .map_err(O2Error::Io)?;
+    Ok(input.trim().eq_ignore_ascii_case("y"))
+}
+
+pub(super) async fn delete_folder(
+    client: &O2Client,
+    auth: &AuthConfig,
+    folder_id: u64,
+    folders: &[crate::api::FolderEntry],
+    media: &[crate::api::MediaItem],
+    recursive: bool,
+) -> Result<(), O2Error> {
+    let name = folders
+        .iter()
+        .find(|f| f.id == folder_id)
+        .map(|f| f.name.as_str())
+        .unwrap_or("?");
+
+    // Count contents
+    let file_count = media
+        .iter()
+        .filter(|m| m.folderid == Some(folder_id))
+        .count();
+    let child_dirs: Vec<_> = folders.iter().filter(|f| f.parentid == folder_id).collect();
+
+    if !recursive && (!child_dirs.is_empty() || file_count > 0) {
+        return Err(O2Error::Invalid(format!(
+            "{}/ contains {} files and {} subfolders; use --recursive (-r) \
+                 to delete the folder and all its contents",
+            name,
+            file_count,
+            child_dirs.len()
+        )));
+    }
+
+    // Recursively delete child folders
+    for child in &child_dirs {
+        Box::pin(delete_folder(client, auth, child.id, folders, media, true)).await?;
+    }
+
+    let files: Vec<u64> = media
+        .iter()
+        .filter(|m| m.folderid == Some(folder_id))
+        .map(|m| m.id)
+        .collect();
+    delete_files_batched(client, auth, &files).await?;
+
+    // Delete the folder itself
+    client.delete_folder(folder_id, auth).await?;
+    crate::info!("✓ Deleted folder {}/ (id:{})", name, folder_id);
+    Ok(())
+}
+
+/// Whether `err` is a SAPI error with the given code (e.g. `MED-1025`),
+/// in a 200's error envelope or a 4xx's: the code means the same.
+pub(super) fn is_sapi_code(err: &O2Error, code: &str) -> bool {
+    err.sapi_code() == Some(code)
+}
+
+/// Soft-delete files in batches. The server caps the number of IDs per
+/// request but doesn't say what the cap is: a batch over it fails with
+/// MED-1025, so halve the batch and retry.
+pub(super) async fn delete_files_batched(
+    client: &O2Client,
+    auth: &AuthConfig,
+    ids: &[u64],
+) -> Result<(), O2Error> {
+    let mut batch = 1000;
+    let mut rest = ids;
+    while !rest.is_empty() {
+        let chunk = &rest[..batch.min(rest.len())];
+        match client.delete_files(chunk, auth).await {
+            Ok(()) => {}
+            Err(e) if is_sapi_code(&e, "MED-1025") && chunk.len() > 1 => {
+                batch = chunk.len() / 2;
+                continue;
+            }
+            Err(e) if is_sapi_code(&e, "MED-1022") => {
+                delete_files_skipping_trashed(client, auth, chunk).await?
+            }
+            Err(e) => return Err(e),
+        }
+        rest = &rest[chunk.len()..];
+    }
+    Ok(())
+}
+
+/// Delete a batch the server rejected with MED-1022 ("File already soft
+/// deleted"): one trashed file fails the whole request, so split the
+/// batch until the trashed files are isolated, and skip them.
+pub(super) async fn delete_files_skipping_trashed(
+    client: &O2Client,
+    auth: &AuthConfig,
+    ids: &[u64],
+) -> Result<(), O2Error> {
+    if ids.len() <= 1 {
+        return Ok(());
+    }
+    let (left, right) = ids.split_at(ids.len() / 2);
+    for half in [left, right] {
+        match client.delete_files(half, auth).await {
+            Ok(()) => {}
+            Err(e) if is_sapi_code(&e, "MED-1022") => {
+                Box::pin(delete_files_skipping_trashed(client, auth, half)).await?
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Soft-delete a file by media ID (move to trash).
+pub(super) async fn delete_file(
+    client: &O2Client,
+    auth: &AuthConfig,
+    item: &crate::api::MediaItem,
+) -> Result<(), O2Error> {
+    let media_id = item.id;
+    let name = item.name.as_deref().unwrap_or("?");
+
+    crate::info!("→ Deleting {} ({})...", name, media_id);
+    client.delete_files(&[media_id], auth).await?;
+    crate::info!("✓ Deleted {} ({})", name, media_id);
+    Ok(())
+}

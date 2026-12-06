@@ -26,6 +26,9 @@ All notable changes to o2cloud-cli will be documented in this file.
   as one that only reads, here and on a server error.
 
 ### Internal
+- `src/ops.rs` (10,000 lines) is split into a module per group of
+  commands (`src/ops/list.rs`, `upload.rs`, `upload_dir.rs`, …); the
+  code moved as it was.
 - API errors carry the HTTP status and SAPI code (e.g. `MED-1017`) the
   server answered, taken from the response, including a 4xx's error
   body: whether an error is the server's (`server_error`, exit 7) or a
