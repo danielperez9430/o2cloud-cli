@@ -51,7 +51,9 @@ async fn ls_folder_json() {
     assert_eq!(b["added"], "2023-11-14T22:15:00Z");
 
     // Every request carries the session's key, and only goes to the mock.
-    for r in o2.requests().await {
+    let requests = o2.requests().await;
+    assert!(!requests.is_empty());
+    for r in requests {
         assert!(r.contains("validationkey=KEY"), "{r}");
     }
 }
@@ -95,6 +97,7 @@ async fn quota_json() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "data": {"quota": 1000, "used": 400, "free": 600, "softdeleted": 50}
         })))
+        .expect(1)
         .mount(&o2.server)
         .await;
     let out = o2.cmd().args(["quota", "--json"]).output().unwrap();
@@ -139,6 +142,7 @@ async fn mkdir_over_the_folder_limit() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "error": {"code": "FOL-1035", "message": "Max number of folders reached"}
         })))
+        .expect(1)
         .mount(&o2.server)
         .await;
     let out = o2
@@ -203,6 +207,7 @@ async fn upload_answered_504_then_listed_is_found() {
         .and(query_param("action", "get"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"media": []}})))
         .up_to_n_times(1)
+        .expect(1)
         .mount(&o2.server)
         .await;
     o2.changes().await;
@@ -262,16 +267,20 @@ async fn rm_waits_while_validating() {
         .await;
     // The file was just uploaded: SAPI says MED-1017 twice, then deletes.
     Mock::given(method("POST"))
+        .and(path("/sapi/media/file"))
         .and(query_param("action", "delete"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "error": {"code": "MED-1017", "message": "Media not validated"}
         })))
         .up_to_n_times(2)
+        .expect(2)
         .mount(&o2.server)
         .await;
     Mock::given(method("POST"))
+        .and(path("/sapi/media/file"))
         .and(query_param("action", "delete"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"success": "ok"})))
+        .expect(1)
         .mount(&o2.server)
         .await;
     let out = o2
@@ -291,27 +300,32 @@ async fn rm_waits_while_validating() {
 
 #[test]
 fn test_variables_go_together() {
-    // A test server without a test folder would use the real session.
-    let mut cmd = assert_cmd::Command::cargo_bin("o2cloud").unwrap();
-    cmd.env_clear()
-        .env("O2CLOUD_TEST_SERVER", "http://127.0.0.1:9")
-        .args(["ls"]);
-    if let Some(p) = std::env::var_os("PATH") {
-        cmd.env("PATH", p);
+    let dir = tempfile::tempdir().unwrap();
+    // A test server without a test folder would use the real session; a
+    // test folder without a test server, the real service.
+    for (server, folder) in [(true, false), (false, true)] {
+        let mut cmd = bare_cmd();
+        if server {
+            cmd.env("O2CLOUD_TEST_SERVER", "http://127.0.0.1:9");
+        }
+        if folder {
+            cmd.env("O2CLOUD_TEST_DIR", dir.path());
+        }
+        let out = cmd.args(["ls"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(stderr(&out).contains("go together"));
     }
-    let out = cmd.output().unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert!(stderr(&out).contains("go together"));
 
     // Nor a server that isn't this machine.
-    let dir = tempfile::tempdir().unwrap();
-    let mut cmd = assert_cmd::Command::cargo_bin("o2cloud").unwrap();
-    cmd.env_clear()
-        .env("O2CLOUD_TEST_SERVER", "http://example.com:80")
+    let out = bare_cmd()
+        .env("O2CLOUD_TEST_SERVER", "http://example.com:8080")
         .env("O2CLOUD_TEST_DIR", dir.path())
-        .args(["ls"]);
-    let out = cmd.output().unwrap();
+        .args(["ls"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(2));
+    // Nothing was written in the folder: it stopped before anything.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 /// The token the mobile-app login keeps: it carries a refresh token, so
@@ -364,6 +378,7 @@ async fn app_session_renews_itself() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "data": {"folders": [{"id": ROOT, "name": "/", "parentid": 0}]}
         })))
+        .expect(1..)
         .mount(&o2.server)
         .await;
     o2.media(json!([])).await;
@@ -449,16 +464,59 @@ async fn login_with_rejected_cookies() {
 }
 
 #[tokio::test]
-async fn web_login_never_opens_a_window_in_a_test() {
+async fn app_login_never_opens_a_window_in_a_test() {
+    // The mobile-app login opens Telefónica's page in a window first
+    // thing: a test run must stop there, at the guard.
     let o2 = O2::start_with(None).await;
     let out = o2
         .cmd()
         .env("O2CLOUD_LOGIN_WINDOW", "1")
-        .args(["login"])
+        .args([
+            "login",
+            "--oauth-client-id",
+            "test-id",
+            "--oauth-client-secret",
+            "test-secret",
+        ])
         .output()
         .unwrap();
     assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("no login window in a test run"), "{err}");
     assert!(o2.saved_session().is_none());
+    assert!(o2.requests().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_redirect_elsewhere_is_refused() {
+    // A link on the mock that redirects to the real download host.
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(
+        json!([{"id": "10", "name": "a.txt", "folder": FOTOS, "size": 3, "date": 1u64,
+                     "url": format!("{}/dl/a.txt", o2.server.uri())}]),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/a.txt"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "https://dl.o2online.es/secret/a.txt"),
+        )
+        .expect(1..)
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args(["download", "/Fotos/a.txt", "-o", "a.txt"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    // reqwest says no more than this of the policy's refusal.
+    assert!(err.contains("error following redirect"), "{err}");
+    let got = std::fs::read(o2.local().join("a.txt")).unwrap_or_default();
+    assert!(got.is_empty());
 }
 
 #[tokio::test]

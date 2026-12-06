@@ -2319,7 +2319,7 @@ where
     let start = tokio::time::Instant::now();
     let mut every = std::time::Duration::from_secs(10);
     loop {
-        let left = patience.saturating_sub(start.elapsed());
+        let left = crate::testing::wait(patience).saturating_sub(start.elapsed());
         if left.is_zero() {
             return Ok(None);
         }
@@ -2483,7 +2483,10 @@ where
     let mut said = false;
     loop {
         match call().await {
-            Err(e) if crate::api::is_validating(&e) && start.elapsed() < patience => {
+            Err(e)
+                if crate::api::is_validating(&e)
+                    && start.elapsed() < crate::testing::wait(patience) =>
+            {
                 if !said {
                     crate::info!(
                         "  … O2 Cloud is still checking the copy of {} uploaded moments ago; \
@@ -6669,7 +6672,7 @@ async fn listed_media(
             // Leave it to the usual lookup to say it wasn't found.
             Err(_) => return Ok(media),
         }
-        if start.elapsed() >= NEW_UPLOAD_WAIT {
+        if start.elapsed() >= crate::testing::wait(NEW_UPLOAD_WAIT) {
             return Ok(media);
         }
         if delay == NEW_UPLOAD_FIRST_POLL {

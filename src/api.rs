@@ -834,7 +834,7 @@ impl O2Client {
                     .redirect(reqwest::redirect::Policy::custom(|attempt| {
                         if !crate::testing::allowed(attempt.url()) {
                             attempt.error("a test run only talks to the mock server")
-                        } else if attempt.previous().len() > 10 {
+                        } else if attempt.previous().len() >= 10 {
                             attempt.error("too many redirects")
                         } else {
                             attempt.follow()
@@ -1581,7 +1581,7 @@ impl O2Client {
         loop {
             let media = self.get_all_media(auth).await?;
             let pending = crate::cache::pending_count(&auth.msisdn);
-            if pending == 0 || start.elapsed() >= max_wait {
+            if pending == 0 || start.elapsed() >= crate::testing::wait(max_wait) {
                 return Ok((media, pending));
             }
             if !said {
