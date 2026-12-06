@@ -1,5 +1,20 @@
 use thiserror::Error;
 
+/// An error O2 Cloud answered: its HTTP status and SAPI code (e.g.
+/// `MED-1017`) when known, and the message as shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiError {
+    pub status: Option<u16>,
+    pub code: Option<String>,
+    pub message: String,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum O2Error {
     /// Without its URL (see the `From` below).
@@ -26,7 +41,7 @@ pub enum O2Error {
     /// A SAPI call for an authenticated (non-login) endpoint returned a
     /// non-2xx status or an error payload — e.g. "create folder failed".
     #[error("API error: {0}")]
-    Api(String),
+    Api(ApiError),
 
     /// The requested folder, file, or media item does not exist.
     #[error("Not found: {0}")]
@@ -83,6 +98,69 @@ impl From<reqwest::Error> for O2Error {
 }
 
 impl O2Error {
+    /// An API error with only a message.
+    pub fn api(message: impl Into<String>) -> Self {
+        O2Error::Api(ApiError {
+            status: None,
+            code: None,
+            message: message.into(),
+        })
+    }
+
+    /// An API error the server answered with `status`.
+    pub fn api_status(status: reqwest::StatusCode, message: impl Into<String>) -> Self {
+        O2Error::Api(ApiError {
+            status: Some(status.as_u16()),
+            code: None,
+            message: message.into(),
+        })
+    }
+
+    /// An API error the server answered with a SAPI error envelope.
+    pub fn api_sapi(err: &crate::api::SapiError, message: impl Into<String>) -> Self {
+        O2Error::Api(ApiError {
+            status: None,
+            code: err.code.clone(),
+            message: message.into(),
+        })
+    }
+
+    /// An API error with a SAPI code, for tests.
+    #[cfg(test)]
+    pub fn api_coded(code: &str, message: impl Into<String>) -> Self {
+        O2Error::Api(ApiError {
+            status: None,
+            code: Some(code.into()),
+            message: message.into(),
+        })
+    }
+
+    /// The SAPI code of an API error (e.g. `MED-1017`), if it had one.
+    pub fn sapi_code(&self) -> Option<&str> {
+        match self {
+            O2Error::Api(e) => e.code.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The same error (its kind, status and code) with a message made from
+    /// what it says now: `f` gets the error as shown.
+    pub fn map_message(self, f: impl FnOnce(&str) -> String) -> Self {
+        let message = f(&self.to_string());
+        self.with_message(message)
+    }
+
+    /// The same error with another message: what it was and where.
+    pub fn with_message(self, message: impl Into<String>) -> Self {
+        match self {
+            O2Error::Api(e) => O2Error::Api(ApiError {
+                message: message.into(),
+                ..e
+            }),
+            _ => O2Error::api(message),
+        }
+    }
+
     /// A stable name for the kind of error, for `--json` and scripts.
     pub fn code(&self) -> &'static str {
         match self {
@@ -131,10 +209,10 @@ impl O2Error {
 
     /// An API error the server caused (5xx, 429, or an outage answer).
     fn server_side(&self) -> bool {
-        let O2Error::Api(msg) = self else {
+        let O2Error::Api(e) = self else {
             return false;
         };
-        msg.contains("(status 5") || msg.contains("(status 429") || msg.contains("FOL-1000")
+        e.status.is_some_and(|s| s >= 500 || s == 429) || e.code.as_deref() == Some("FOL-1000")
     }
 
     /// The error as JSON, for `--json`.
@@ -167,15 +245,39 @@ mod tests {
         assert!(O2Error::NotLoggedIn
             .to_string()
             .starts_with("Not logged in"));
-        let e = O2Error::Api("Upload failed (status 502 Bad Gateway): x".into());
+        // By the status and SAPI code it carries, whatever its message says.
+        let e = O2Error::api_status(reqwest::StatusCode::BAD_GATEWAY, "Upload failed: x");
         assert_eq!(
             (e.code(), e.exit_code(), e.retryable()),
             ("server_error", 7, true)
         );
-        let e = O2Error::Api("Rename failed: MED-1005".into());
+        let e = O2Error::api_status(reqwest::StatusCode::TOO_MANY_REQUESTS, "x");
+        assert_eq!(e.code(), "server_error");
+        let outage = O2Error::Api(ApiError {
+            status: Some(200),
+            code: Some("FOL-1000".into()),
+            message: "Get folders failed".into(),
+        });
+        assert_eq!(
+            (outage.code(), outage.sapi_code()),
+            ("server_error", Some("FOL-1000"))
+        );
+        let e = O2Error::api("Rename failed (status 500): MED-1005 (FOL-1000)");
         assert_eq!(
             (e.code(), e.exit_code(), e.retryable()),
             ("api_error", 1, false)
+        );
+        let e = O2Error::api_status(reqwest::StatusCode::NOT_FOUND, "x");
+        assert_eq!(e.code(), "api_error");
+        // Another message, the same kind.
+        let moved = outage.with_message("Get folders failed — while listing /x");
+        assert_eq!(
+            (moved.code(), moved.sapi_code()),
+            ("server_error", Some("FOL-1000"))
+        );
+        assert_eq!(
+            moved.to_string(),
+            "API error: Get folders failed — while listing /x"
         );
         assert_eq!(O2Error::Conflict("x".into()).exit_code(), 5);
         assert_eq!(O2Error::Partial("x".into()).exit_code(), 6);
@@ -210,7 +312,10 @@ mod tests {
                    CANARY-DEV-0005 CANARY-OID-0006 CANARY-OSEC-0007";
         for e in [
             O2Error::Auth(format!("login failed: {all}")),
-            O2Error::Api(format!("Upload failed (status 500): {all}")),
+            O2Error::api_status(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Upload failed (status 500): {all}"),
+            ),
             O2Error::Parse(format!("bad body {all}")),
             O2Error::Invalid(format!("x {all}")),
         ] {

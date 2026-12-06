@@ -65,8 +65,8 @@ fn parse_targets(args: &[String]) -> Result<Vec<(Want, u64)>, O2Error> {
 /// shouldn't leave half a job done, least of all a deletion).
 fn select(targets: &[(Want, u64)], listing: &TrashListing) -> Result<Vec<TrashItem>, O2Error> {
     if listing.truncated {
-        return Err(O2Error::Api(
-            "the trash couldn't be listed to its end, so nothing was done; try again".into(),
+        return Err(O2Error::api(
+            "the trash couldn't be listed to its end, so nothing was done; try again",
         ));
     }
     let mut chosen: Vec<TrashItem> = Vec::new();
@@ -319,7 +319,7 @@ fn outcome_error(outcome: &mut Outcome, what: &str) -> Option<O2Error> {
             .as_str()
             .unwrap_or("")
             .to_string();
-        return Some(O2Error::Api(format!(
+        return Some(O2Error::api(format!(
             "nothing could be {}: {}",
             what, first
         )));
@@ -386,7 +386,7 @@ pub async fn restore(
                     }
                 }
                 Err(O2Error::SessionExpired) => return Err(O2Error::SessionExpired),
-                Err(e) if round == 0 && e.to_string().contains("FOL-1004") => retry.push((item, e)),
+                Err(e) if round == 0 && e.sapi_code() == Some("FOL-1004") => retry.push((item, e)),
                 Err(e) => note(&mut outcome, (true, item.id), e),
             }
         }

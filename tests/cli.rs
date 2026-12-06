@@ -199,6 +199,43 @@ async fn offline_is_said_after_one_retry() {
 }
 
 #[tokio::test]
+async fn errors_are_told_by_their_status_and_code() {
+    let quota = |o2: &O2| o2.cmd().args(["quota", "--json"]).output().unwrap();
+    // A server error, still there after the retries: worth trying again.
+    let o2 = O2::start().await;
+    account(&o2).await;
+    Mock::given(method("GET"))
+        .and(path("/sapi/media"))
+        .and(query_param("action", "get-storage-space"))
+        .respond_with(ResponseTemplate::new(502).set_body_string("bad gateway"))
+        .mount(&o2.server)
+        .await;
+    let out = quota(&o2);
+    assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
+    let v = json_out(&out);
+    assert_eq!(v["error"]["code"], "server_error");
+    assert_eq!(v["error"]["retryable"], true);
+
+    // Refused, with SAPI's error envelope: not the server's fault, even
+    // if its message mentions a status 5xx.
+    let o2 = O2::start().await;
+    account(&o2).await;
+    Mock::given(method("GET"))
+        .and(path("/sapi/media"))
+        .and(query_param("action", "get-storage-space"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"code": "COM-1001", "message": "bad request (status 500)"}
+        })))
+        .mount(&o2.server)
+        .await;
+    let out = quota(&o2);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let v = json_out(&out);
+    assert_eq!(v["error"]["code"], "api_error");
+    assert_eq!(v["error"]["retryable"], false);
+}
+
+#[tokio::test]
 async fn mkdir_creates_under_root() {
     let o2 = O2::start().await;
     account(&o2).await;

@@ -933,7 +933,7 @@ pub(super) async fn fetch_pieces(
     }
     if let Some(size) = size {
         if size != start {
-            return Err(O2Error::Api(format!("got {} of {} bytes", start, size)));
+            return Err(O2Error::api(format!("got {} of {} bytes", start, size)));
         }
     }
     Ok(start)

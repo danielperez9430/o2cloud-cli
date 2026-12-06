@@ -2148,7 +2148,7 @@ async fn upload_local_file(
                     crate::warn!("  ⚠ {}", where_it_got);
                     return Err(e);
                 }
-                return Err(O2Error::Api(format!("{} — {}", e, where_it_got)));
+                return Err(e.map_message(|e| format!("{} — {}", e, where_it_got)));
             }
             Err(e) => return Err(explain_rejection(e, path)),
         }
@@ -2684,20 +2684,22 @@ async fn replace_stepping_aside(
             restore(aside.len()).await;
         }
         let ids: Vec<String> = up.ids.iter().map(u64::to_string).collect();
-        return Err(O2Error::Api(format!(
-            "the old version of {} couldn't be moved to the trash ({}); {}",
-            name,
-            e,
-            if undone {
-                "the new one was taken back, so nothing changed".to_string()
-            } else {
-                format!(
-                    "the new one is up too (ids: {}), and the old one is named {}",
-                    ids.join(", "),
-                    aside[0].2
-                )
-            }
-        )));
+        return Err(e.map_message(|e| {
+            format!(
+                "the old version of {} couldn't be moved to the trash ({}); {}",
+                name,
+                e,
+                if undone {
+                    "the new one was taken back, so nothing changed".to_string()
+                } else {
+                    format!(
+                        "the new one is up too (ids: {}), and the old one is named {}",
+                        ids.join(", "),
+                        aside[0].2
+                    )
+                }
+            )
+        }));
     }
     Ok(up)
 }
@@ -2723,14 +2725,16 @@ async fn rename_new(
         Err(O2Error::SessionExpired) => Err(O2Error::SessionExpired),
         Err(e) => {
             let ids: Vec<String> = up.ids.iter().map(u64::to_string).collect();
-            Err(O2Error::Api(format!(
-                "the new version of {} is up (ids: {}) and the old one is in the trash, \
+            Err(e.map_message(|e| {
+                format!(
+                    "the new version of {} is up (ids: {}) and the old one is in the trash, \
                  but it couldn't be renamed to {}: {}",
-                name,
-                ids.join(", "),
-                want,
-                e
-            )))
+                    name,
+                    ids.join(", "),
+                    want,
+                    e
+                )
+            }))
         }
     }
 }
@@ -2790,16 +2794,18 @@ async fn replace_then_rename(
             let undone = when_validated(name, || client.delete_files(&up.ids, auth))
                 .await
                 .is_ok();
-            return Err(O2Error::Api(format!(
-                "the old version of {} couldn't be moved to the trash ({}); {}",
-                name,
-                e,
-                if undone {
-                    "the new one was taken back, so nothing changed".to_string()
-                } else {
-                    format!("the new one is up too (ids: {})", ids.join(", "))
-                }
-            )));
+            return Err(e.map_message(|e| {
+                format!(
+                    "the old version of {} couldn't be moved to the trash ({}); {}",
+                    name,
+                    e,
+                    if undone {
+                        "the new one was taken back, so nothing changed".to_string()
+                    } else {
+                        format!("the new one is up too (ids: {})", ids.join(", "))
+                    }
+                )
+            }));
         }
     }
     for (k, id) in up.ids.iter().enumerate() {
@@ -2965,42 +2971,44 @@ fn folder_limit_problem(live: usize, trashed: usize, new: usize) -> Option<Strin
 /// `err` with the reason, if O2 Cloud rejected the JPEG at `path`
 /// (`MED-1000`) because of a colour profile it can't read.
 fn explain_rejection(err: O2Error, path: &Path) -> O2Error {
+    let code = err.sapi_code().map(str::to_string);
+    let O2Error::Api(api) = &err else {
+        return err;
+    };
+    // What the server said, without what was added to it.
+    let said = api
+        .message
+        .split(" — ")
+        .next()
+        .unwrap_or(&api.message)
+        .to_string();
     // An image that isn't what its extension says.
-    if let O2Error::Api(msg) = &err {
-        if msg.contains("MED-1050") || msg.contains("MED-1000") {
-            if let Ok(Some(m)) = crate::filetype::mismatch(path) {
-                return O2Error::Api(format!(
-                    "{} — it's {} named .{}: `o2cloud fix <file> --apply` renames it to .{}",
-                    msg.split(" — ").next().unwrap_or(msg),
-                    m.is.described(),
-                    path.extension()
-                        .map(|e| e.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    m.is.extension()
-                ));
-            }
+    if matches!(code.as_deref(), Some("MED-1050" | "MED-1000")) {
+        if let Ok(Some(m)) = crate::filetype::mismatch(path) {
+            return err.with_message(format!(
+                "{} — it's {} named .{}: `o2cloud fix <file> --apply` renames it to .{}",
+                said,
+                m.is.described(),
+                path.extension()
+                    .map(|e| e.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                m.is.extension()
+            ));
         }
     }
     let is_jpeg = path.extension().is_some_and(|e| {
         let e = e.to_string_lossy().to_lowercase();
         e == "jpg" || e == "jpeg"
     });
-    match err {
-        O2Error::Api(msg) if is_jpeg && msg.contains("MED-1000") => {
-            match crate::jpeg::read_header(path)
-                .ok()
-                .and_then(|b| crate::jpeg::profile_problem(&b))
-            {
-                Some(problem) => O2Error::Api(format!(
-                    "{} — {}",
-                    msg.split(" — ").next().unwrap_or(&msg),
-                    crate::jpeg::describe(&problem)
-                )),
-                None => O2Error::Api(msg),
-            }
+    if is_jpeg && code.as_deref() == Some("MED-1000") {
+        if let Some(problem) = crate::jpeg::read_header(path)
+            .ok()
+            .and_then(|b| crate::jpeg::profile_problem(&b))
+        {
+            return err.with_message(format!("{} — {}", said, crate::jpeg::describe(&problem)));
         }
-        other => other,
     }
+    err
 }
 
 /// What `fix` found about names O2 Cloud changes (see `fix_names`).
@@ -4928,10 +4936,12 @@ pub async fn upload_dir(
                                 }
                                 Err(e) => {
                                     delete_failed += 1;
-                                    let e = O2Error::Api(format!(
+                                    let e = e.map_message(|e| {
+                                        format!(
                                         "{} (some of what it holds may be in the trash already)",
                                         e
-                                    ));
+                                    )
+                                    });
                                     report_deletion(d, "failed", Some(&e), json, &mut results);
                                 }
                             }
@@ -7633,7 +7643,7 @@ async fn delete_folder(
 
 /// Whether `err` is a SAPI error with the given code (e.g. `MED-1025`).
 fn is_sapi_code(err: &O2Error, code: &str) -> bool {
-    matches!(err, O2Error::Api(msg) if msg.contains(&format!("({})", code)))
+    err.sapi_code() == Some(code)
 }
 
 /// Soft-delete files in batches. The server caps the number of IDs per
@@ -7747,8 +7757,9 @@ mod tests {
     async fn test_waits_while_o2_validates() {
         use std::time::Duration;
         let validating = || {
-            O2Error::Api(
-                "Delete failed: Operation forbidden on a media not yet validated (MED-1017)".into(),
+            O2Error::api_coded(
+                "MED-1017",
+                "Delete failed: Operation forbidden on a media not yet validated (MED-1017)",
             )
         };
         // O2 still checking the file for a while: waited for, then done.
@@ -7777,7 +7788,7 @@ mod tests {
             Duration::from_millis(5),
             || {
                 tries += 1;
-                async { Err(O2Error::Api("Delete failed: no such file".into())) }
+                async { Err(O2Error::api("Delete failed: no such file")) }
             },
         )
         .await;
@@ -7996,7 +8007,7 @@ mod tests {
         assert_eq!(start.elapsed().as_secs(), 70);
         // Never: None once the patience is over, errors tried again.
         let start = tokio::time::Instant::now();
-        let found = poll_landed(patience, || async { Err(O2Error::Api("busy".into())) })
+        let found = poll_landed(patience, || async { Err(O2Error::api("busy")) })
             .await
             .unwrap();
         assert_eq!(found, None);
@@ -9159,7 +9170,7 @@ mod tests {
             line(Ok(FileOutcome::Conflict(vec![1], false, 3, None))),
             None
         );
-        assert_eq!(line(Err(O2Error::Api("x".into()))), None);
+        assert_eq!(line(Err(O2Error::api("x"))), None);
     }
 
     #[test]
