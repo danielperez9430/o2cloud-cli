@@ -47,6 +47,11 @@ lto = "thin"
 strip = true
 codegen-units = 1
 
+[features]
+# The test switch (src/testing.rs) in a release build, to time it against
+# a mock account (examples/bench_server.rs). Never in a published build.
+bench = []
+
 [dev-dependencies]
 assert_cmd = "2.2.2"
 tempfile = "3.27.0"

@@ -3,3 +3,4 @@
 .DS_Store
 hello-world.txt
 .claude/
+bench-results.jsonl
