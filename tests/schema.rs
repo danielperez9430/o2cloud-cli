@@ -1205,16 +1205,17 @@ async fn upload_of_names_that_meet_in_the_cloud_goes_one_by_one() {
         )
         .mount(&o2.server)
         .await;
-    // O2 Cloud stores `"a.txt"` as `a.txt`.
+    // A part of a file and the file: one name to the cloud. (Quotes,
+    // which O2 Cloud takes off, can't be in a name on Windows.)
     write(&o2.local(), "a.txt", b"abc");
-    write(&o2.local(), "\"a.txt\"", b"abcd");
+    write(&o2.local(), "a.txt.001", b"abcd");
     let t = std::time::Instant::now();
     let out = o2
         .cmd()
         .args([
             "upload",
             "a.txt",
-            "\"a.txt\"",
+            "a.txt.001",
             "/Fotos",
             "-j",
             "4",
