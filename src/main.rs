@@ -219,7 +219,9 @@ enum Commands {
         #[arg(short = 't', long, conflicts_with_all = ["all", "json", "limit"])]
         tree: bool,
 
-        /// Sort files by name, size or date
+        /// Sort files by name, size, date (when taken or created) or added
+        /// (when added to the account, as the web's "added date"), from
+        /// A, the smallest or the oldest: `-r` for the newest first
         #[arg(short = 's', long, value_enum, default_value_t = ops::SortKey::Name)]
         sort: ops::SortKey,
 
@@ -228,7 +230,8 @@ enum Commands {
         reverse: bool,
 
         /// Long format: also show each file's date (when it was taken or
-        /// created, else when it was uploaded; UTC)
+        /// created, else when it was uploaded; with `-s added`, when it was
+        /// added; UTC)
         #[arg(short = 'l', long)]
         long: bool,
 
@@ -1437,6 +1440,23 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ls_sort_added() {
+        use clap::Parser;
+        for (arg, key) in [
+            ("added", ops::SortKey::Added),
+            ("uploaded", ops::SortKey::Added),
+            ("date", ops::SortKey::Date),
+        ] {
+            let cli = Cli::try_parse_from(["o2cloud", "ls", "-s", arg]).unwrap();
+            match cli.command {
+                Commands::Ls { sort, .. } => assert_eq!(sort, key),
+                _ => panic!("not ls"),
+            }
+        }
+        assert!(Cli::try_parse_from(["o2cloud", "ls", "-s", "added-date"]).is_err());
+    }
 
     #[test]
     fn test_split_destination() {

@@ -2,6 +2,33 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [1.9.0] — 2026-12-06
+
+### Added
+- `ls -s added` (or `-s uploaded`) sorts files by when they were added to
+  the account, as the web gallery's "added date" view does (#87):
+  `o2cloud ls -a -l -s added -r --limit 20` lists the last 20 files
+  added. A rename or move doesn't change it (checked live); a copy is
+  added when it's made. With it, `-l` shows that date (`ADDED (UTC)`).
+  `ls --json` and `find --json` give it as `added` next to `date`
+  (`null` if O2 Cloud didn't say).
+
+### Changed
+- `upload-dir --update` (and `--delete`) lists what it changed as it
+  goes: `+ path` for a file uploaded (`(N parts)`, or how many it
+  resumed), `↻ path` for one updated, as it already listed what
+  `--delete` moved to the trash (#86). Files already there aren't
+  listed; `-v` adds them. Without `--update` the lines come with `-v`, so
+  a first upload of many files stays quiet. `--dry-run` lists the same
+  without `-v`. The `-v` lines and the warnings for a file (failed, empty,
+  session expired) name it by its path inside the folder, not just its
+  name. A file replaced by `--on-conflict overwrite` (without `--update`)
+  is listed too.
+- `ls -s`'s help says it sorts oldest (smallest, A) first, and `-r`
+  reverses it.
+- The local copy of the file list is listed again once, to learn when
+  each file was added.
+
 ## [1.8.2] — 2026-12-03
 
 ### Fixed
