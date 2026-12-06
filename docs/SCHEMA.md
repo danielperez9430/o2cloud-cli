@@ -85,7 +85,7 @@ For commands that act on files, how many there were (`files`), a count for each 
 
 | Command | Items | Summary |
 |---|---|---|
-| `status` | one `account`: `logged_in`, `phone`, `since`, `session`, `renews_silently`, `login` (`{"kind":"account","logged_in":false}` when not) | `storage` |
+| `status` | one `account`: `logged_in`, `phone`, `since`, `session`, `renews_silently`, `login`, `stored` (`keychain` or `file`), `profile` (null for the default one) (`{"kind":"account","logged_in":false}` when not) | `storage` |
 | `login`, `logout` | one `account`, `action` `logged_in`/`logged_out` | |
 | `quota` | none | `quota`, `used`, `free`, `trash`, `nolimit`, `limits` |
 | `ls` | its folders, then its files: `kind`, `ids`, `name`, `path`, `folderid`, `size`, `date`, `added`; a folder has `files` (how many under it) | `path`, `folders`, `files`, `bytes`, `total` (matching, before `--limit`) |
@@ -107,7 +107,7 @@ For commands that act on files, how many there were (`files`), a count for each 
 | `upload-zip --discard` | the zip deleted, if one was kept: `action` `deleted`, `local` (the directory), `size` | `discarded` |
 | `upload-dir` | as `upload`, with `rel`; what `--delete` sent to the trash: `kind`, `action` `deleted` (or `failed`), `ids`, `name`, `path`, `files`, `folders` | `files` (every file, those beyond O2 Cloud's limits too), `uploaded`, `updated`, `resumed` (dry run), `skipped`, `conflict`, `failed`, `bytes` (null in a dry run), `not_done` (real run: files left when the session expired, `failed` items with code `session_expired`, not counted in `failed`), `beyond_limits`, `new_folders`; with `--delete`, `deleted`, `deleted_folders`, and in a real run `delete_failed`, `delete_withheld` |
 | `download` | the file, `action` `downloaded`, with `local` | `downloaded`, `bytes` |
-| `download-dir` | each file: `action`, `reason`, `ids`, `name`, `path` (with `--label`, the file's own; null for one not listed yet), `folderid`, `local`, `rel`, `size`, `renamed` | `files`, `downloaded`, `resumed` (dry run), `skipped`, `failed`, `bytes` |
+| `download-dir` | each file: `action` (`downloaded`, `updated`, `skipped`, `failed`), `reason` (`same`, `older`, `differs`), `ids`, `name`, `path` (with `--label`, the file's own; null for one not listed yet), `folderid`, `local`, `rel`, `size`, `renamed`; with `--delete`, each local file or folder moved aside: `kind`, `action: "deleted"`, `name`, `local`, `rel`, `path: null`, `ids: []` | `files`, `downloaded`, `updated`, `resumed` (dry run), `skipped`, `failed`, `bytes`; with `--delete`, `deleted`, `deleted_folders`, `delete_failed`, `delete_withheld`, `trash` (absolute, or null if nothing was moved; with `--update` alone too, for the copies it replaced) |
 | `trash list` | `kind`, `ids`, `name`, `type`, `size`, `deleted`, `expires`, `origin` | `folders`, `files`, `trash_size`, `trash_expiry_minutes`, `truncated` |
 | `trash restore` | each, `action` `restored`/`failed`, with `folderid`, `path` | `restored`, `failed`, `verified`, `warnings` |
 | `trash rm` | each, `action` `purged`/`failed` | `purged`, `failed`, `verified` |

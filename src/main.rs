@@ -11,6 +11,8 @@ mod ops;
 mod output;
 mod redact;
 mod report;
+mod secrets;
+mod settings;
 mod testing;
 mod throttle;
 mod ui;
@@ -68,6 +70,12 @@ struct Cli {
     /// 84 Mbit/s. At least 16K; 0 for no limit
     #[arg(long, global = true, value_name = "RATE", value_parser = throttle::parse_rate)]
     bwlimit: Option<u64>,
+
+    /// Use another account: its own session and cache, and the options of
+    /// its `[profiles.<NAME>]` in config.toml. Log in to it with
+    /// `o2cloud --profile <NAME> login`
+    #[arg(long, global = true, value_name = "NAME", env = "O2CLOUD_PROFILE")]
+    profile: Option<String>,
 }
 
 /// Options shared by the upload commands.
@@ -92,7 +100,7 @@ struct UploadFlags {
 impl UploadFlags {
     fn options(&self, jobs: usize) -> ops::UploadOptions {
         use ops::OnConflict;
-        let on_conflict = match self.on_conflict {
+        let on_conflict = match self.on_conflict.or(settings::get().on_conflict) {
             Some(OnConflict::Ask) | None if ops::can_ask() => OnConflict::Ask,
             Some(OnConflict::Ask) | None => OnConflict::Fail,
             Some(policy) => policy,
@@ -271,9 +279,10 @@ enum Commands {
 
         /// Files uploaded at the same time (one at a time when two would
         /// have the same name in the cloud, or at a terminal when the
-        /// folder already has one of their names)
-        #[arg(short, long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=8))]
-        jobs: u16,
+        /// folder already has one of their names) [default: 4, or `jobs`
+        /// in config.toml]
+        #[arg(short, long, value_parser = clap::value_parser!(u16).range(1..=8))]
+        jobs: Option<u16>,
     },
 
     /// Upload a directory recursively
@@ -289,9 +298,10 @@ enum Commands {
         #[command(flatten)]
         upload: UploadFlags,
 
-        /// Files uploaded at the same time
-        #[arg(short, long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=8))]
-        jobs: u16,
+        /// Files uploaded at the same time [default: 4, or `jobs` in
+        /// config.toml]
+        #[arg(short, long, value_parser = clap::value_parser!(u16).range(1..=8))]
+        jobs: Option<u16>,
 
         /// Only upload files with these extensions (comma-separated or
         /// repeated, any case, with or without the dot), e.g.
@@ -609,16 +619,38 @@ enum Commands {
         #[arg(short, long)]
         output: Option<String>,
 
-        /// Files downloaded at the same time
-        #[arg(short, long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=8))]
-        jobs: u16,
+        /// Files downloaded at the same time [default: 4, or `jobs` in
+        /// config.toml]
+        #[arg(short, long, value_parser = clap::value_parser!(u16).range(1..=8))]
+        jobs: Option<u16>,
 
         /// Only files with these extensions (comma-separated or repeated,
         /// any case, with or without the dot), e.g. --ext jpg,mp4
         #[arg(long, value_delimiter = ',', value_name = "EXT")]
         ext: Vec<String>,
 
-        /// Only say how many files and how much would be downloaded
+        /// Also download files that changed in the cloud: a local file of
+        /// another size, or older than the cloud's, is replaced by it; one
+        /// newer here is left alone
+        #[arg(long, conflicts_with = "label")]
+        update: bool,
+
+        /// With --update: also move aside what the local folder has and
+        /// the cloud folder no longer has (into .o2cloud-trash inside it,
+        /// where it can be taken back), so the local folder mirrors the
+        /// cloud. Hidden and system files are never touched. Check first
+        /// with --dry-run -v
+        #[arg(long, requires = "update", conflicts_with = "ext")]
+        delete: bool,
+
+        /// The most files --delete may move aside in one run (default
+        /// 1000; without it, also no more than half the local folder's
+        /// files): a safeguard against mirroring into the wrong folder.
+        /// Over it, nothing is done
+        #[arg(long, value_name = "N", requires = "delete")]
+        delete_max: Option<usize>,
+
+        /// Only say what would be downloaded, updated or moved aside
         #[arg(long)]
         dry_run: bool,
     },
@@ -804,6 +836,11 @@ async fn login_like(old: &config::AuthConfig) -> Result<config::AuthConfig, O2Er
 }
 
 async fn run(cli: Cli) -> Result<(), O2Error> {
+    config::set_profile(cli.profile.clone().filter(|p| !p.is_empty()))?;
+    settings::load(config::profile().as_deref())?;
+    if let Some(rate) = cli.bwlimit.or(settings::get().bwlimit) {
+        throttle::set(rate);
+    }
     // Whether the output is for a program: commands print JSON then, and
     // their text only to stderr.
     let json = output::machine();
@@ -882,6 +919,19 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                     println!("  Since: {}", util::format_unix_utc(cfg.logged_in_at));
                 }
                 println!("  Session: {}", session);
+                if let Some(p) = config::profile() {
+                    println!("  Profile: {}", p);
+                }
+                match config::stored_in() {
+                    Some("keychain") => println!("  Kept in: the system's keychain"),
+                    Some(_) => println!(
+                        "  Kept in: {}",
+                        config::config_dir()
+                            .map(|d| d.join("auth.json").display().to_string())
+                            .unwrap_or_else(|_| "auth.json".into())
+                    ),
+                    None => {}
+                }
                 if cfg.sapi_auth_header().is_some() {
                     println!("  Login: app (the session renews itself without SMS)");
                 } else {
@@ -903,7 +953,10 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                 output::item(&serde_json::json!({ "kind": "account", "logged_in": false }));
             }
             Err(_) => {
-                println!("✗ Not logged in. Run `o2cloud login` to authenticate.");
+                println!(
+                    "✗ Not logged in. Run `{}` to authenticate.",
+                    error::login_command()
+                );
             }
         },
 
@@ -992,7 +1045,7 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                 &local_path,
                 folder,
                 &{
-                    let base = upload.options(jobs.into());
+                    let base = upload.options(jobs_or_default(jobs));
                     ops::UploadOptions {
                         skip_existing: base.skip_existing || update,
                         update,
@@ -1161,7 +1214,7 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                 &auth,
                 &files,
                 folder,
-                &upload.options(jobs.into()),
+                &upload.options(jobs_or_default(jobs)),
                 json,
             )
             .await?;
@@ -1284,6 +1337,9 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             output,
             jobs,
             ext,
+            update,
+            delete,
+            delete_max,
             dry_run,
         } => {
             let extensions = ops::normalize_extensions(&ext);
@@ -1294,10 +1350,17 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             }
             let (client, auth) = require_client_and_auth().await?;
             let opts = ops::DownloadDirOptions {
-                jobs: jobs.into(),
+                jobs: jobs_or_default(jobs),
                 skip_existing: true,
                 extensions,
                 dry_run,
+                update,
+                delete: delete.then(|| {
+                    (
+                        delete_max.unwrap_or(ops::DEFAULT_DELETE_MAX),
+                        delete_max.is_some(),
+                    )
+                }),
             };
             match (label, target) {
                 (Some(label), _) => {
@@ -1472,9 +1535,6 @@ async fn main() {
     );
     log::init(cli.debug, !only_looks);
     ui::set_level(cli.quiet, cli.verbose);
-    if let Some(rate) = cli.bwlimit {
-        throttle::set(rate);
-    }
     if format != output::Format::Human {
         events::enable();
     }
@@ -1592,6 +1652,10 @@ fn capabilities() -> serde_json::Value {
         "retry_events",
         "dry_run",
         "login_session",
+        // --profile and config.toml.
+        "profiles",
+        // download-dir --update --delete.
+        "local_mirror",
     ]
     .into_iter()
     // Both open the login window: not in a build without it (an
@@ -1602,6 +1666,8 @@ fn capabilities() -> serde_json::Value {
             .into_iter()
             .flatten(),
     )
+    // The session in the system's keychain, where there is one.
+    .chain(cfg!(feature = "keychain").then_some("keychain"))
     .collect::<Vec<_>>();
     serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -1624,11 +1690,19 @@ fn account_item(cfg: &config::AuthConfig, action: Option<&str>) -> serde_json::V
         "since": ops::format_date_iso((cfg.logged_in_at > 0).then(|| cfg.logged_in_at * 1000)),
         "renews_silently": cfg.sapi_auth_header().is_some(),
         "login": if cfg.sapi_auth_header().is_some() { "app" } else { "web" },
+        // Where the session is kept: the system's keychain or auth.json.
+        "stored": config::stored_in(),
+        "profile": config::profile(),
     });
     if let (Some(item), serde_json::Value::Object(rest)) = (item.as_object_mut(), rest) {
         item.extend(rest);
     }
     item
+}
+
+/// `-j` as given, or `jobs` in config.toml, or 4.
+fn jobs_or_default(jobs: Option<u16>) -> usize {
+    jobs.or(settings::get().jobs).unwrap_or(4).into()
 }
 
 /// Ctrl-C, or SIGTERM where there is one.

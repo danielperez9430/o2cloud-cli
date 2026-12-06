@@ -22,6 +22,7 @@ mod labels;
 pub use labels::{find_label, label_media, list_labels, show_label, LabelKind};
 mod media;
 pub use media::{list_media_kind, show_thumbnails, MediaKind};
+mod local_mirror;
 mod mirror;
 pub use mirror::DEFAULT_DELETE_MAX;
 pub mod trash;

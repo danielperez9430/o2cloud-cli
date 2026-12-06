@@ -14,7 +14,7 @@ use crate::webview;
 ///    redirect back to O2 Cloud carrying the OAuth2 code + state
 /// 4. Hand the code to O2 Cloud in the same session → `JSESSIONID` and
 ///    `validationKey` cookies
-/// 5. Save tokens to `~/.config/o2cli/auth.json`
+/// 5. Save tokens: in the system's keychain, the rest in `auth.json`
 pub async fn login() -> Result<AuthConfig, O2Error> {
     let client = O2Client::new("")?;
 
@@ -55,7 +55,7 @@ pub async fn login() -> Result<AuthConfig, O2Error> {
         config.msisdn = msisdn;
     }
 
-    config::save_auth(&config)?;
+    config::save_login(&config)?;
     eprintln!("✓ Login successful — tokens saved");
 
     Ok(config)
@@ -95,7 +95,7 @@ pub async fn login_manual(jsessionid: &str, validationkey: &str) -> Result<AuthC
         config.msisdn = msisdn;
     }
 
-    config::save_auth(&config)?;
+    config::save_login(&config)?;
     eprintln!("✓ Login successful — tokens saved");
 
     Ok(config)
@@ -149,7 +149,7 @@ pub async fn login_native(client_id: &str, client_secret: &str) -> Result<AuthCo
         config.msisdn = msisdn;
     }
 
-    config::save_auth(&config)?;
+    config::save_login(&config)?;
     eprintln!("✓ Login successful — tokens saved (session renews without SMS)");
 
     Ok(config)

@@ -48,7 +48,7 @@ impl O2 {
         o2
     }
 
-    fn config_dir(&self) -> PathBuf {
+    pub fn config_dir(&self) -> PathBuf {
         self.dir.path().join("config").join("o2cli")
     }
 

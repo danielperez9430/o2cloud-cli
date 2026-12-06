@@ -162,9 +162,10 @@ pub fn enabled() -> bool {
     std::env::var("O2CLOUD_CACHE").map_or(true, |v| v != "0")
 }
 
-/// `<cache dir>/o2cli/<name>`
+/// `<cache dir>/o2cli/<name>`; with a profile, in `profiles/<profile>/`
+/// there: each account its own.
 fn file(name: &str) -> Option<PathBuf> {
-    crate::testing::cache_dir().map(|d| d.join("o2cli").join(name))
+    crate::testing::cache_dir().map(|d| crate::config::with_profile(d.join("o2cli")).join(name))
 }
 
 const STATE: &str = "media-cache.json";

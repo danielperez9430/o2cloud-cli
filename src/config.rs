@@ -178,10 +178,19 @@ impl AuthConfig {
 }
 
 /// Returns the configuration directory: `~/.config/o2cli/`
+/// With a profile, `~/.config/o2cli/profiles/<name>/`.
 pub fn config_dir() -> Result<PathBuf, O2Error> {
     crate::testing::config_dir()
-        .map(|d| d.join("o2cli"))
+        .map(|d| with_profile(d.join("o2cli")))
         .ok_or_else(|| O2Error::Config("Could not determine config directory".into()))
+}
+
+/// `dir`, or with a profile, `dir/profiles/<name>`.
+pub fn with_profile(dir: PathBuf) -> PathBuf {
+    match profile() {
+        Some(p) => dir.join("profiles").join(p),
+        None => dir,
+    }
 }
 
 /// Returns the path to the auth file: `~/.config/o2cli/auth.json`
@@ -189,11 +198,99 @@ fn auth_file() -> Result<PathBuf, O2Error> {
     Ok(config_dir()?.join("auth.json"))
 }
 
-/// Save authentication configuration to disk.
+static PROFILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The profile in use (`--profile` or `O2CLOUD_PROFILE`), if not the
+/// default one.
+pub fn profile() -> Option<String> {
+    PROFILE.get().cloned().flatten()
+}
+
+/// Use `name` as the profile for the rest of the run.
+pub fn set_profile(name: Option<String>) -> Result<(), O2Error> {
+    if let Some(n) = &name {
+        if !crate::settings::valid_profile(n) {
+            return Err(O2Error::Invalid(format!(
+                "--profile {:?}: a profile's name has only letters, digits, - and _ (up to 32)",
+                n
+            )));
+        }
+    }
+    let _ = PROFILE.set(name);
+    Ok(())
+}
+
+/// `config.toml`, the same for every profile.
+pub fn settings_file() -> Option<PathBuf> {
+    crate::testing::config_dir().map(|d| d.join("o2cli").join("config.toml"))
+}
+
+/// Save the session: its secrets in the system's keychain where there is
+/// one (see `crate::secrets`), the rest in `auth.json`; all of it in
+/// `auth.json` otherwise.
 pub fn save_auth(config: &AuthConfig) -> Result<(), O2Error> {
     crate::redact::register_auth(config);
-    let dir = config_dir()?;
-    fs::create_dir_all(&dir).map_err(|e| {
+    let store = crate::secrets::system();
+    save_auth_in(
+        &config_dir()?,
+        config,
+        store.as_deref(),
+        crate::secrets::wanted(),
+    )
+}
+
+/// `save_auth` for a login: while no other run moves or renews the
+/// session (waiting for it a moment).
+pub fn save_login(config: &AuthConfig) -> Result<(), O2Error> {
+    let _lock = AuthLock::acquire();
+    save_auth(config)
+}
+
+/// `save_auth` into `dir`, with `store` as the keychain (if there is one),
+/// and whether the session is `wanted` there. The new session is written
+/// whole (keychain entry, then the file naming it) before the old entry
+/// is deleted.
+fn save_auth_in(
+    dir: &std::path::Path,
+    config: &AuthConfig,
+    store: Option<&dyn crate::secrets::SecretStore>,
+    wanted: bool,
+) -> Result<(), O2Error> {
+    let value = serde_json::to_value(config)
+        .map_err(|e| O2Error::Config(format!("Failed to serialize auth config: {}", e)))?;
+    let old = read_auth_file(dir).ok();
+    let file = match store {
+        Some(store) if wanted => match crate::secrets::stow(&value, store) {
+            Ok(file) => file,
+            Err(why) => {
+                crate::log::warn(
+                    "keychain",
+                    "couldn't keep the session there; it goes in auth.json",
+                    serde_json::json!({ "why": why }),
+                );
+                crate::secrets::refused(value)
+            }
+        },
+        _ => value,
+    };
+    if let Err(e) = write_auth_file(dir, &file) {
+        // The old file still names the old entry: the new one goes.
+        if let Some(store) = store {
+            let _ = crate::secrets::drop_entry(&file, store);
+        }
+        return Err(e);
+    }
+    if let (Some(old), Some(store)) = (old, store) {
+        if old.get("keychain") != file.get("keychain") {
+            let _ = crate::secrets::drop_entry(&old, store);
+        }
+    }
+    Ok(())
+}
+
+/// Write `auth.json` into `dir`, readable only by the user.
+fn write_auth_file(dir: &std::path::Path, value: &serde_json::Value) -> Result<(), O2Error> {
+    fs::create_dir_all(dir).map_err(|e| {
         O2Error::Config(format!(
             "Failed to create config directory {}: {}",
             dir.display(),
@@ -201,14 +298,14 @@ pub fn save_auth(config: &AuthConfig) -> Result<(), O2Error> {
         ))
     })?;
 
-    let path = auth_file()?;
-    let json = serde_json::to_string_pretty(config)
+    let path = dir.join("auth.json");
+    let json = serde_json::to_string_pretty(value)
         .map_err(|e| O2Error::Config(format!("Failed to serialize auth config: {}", e)))?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).ok();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).ok();
     }
     write_private_atomic(&path, json.as_bytes()).map_err(|e| {
         O2Error::Config(format!(
@@ -355,9 +452,9 @@ pub fn open_private_append(path: &std::path::Path) -> std::io::Result<fs::File> 
     options.open(path)
 }
 
-/// Load authentication configuration from disk.
-pub fn load_auth() -> Result<AuthConfig, O2Error> {
-    let path = auth_file()?;
+/// `auth.json` in `dir` as it is, if there is one.
+fn read_auth_file(dir: &std::path::Path) -> Result<serde_json::Value, O2Error> {
+    let path = dir.join("auth.json");
     let json = fs::read_to_string(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             return O2Error::NotLoggedIn;
@@ -368,12 +465,76 @@ pub fn load_auth() -> Result<AuthConfig, O2Error> {
             e
         ))
     })?;
+    serde_json::from_str(&json)
+        .map_err(|e| O2Error::Config(format!("Failed to parse auth file: {}", e)))
+}
 
-    let config: AuthConfig = serde_json::from_str(&json)
-        .map_err(|e| O2Error::Config(format!("Failed to parse auth file: {}", e)))?;
+/// Load the session: from `auth.json` and, if it says so, the system's
+/// keychain. A session still all in `auth.json` (from 1.x) moves its
+/// secrets into the keychain, where there is one; with
+/// `O2CLOUD_KEYCHAIN=0`, one in the keychain moves back into the file.
+pub fn load_auth() -> Result<AuthConfig, O2Error> {
+    let store = crate::secrets::system();
+    let config = load_auth_in(&config_dir()?, store.as_deref(), crate::secrets::wanted())?;
     // From here on, these never show in a message or log.
     crate::redact::register_auth(&config);
     Ok(config)
+}
+
+/// `load_auth` from `dir`, with `store` as the keychain (if there is one),
+/// and whether the session is `wanted` there.
+fn load_auth_in(
+    dir: &std::path::Path,
+    store: Option<&dyn crate::secrets::SecretStore>,
+    wanted: bool,
+) -> Result<AuthConfig, O2Error> {
+    let file = read_auth_file(dir)?;
+    let value = crate::secrets::fetch(&file, store).map_err(|why| {
+        O2Error::Config(format!(
+            "the session is kept in the system's keychain, but {}. Unlock the keychain, or \
+             log in again (`o2cloud login`; with O2CLOUD_KEYCHAIN=0 the session is kept in \
+             auth.json instead)",
+            why
+        ))
+    })?;
+    let config: AuthConfig = serde_json::from_value(value)
+        .map_err(|e| O2Error::Config(format!("Failed to parse auth file: {}", e)))?;
+    let there = crate::secrets::in_keychain(&file);
+    let moves = if there {
+        !wanted
+    } else {
+        wanted && store.is_some() && !crate::secrets::was_refused(&file)
+    };
+    if moves {
+        // Moved where it is wanted, by one run at a time, and only if no
+        // other run saved a session meanwhile; else left for next time.
+        let lock = AuthLock::acquire_at(
+            dir.join("auth.lock"),
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(90),
+        );
+        if lock.is_some() && read_auth_file(dir).ok().as_ref() == Some(&file) {
+            if let Err(e) = save_auth_in(dir, &config, store, wanted) {
+                crate::log::warn(
+                    "keychain",
+                    "the session stays where it was",
+                    serde_json::json!({ "why": e.to_string() }),
+                );
+            }
+        }
+    }
+    Ok(config)
+}
+
+/// Where the session is kept: `"keychain"` or `"file"`; `None` if there
+/// is none.
+pub fn stored_in() -> Option<&'static str> {
+    let file = read_auth_file(&config_dir().ok()?).ok()?;
+    Some(if crate::secrets::in_keychain(&file) {
+        "keychain"
+    } else {
+        "file"
+    })
 }
 
 /// Check if authentication configuration exists on disk.
@@ -382,8 +543,19 @@ pub fn is_logged_in() -> bool {
     auth_file().is_ok_and(|p| p.exists())
 }
 
-/// Remove stored authentication configuration.
+/// Remove the stored session: from the keychain too.
 pub fn clear_auth() -> Result<(), O2Error> {
+    if let (Ok(file), Some(store)) = (
+        config_dir().and_then(|d| read_auth_file(&d)),
+        crate::secrets::system(),
+    ) {
+        if let Err(why) = crate::secrets::drop_entry(&file, store.as_ref()) {
+            crate::warn!(
+                "⚠ Couldn't delete the session from the system's keychain: {}",
+                why
+            );
+        }
+    }
     let path = auth_file()?;
     if path.exists() {
         fs::remove_file(&path).map_err(|e| {
@@ -473,6 +645,101 @@ mod tests {
             logged_in_at: 0,
             oauth_client: None,
         }
+    }
+
+    #[test]
+    fn test_session_moves_to_and_from_the_keychain() {
+        use crate::secrets::tests::Memory;
+        let dir = std::env::temp_dir().join(format!("o2cli-kc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = || std::fs::read_to_string(dir.join("auth.json")).unwrap();
+        let mut cfg = config_with_access_token("at");
+        cfg.oauth_client = Some(OAuthClient {
+            id: "cid".into(),
+            secret: "cs".into(),
+        });
+        // As 1.x left it: all in the file.
+        save_auth_in(&dir, &cfg, None, true).unwrap();
+        assert!(file().contains("\"vk\""));
+        // Read with a keychain: it moves there, and reads back the same.
+        let kc = Memory::default();
+        let read = load_auth_in(&dir, Some(&kc), true).unwrap();
+        assert_eq!(read.validationkey, "vk");
+        assert!(
+            !file().contains("\"vk\"") && !file().contains("\"cs\""),
+            "{}",
+            file()
+        );
+        assert!(file().contains("\"cid\""));
+        assert_eq!(kc.items.borrow().len(), 1);
+        let again = load_auth_in(&dir, Some(&kc), true).unwrap();
+        assert_eq!(again.access_token, "at");
+        assert_eq!(again.oauth_client.unwrap().secret, "cs");
+        // Saved again (a renewal): the new entry, and only it, is left.
+        cfg.jsessionid = "js2".into();
+        save_auth_in(&dir, &cfg, Some(&kc), true).unwrap();
+        assert_eq!(kc.items.borrow().len(), 1);
+        assert_eq!(
+            load_auth_in(&dir, Some(&kc), true).unwrap().jsessionid,
+            "js2"
+        );
+        // No keychain to read it from: an error that says what to do.
+        let e = load_auth_in(&dir, None, true).unwrap_err().to_string();
+        assert!(e.contains("O2CLOUD_KEYCHAIN=0"), "{e}");
+        // Another run holds the lock: it stays where it is for now.
+        let lock = AuthLock::acquire_at(
+            dir.join("auth.lock"),
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(90),
+        );
+        assert_eq!(
+            load_auth_in(&dir, Some(&kc), false).unwrap().jsessionid,
+            "js2"
+        );
+        assert!(!file().contains("\"js2\""));
+        drop(lock);
+        // O2CLOUD_KEYCHAIN=0: back into the file, and out of the keychain.
+        let back = load_auth_in(&dir, Some(&kc), false).unwrap();
+        assert_eq!(back.jsessionid, "js2");
+        assert!(file().contains("\"js2\""));
+        assert!(kc.items.borrow().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_keychain_that_refuses() {
+        use crate::secrets::tests::Memory;
+        let dir = std::env::temp_dir().join(format!("o2cli-kcr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = || std::fs::read_to_string(dir.join("auth.json")).unwrap();
+        let cfg = config_with_access_token("at");
+        let refusing = Memory {
+            fail_after: Some(0),
+            ..Default::default()
+        };
+        // All in the file, noted, and not tried again on each read.
+        save_auth_in(&dir, &cfg, Some(&refusing), true).unwrap();
+        assert!(file().contains("\"vk\"") && file().contains("keychain_refused"));
+        let kc = Memory::default();
+        assert_eq!(
+            load_auth_in(&dir, Some(&kc), true).unwrap().validationkey,
+            "vk"
+        );
+        assert!(kc.items.borrow().is_empty());
+        // The next save tries again.
+        save_auth_in(&dir, &cfg, Some(&kc), true).unwrap();
+        assert!(!file().contains("keychain_refused") && !file().contains("\"vk\""));
+        // A file that can't be written: the new entry goes, the old stays.
+        let before = kc.items.borrow().clone();
+        // (a folder that is a file).
+        let not_a_dir = dir.join("auth.json");
+        assert!(save_auth_in(&not_a_dir, &cfg, Some(&kc), true).is_err());
+        assert_eq!(*kc.items.borrow(), before);
+        assert_eq!(
+            load_auth_in(&dir, Some(&kc), true).unwrap().validationkey,
+            "vk"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

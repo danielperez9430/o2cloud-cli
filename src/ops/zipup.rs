@@ -88,6 +88,8 @@ fn zip_entries_without(dir: &Path, skip: Option<&Path>) -> Result<Vec<ZipEntry>,
             let path = entry.path();
             match entry_kind(&entry) {
                 EntryKind::Dir if Some(path.as_path()) == skip => {}
+                // What `download-dir --update --delete` moved aside.
+                EntryKind::Dir if entry.file_name() == super::local_mirror::LOCAL_TRASH => {}
                 EntryKind::Dir => walk(base, &path, skip, out)?,
                 EntryKind::SymlinkedDir => {
                     crate::warn!("  ⚠ Skipping symlinked directory {}", path.display())
@@ -655,19 +657,22 @@ mod tests {
         let d = tmp("fp");
         let src = d.join("src");
         std::fs::create_dir_all(src.join("b")).unwrap();
+        std::fs::create_dir_all(src.join(".o2cloud-trash/2026")).unwrap();
         // Made out of order: listed by name.
         for (p, body) in [
             ("z.txt", "z"),
             ("b/x.txt", "xx"),
             ("a.txt", "aaa"),
             (".hidden", "h"),
+            (".o2cloud-trash/2026/old.txt", "o"),
         ] {
             std::fs::write(src.join(p), body).unwrap();
             set_mtime(&src.join(p), 1_700_000_000);
         }
         let entries = zip_entries(&src).unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-        // Hidden files go in the zip, as before.
+        // Hidden files go in the zip, as before; what download-dir moved
+        // aside doesn't.
         assert_eq!(names, vec![".hidden", "a.txt", "b/x.txt", "z.txt"]);
         let fp = fingerprint(&src, &entries);
         assert_eq!(fp, fingerprint(&src, &zip_entries(&src).unwrap()));

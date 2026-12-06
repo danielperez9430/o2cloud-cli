@@ -22,6 +22,7 @@
 | [Events](#events) | `start`, `file`, `summary`, `error`, zip events | `start`, `item`, `end` (always last), `phase`; `retry` has one shape | Rename the events you read |
 | [Cancelling](#cancelling) | Ctrl-C ended the run with no output; answering no exited `0` or `2` | `cancelled`, exit `130`, and the output is closed | Treat `130` as cancelled |
 | [Files at once](#files-at-once) | `-j 2` for `upload-dir` and `download-dir`; `upload` one by one | `-j 4`, and `upload` has `-j` | Items of `upload` come as each file ends: match them by `local` |
+| [Where the session is](#where-the-session-is) | All in `auth.json` | The secrets in the system's keychain, the rest in `auth.json` (moved by itself) | To copy a session to another machine, log in with `O2CLOUD_KEYCHAIN=0`; jobs with no desktop, the same |
 | [Removed](#removed) | `--skip-existing`, `fix-jpeg`, `ls -s uploaded`, `login --phone` | Gone (exit `2`) | Use `--on-conflict skip`, `fix`, `-s added` |
 | [Pretty output](#one-shape-for-every-command) | `--json` was indented | Compact | Pipe it through `jq` |
 
@@ -109,6 +110,10 @@ Ctrl-C or SIGTERM now ends the run with `cancelled`: the JSON object (or the `en
 ## Files at once
 
 `upload-dir` and `download-dir` transfer 4 files at a time by default (2 in 1.x), and plain `upload` now has `-j` too (4 by default; it sent one after another). The items of `upload` come in the order the files end, not the order given: match them by `local`. `-j 1` gives back the old order and pace. `upload` still goes one by one when two files would have the same name in the cloud, and at a terminal when the folder already has one of their names (to ask about it).
+
+## Where the session is
+
+2.0 keeps the session's secrets in the system's keychain (macOS Keychain, Windows Credential Manager, the Secret Service on Linux) and the rest in `auth.json`; the first run moves a 1.x session there by itself. Where there is no keychain (a NAS, a server, a `--no-default-features` build) it all stays in `auth.json`, as before. `auth.json` alone is no longer the whole session: to copy one to another machine, log in with `O2CLOUD_KEYCHAIN=0`. Jobs run with no desktop (cron over SSH) on a computer where you also use `o2cloud` yourself may not be able to open the keychain: set `O2CLOUD_KEYCHAIN=0` for both, which keeps (and moves back) the session in `auth.json`. A 1.x binary can't read a session moved to the keychain. `status` says where it is (`stored`). New too: `config.toml` with defaults for `-j`, `--bwlimit` and `--on-conflict`, and `--profile` for several accounts (see the README).
 
 ## Removed
 
