@@ -488,8 +488,20 @@ fn load_auth_in(
     store: Option<&dyn crate::secrets::SecretStore>,
     wanted: bool,
 ) -> Result<AuthConfig, O2Error> {
-    let file = read_auth_file(dir)?;
-    let value = crate::secrets::fetch(&file, store).map_err(|why| {
+    let mut file = read_auth_file(dir)?;
+    // Another run renewing the session between reading the file and the
+    // keychain drops the entry the file named: the file names the new one
+    // by then, so read once more.
+    let mut fetched = crate::secrets::fetch(&file, store);
+    if fetched.is_err() {
+        if let Ok(again) = read_auth_file(dir) {
+            if again != file {
+                file = again;
+                fetched = crate::secrets::fetch(&file, store);
+            }
+        }
+    }
+    let value = fetched.map_err(|why| {
         O2Error::Config(format!(
             "the session is kept in the system's keychain, but {}. Unlock the keychain, or \
              log in again (`o2cloud login`; with O2CLOUD_KEYCHAIN=0 the session is kept in \
@@ -703,6 +715,48 @@ mod tests {
         assert_eq!(back.jsessionid, "js2");
         assert!(file().contains("\"js2\""));
         assert!(kc.items.borrow().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_renewal_between_the_file_and_the_keychain() {
+        use crate::secrets::tests::Memory;
+        use crate::secrets::SecretStore;
+        /// Another run renews the session just as this one reads it.
+        struct Racing<'a> {
+            kc: Memory,
+            dir: &'a std::path::Path,
+            renewed: AuthConfig,
+            once: std::cell::Cell<bool>,
+        }
+        impl SecretStore for Racing<'_> {
+            fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+                if !self.once.replace(true) {
+                    save_auth_in(self.dir, &self.renewed, Some(&self.kc), true).unwrap();
+                }
+                self.kc.get(key)
+            }
+            fn set(&self, key: &str, value: &[u8]) -> Result<(), String> {
+                self.kc.set(key, value)
+            }
+            fn delete(&self, key: &str) -> Result<(), String> {
+                self.kc.delete(key)
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("o2cli-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = config_with_access_token("at");
+        let mut renewed = cfg.clone();
+        renewed.jsessionid = "renewed".into();
+        let store = Racing {
+            kc: Memory::default(),
+            dir: &dir,
+            renewed,
+            once: Default::default(),
+        };
+        save_auth_in(&dir, &cfg, Some(&store.kc), true).unwrap();
+        let read = load_auth_in(&dir, Some(&store), true).unwrap();
+        assert_eq!(read.jsessionid, "renewed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

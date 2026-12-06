@@ -282,6 +282,27 @@ pub fn note_uploaded(account: &str, items: &[CachedItem]) {
     }
 }
 
+/// Into `new` (a cache made from a full listing, `media`), what `old` was
+/// still waiting for that `media` doesn't have: uploads of the last
+/// `PENDING_FOR_SECS`, so they are still waited for and listed as sent.
+pub fn carry_pending(old: &MediaCache, new: &mut MediaCache, media: &[MediaItem], now: u64) {
+    let listed: std::collections::HashSet<u64> = media.iter().map(|m| m.id).collect();
+    new.pending = old
+        .pending
+        .iter()
+        .filter(|(id, first)| {
+            !listed.contains(id) && now.saturating_sub(*first) < crate::api::PENDING_FOR_SECS
+        })
+        .copied()
+        .collect();
+    new.provisional = old
+        .provisional
+        .iter()
+        .filter(|p| new.pending.iter().any(|(id, _)| *id == p.id))
+        .cloned()
+        .collect();
+}
+
 /// `note_uploaded` on a loaded cache; whether anything was added. A file
 /// the list already has is dropped from the provisional ones when the
 /// list is read (see `with_provisional`).
@@ -509,6 +530,24 @@ mod tests {
             name: Some(name.to_string()),
             ..item(id)
         })
+    }
+
+    #[test]
+    fn test_carry_pending() {
+        let now = 10_000;
+        let mut old = MediaCache::new("a", 0);
+        // 1: just uploaded, not listed; 2: listed now; 3: long ago.
+        old.pending = vec![
+            (1, now - 5),
+            (2, now - 5),
+            (3, now - crate::api::PENDING_FOR_SECS),
+        ];
+        old.provisional = vec![item(1), item(2), item(3)];
+        let listed = vec![MediaItem::from_cached(&item(2))];
+        let mut new = MediaCache::new("a", 0);
+        carry_pending(&old, &mut new, &listed, now);
+        assert_eq!(new.pending, vec![(1, now - 5)]);
+        assert_eq!(new.provisional, vec![item(1)]);
     }
 
     #[test]

@@ -254,8 +254,10 @@ pub(super) fn decide(
     let newer = !future && cloud_ms.is_some_and(|c| local_ms > c + MODIFY_WINDOW_MS);
     let older_ids = || main_id.into_iter().collect::<Vec<_>>();
     // Another version: replaced with --update, unless older locally.
+    // With --update, --on-conflict (or config.toml's) doesn't apply: an
+    // older local copy never replaces the cloud's.
     let other_version = || {
-        if opts.on_conflict == OnConflict::Overwrite {
+        if opts.on_conflict == OnConflict::Overwrite && !opts.update {
             return Decision::Changed { old: all.clone() };
         }
         if !opts.update {

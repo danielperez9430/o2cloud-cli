@@ -263,7 +263,7 @@ const FAR_FUTURE_MS: u64 = 1 << 52;
 const CHANGES_OVERLAP_MS: u64 = 60_000;
 /// How long a file the change log reported is asked for again while the
 /// server doesn't return it, before the whole account is listed instead.
-const PENDING_FOR_SECS: u64 = 600;
+pub(crate) const PENDING_FOR_SECS: u64 = 600;
 
 /// Pages of the media listing asked for at once after the first. Up to
 /// `MEDIA_PAGES_AT_ONCE - 1` empty pages past the end are asked for too.
@@ -562,8 +562,10 @@ struct Changes {
 /// Kinds of item in the change log that are files.
 const FILE_KINDS: &[&str] = &["picture", "video", "audio", "file", "document"];
 /// Kinds of item in the change log that aren't (folders are listed afresh
-/// by every command; labels, tags and albums aren't used).
-const OTHER_KINDS: &[&str] = &["folder", "label", "tag", "mediaset", "album", "playlist"];
+/// by every command; labels, tags, albums and public links aren't used).
+const OTHER_KINDS: &[&str] = &[
+    "folder", "label", "tag", "mediaset", "album", "playlist", "link",
+];
 
 /// Parse a `/sapi/profile/changes` response:
 /// `{"requesttime":…,"data":{"picture":{"U":[ids],"D":[ids]},"folder":{…},
@@ -1644,10 +1646,17 @@ impl O2Client {
         // The cursor is taken before listing, so changes made meanwhile
         // are applied again next time rather than missed.
         let cursor = self.changes_since(FAR_FUTURE_MS, auth).await.ok();
+        // What this CLI uploaded moments ago, which this listing may not
+        // have yet: still waited for, and listed as sent, as before.
+        let before = crate::cache::load(account);
         let media = in_listing_order(self.list_media(None, auth).await?);
         if let Some(changes) = cursor {
             let mut cache = crate::cache::MediaCache::new(account, changes.requesttime);
+            if let Some(before) = &before {
+                crate::cache::carry_pending(before, &mut cache, &media, crate::config::now_unix());
+            }
             crate::cache::save(&mut cache, &media);
+            return Ok(crate::cache::with_provisional(&cache, media));
         }
         Ok(media)
     }
@@ -4981,6 +4990,10 @@ mod tests {
         // Nothing changed: no `data` at all
         let c = parse_changes(r#"{"requesttime":5,"responsetime":6}"#).unwrap();
         assert_eq!((c.requesttime, c.changed.len(), c.deleted.len()), (5, 0, 0));
+
+        // Public links (a share made or removed) aren't files.
+        let c = parse_changes(r#"{"requesttime":5,"data":{"link":{"N":[1],"D":[2]}}}"#).unwrap();
+        assert_eq!((c.unknown, c.changed.len(), c.deleted.len()), (None, 0, 0));
 
         // A kind or operation it doesn't know is reported, not ignored
         let c = parse_changes(r#"{"requesttime":5,"data":{"ebook":{"U":[1]}}}"#).unwrap();
