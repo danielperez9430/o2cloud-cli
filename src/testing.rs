@@ -50,6 +50,7 @@ fn server() -> Option<&'static str> {
 
 /// `http://127.0.0.1:PORT` as given, if it is exactly that: no user,
 /// path or query that could make it another host.
+#[cfg(any(debug_assertions, test))]
 fn loopback(s: &str) -> Option<String> {
     let u = url::Url::parse(s).ok()?;
     let port = u.port()?;
@@ -110,7 +111,7 @@ pub fn url(real: &'static str) -> Cow<'static, str> {
         Some(server) => {
             let rest = real
                 .split_once("://")
-                .map(|(_, r)| r.find('/').map(|i| &r[i..]).unwrap_or(""))
+                .map(|(_, r)| r.find(['/', '?']).map(|i| &r[i..]).unwrap_or(""))
                 .unwrap_or(real);
             Cow::Owned(format!("{server}{rest}"))
         }
@@ -118,9 +119,12 @@ pub fn url(real: &'static str) -> Cow<'static, str> {
     }
 }
 
-/// How long to wait before trying again: `d`, or a hundredth of it in a
+/// A wait, or a deadline for waiting: `d`, or a hundredth of it in a
 /// test run, so tests of retries and of waiting for an upload to show up
-/// don't take minutes. The order of events is the same.
+/// (or giving up on it) don't take minutes. Every loop that waits scales
+/// its intervals and its deadline alike, so the order of events is the
+/// same. What is said and reported (`up to 60 s`, a retry's `wait_ms`)
+/// is the real figure; request and transfer timeouts aren't scaled.
 pub fn wait(d: std::time::Duration) -> std::time::Duration {
     if active() {
         (d / 100).max(std::time::Duration::from_millis(1))
@@ -183,14 +187,18 @@ mod tests {
         );
         for bad in [
             "http://127.0.0.1:1@evil.example/",
-            "http://user@127.0.0.1:80",
+            "http://user@127.0.0.1:8080",
+            "http://u:p@127.0.0.1:8080",
             "http://127.0.0.1",
-            "https://127.0.0.1:443",
-            "http://127.0.0.1:80/x",
-            "http://127.0.0.1:80?a=1",
-            "http://localhost:80",
-            "http://example.com:80",
-            "127.0.0.1:80",
+            // The scheme's own port reads as none: refused, as no port.
+            "http://127.0.0.1:80",
+            "https://127.0.0.1:8443",
+            "http://127.0.0.1:8080/x",
+            "http://127.0.0.1:8080?a=1",
+            "http://127.0.0.1:8080#f",
+            "http://localhost:8080",
+            "http://example.com:8080",
+            "127.0.0.1:8080",
         ] {
             assert_eq!(loopback(bad), None, "{bad}");
         }

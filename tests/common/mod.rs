@@ -67,9 +67,8 @@ impl O2 {
 
     /// `o2cloud` with the test environment, and nothing of the user's.
     pub fn cmd(&self) -> assert_cmd::Command {
-        let mut cmd = assert_cmd::Command::cargo_bin("o2cloud").unwrap();
-        cmd.env_clear()
-            .env("O2CLOUD_TEST_SERVER", self.server.uri())
+        let mut cmd = bare_cmd();
+        cmd.env("O2CLOUD_TEST_SERVER", self.server.uri())
             .env("O2CLOUD_TEST_DIR", self.dir.path())
             .env("O2CLOUD_LOG_FILE", "0")
             .env("NO_COLOR", "1")
@@ -78,15 +77,6 @@ impl O2 {
             .env("XDG_CACHE_HOME", self.dir.path().join("xdg-cache"))
             .current_dir(self.local())
             .write_stdin("");
-        if let Some(path) = std::env::var_os("PATH") {
-            cmd.env("PATH", path);
-        }
-        // Windows needs these to start a process and find temp/app dirs.
-        for var in ["SYSTEMROOT", "TEMP", "TMP"] {
-            if let Some(v) = std::env::var_os(var) {
-                cmd.env(var, v);
-            }
-        }
         cmd
     }
 
@@ -142,7 +132,7 @@ impl O2 {
         self.server
             .received_requests()
             .await
-            .unwrap_or_default()
+            .expect("the mock records requests")
             .iter()
             .map(|r| {
                 let q = r.url.query().map(|q| format!("?{q}")).unwrap_or_default();
@@ -159,14 +149,10 @@ impl O2 {
 fn preflight() {
     static CHECKED: std::sync::Once = std::sync::Once::new();
     CHECKED.call_once(|| {
-        let mut cmd = assert_cmd::Command::cargo_bin("o2cloud").unwrap();
-        cmd.env_clear()
-            .env("O2CLOUD_TEST_SERVER", "http://not-loopback.invalid:1")
+        let mut cmd = bare_cmd();
+        cmd.env("O2CLOUD_TEST_SERVER", "http://not-loopback.invalid:1")
             .env("O2CLOUD_TEST_DIR", std::env::temp_dir())
             .arg("--version");
-        if let Some(path) = std::env::var_os("PATH") {
-            cmd.env("PATH", path);
-        }
         let out = cmd.output().unwrap();
         assert_eq!(
             out.status.code(),
@@ -174,6 +160,19 @@ fn preflight() {
             "the binary has no test switch (a release build?): refusing to run against it"
         );
     });
+}
+
+/// `o2cloud` with none of the user's environment: only what a process
+/// needs to start (and, on Windows, to find its temp folder).
+pub fn bare_cmd() -> assert_cmd::Command {
+    let mut cmd = assert_cmd::Command::cargo_bin("o2cloud").unwrap();
+    cmd.env_clear();
+    for var in ["PATH", "SYSTEMROOT", "TEMP", "TMP"] {
+        if let Some(v) = std::env::var_os(var) {
+            cmd.env(var, v);
+        }
+    }
+    cmd
 }
 
 /// The JSON a command printed.
