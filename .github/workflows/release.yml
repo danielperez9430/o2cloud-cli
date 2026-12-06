@@ -2,10 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    # master is 2.x; 1.x takes the 1.x patch releases.
+    branches: [master, "1.x"]
     tags: ["v*"]
   pull_request:
-    branches: [master]
+    branches: [master, "1.x"]
   # Weekly, so a new security advisory (`cargo audit`) or lint shows up
   # as a failed run (GitHub emails it) before the next release, not
   # during it. The build jobs only run on tags.
