@@ -7641,7 +7641,8 @@ async fn delete_folder(
     Ok(())
 }
 
-/// Whether `err` is a SAPI error with the given code (e.g. `MED-1025`).
+/// Whether `err` is a SAPI error with the given code (e.g. `MED-1025`),
+/// in a 200's error envelope or a 4xx's: the code means the same.
 fn is_sapi_code(err: &O2Error, code: &str) -> bool {
     err.sapi_code() == Some(code)
 }
@@ -7805,6 +7806,16 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("MED-1017"));
     }
     use super::*;
+
+    /// A SAPI code is the same with any status.
+    #[test]
+    fn test_sapi_code_with_any_status() {
+        let coded = O2Error::api_coded("MED-1022", "Delete failed: (MED-1022)");
+        assert!(is_sapi_code(&coded, "MED-1022"));
+        assert!(!is_sapi_code(&coded, "MED-1025"));
+        let text_only = O2Error::api("Delete failed: (MED-1022)");
+        assert!(!is_sapi_code(&text_only, "MED-1022"));
+    }
 
     /// A rejected upload says why, keeping the error's kind.
     #[test]

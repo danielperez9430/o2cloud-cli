@@ -424,6 +424,53 @@ async fn rm_waits_while_validating() {
     assert_eq!(deletes, 3);
 }
 
+#[tokio::test]
+async fn rmdir_waits_while_validating_even_with_an_error_status() {
+    let o2 = O2::start().await;
+    o2.folders(&[(ROOT, "/", 0), (FOTOS, "Fotos", ROOT)]).await;
+    o2.media(json!([])).await;
+    // Just made: SAPI says MED-1017, with a 400, then deletes.
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .and(query_param("action", "softdelete"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"code": "MED-1017", "message": "Media not validated"}
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .and(query_param("action", "softdelete"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"success": "ok"})))
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args(["rm", "-r", "/Fotos", "-y"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn an_outage_answer_to_the_folder_list_is_the_servers_failure() {
+    let o2 = O2::start().await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .and(query_param("action", "get"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "error": {"code": "FOL-1000", "message": "Unknown error"}
+        })))
+        .mount(&o2.server)
+        .await;
+    let out = o2.cmd().args(["ls", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
+    assert_eq!(json_out(&out)["error"]["code"], "server_error");
+}
+
 #[test]
 fn test_variables_go_together() {
     let dir = tempfile::tempdir().unwrap();

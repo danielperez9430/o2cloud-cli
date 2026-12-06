@@ -251,6 +251,12 @@ mod tests {
             (e.code(), e.exit_code(), e.retryable()),
             ("server_error", 7, true)
         );
+        let e = O2Error::api_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "x");
+        assert_eq!(e.code(), "server_error");
+        let e = O2Error::api_status(reqwest::StatusCode::NOT_IMPLEMENTED, "x");
+        assert_eq!(e.code(), "server_error");
+        let e = O2Error::api_status(reqwest::StatusCode::from_u16(499).unwrap(), "x");
+        assert_eq!(e.code(), "api_error");
         let e = O2Error::api_status(reqwest::StatusCode::TOO_MANY_REQUESTS, "x");
         assert_eq!(e.code(), "server_error");
         let outage = O2Error::Api(ApiError {
@@ -279,6 +285,18 @@ mod tests {
             moved.to_string(),
             "API error: Get folders failed — while listing /x"
         );
+        // Wrapped with what it was doing: still the server's failure.
+        let wrapped = O2Error::api_status(reqwest::StatusCode::BAD_GATEWAY, "Delete failed")
+            .map_message(|e| format!("the old version couldn't be moved ({e}); nothing changed"));
+        assert_eq!((wrapped.code(), wrapped.exit_code()), ("server_error", 7));
+        assert_eq!(
+            wrapped.to_string(),
+            "API error: the old version couldn't be moved (API error: Delete failed); nothing changed"
+        );
+        // Not an API error: one without status or code.
+        let wrapped = O2Error::Stalled("stopped".into()).map_message(|e| format!("{e}!"));
+        assert_eq!((wrapped.code(), wrapped.sapi_code()), ("api_error", None));
+        assert_eq!(wrapped.to_string(), "API error: stopped!");
         assert_eq!(O2Error::Conflict("x".into()).exit_code(), 5);
         assert_eq!(O2Error::Partial("x".into()).exit_code(), 6);
         assert_eq!(O2Error::NotFound("x".into()).exit_code(), 3);
