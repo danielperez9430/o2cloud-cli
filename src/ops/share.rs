@@ -18,36 +18,39 @@ pub async fn share(
     let folder_name: HashMap<u64, String> =
         folders.iter().map(|f| (f.id, f.name.clone())).collect();
 
-    let (link, what, is_folder) = match resolve_item(target, &folders, &folder_name, &media)? {
-        Item::Folder(id) => {
-            if is_root_folder(id, &folders) {
-                return Err(O2Error::Invalid(
-                    "refusing to share the root folder (it would publish the whole account)".into(),
-                ));
+    let (link, what, is_folder, target_ids) =
+        match resolve_item(target, &folders, &folder_name, &media)? {
+            Item::Folder(id) => {
+                if is_root_folder(id, &folders) {
+                    return Err(O2Error::Invalid(
+                        "refusing to share the root folder (it would publish the whole account)"
+                            .into(),
+                    ));
+                }
+                let path = resolve_path(id, &folder_name, &folders);
+                (client.share_folder(id, auth).await?, path, true, vec![id])
             }
-            let path = resolve_path(id, &folder_name, &folders);
-            (client.share_folder(id, auth).await?, path, true)
-        }
-        Item::File(item) => (
-            client.share_files(&[item.id], auth).await?,
-            file_path(item, &folders, &folder_name),
-            false,
-        ),
-        Item::Parts(name, parts) => {
-            let ids: Vec<u64> = parts.iter().map(|p| p.id).collect();
-            let path = file_path(parts[0], &folders, &folder_name);
-            let path = path.strip_suffix(".001").unwrap_or(&path).to_string();
-            crate::info!(
-                "  {} is in {} parts: the link has them all, to download and join \
+            Item::File(item) => (
+                client.share_files(&[item.id], auth).await?,
+                file_path(item, &folders, &folder_name),
+                false,
+                vec![item.id],
+            ),
+            Item::Parts(name, parts) => {
+                let ids: Vec<u64> = parts.iter().map(|p| p.id).collect();
+                let path = file_path(parts[0], &folders, &folder_name);
+                let path = path.strip_suffix(".001").unwrap_or(&path).to_string();
+                crate::info!(
+                    "  {} is in {} parts: the link has them all, to download and join \
                  (`cat {}.0* > {}`, or 7-Zip)",
-                name,
-                ids.len(),
-                name,
-                name
-            );
-            (client.share_files(&ids, auth).await?, path, false)
-        }
-    };
+                    name,
+                    ids.len(),
+                    name,
+                    name
+                );
+                (client.share_files(&ids, auth).await?, path, false, ids)
+            }
+        };
 
     crate::info!(
         "✓ Public link created for {}{} — anyone with it can access it:",
@@ -55,11 +58,14 @@ pub async fn share(
         if is_folder { "/" } else { "" }
     );
     if json {
-        print_json(&serde_json::json!({
-            "id": link.id,
+        crate::output::item(&serde_json::json!({
+            "kind": "link",
+            "action": "shared",
+            "ids": [link.id],
             "url": link.url,
             "path": what,
-            "folder": is_folder,
+            "target_kind": if is_folder { "folder" } else { "file" },
+            "target_ids": target_ids,
         }));
     } else {
         println!("{}", link.url);
@@ -78,7 +84,7 @@ pub async fn share(
 pub async fn list_shares(client: &O2Client, auth: &AuthConfig, json: bool) -> Result<(), O2Error> {
     let links = client.list_links(auth).await?;
     if links.is_empty() && json {
-        print_json(&serde_json::json!([]));
+        crate::output::summary(serde_json::json!({ "links": 0 }));
         return Ok(());
     }
     if links.is_empty() {
@@ -97,20 +103,18 @@ pub async fn list_shares(client: &O2Client, auth: &AuthConfig, json: bool) -> Re
     };
 
     if json {
-        let links_json: Vec<_> = links
-            .iter()
-            .map(|link| {
-                serde_json::json!({
-                    "id": link.id,
-                    "url": link.url,
-                    "uses": link.usages,
-                    "folderid": link.folderid,
-                    "path": folder_of(link),
-                    "foldername": link.foldername,
-                })
-            })
-            .collect();
-        print_json(&serde_json::Value::Array(links_json));
+        for link in &links {
+            crate::output::item(&serde_json::json!({
+                "kind": "link",
+                "ids": [link.id],
+                "url": link.url,
+                "uses": link.usages,
+                "folderid": link.folderid,
+                "path": folder_of(link),
+                "name": link.foldername,
+            }));
+        }
+        crate::output::summary(serde_json::json!({ "links": links.len() }));
         return Ok(());
     }
 
@@ -140,6 +144,9 @@ pub async fn unshare(client: &O2Client, auth: &AuthConfig, target: &str) -> Resu
         if links.iter().any(|l| l.id == id) {
             client.delete_links(&[id], auth).await?;
             crate::info!("✓ Removed public link {}", id);
+            crate::output::item(&serde_json::json!({
+                "kind": "link", "action": "unshared", "ids": [id],
+            }));
             return Ok(());
         }
     }
@@ -163,6 +170,12 @@ pub async fn unshare(client: &O2Client, auth: &AuthConfig, target: &str) -> Resu
             }
             client.delete_links(&ids, auth).await?;
             crate::info!("✓ {} is no longer shared", path);
+            for link in ids {
+                crate::output::item(&serde_json::json!({
+                    "kind": "link", "action": "unshared", "ids": [link],
+                    "path": path.trim_end_matches('/'), "target_kind": "folder", "target_ids": [id],
+                }));
+            }
             Ok(())
         }
         Item::File(_) | Item::Parts(..) => Err(O2Error::Invalid(

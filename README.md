@@ -24,7 +24,7 @@
 - 🔗 **Share** files and folders with a public link, and remove it again
 - 🖼️ **Photos, videos and music** wherever they are, O2 Cloud's moments and places, and thumbnails
 - 🩹 **Fix** files whose extension lies (a HEIC photo named `.jpg`) and JPEGs O2 Cloud rejects
-- 🧩 **For scripts and apps**: `--json`, `--json-lines` events and stable exit codes
+- 🧩 **For scripts and apps**: JSON output for every command (one object, or events as they happen) and stable exit codes
 
 ## 📦 Installation
 
@@ -167,7 +167,7 @@ o2cloud ls -l -s date -r       # with dates, newest first (-s sorts oldest first
 o2cloud ls -a -l -s added -r --limit 20   # the last 20 files added to the account
 o2cloud ls -s size -r --limit 10   # the 10 biggest files
 o2cloud ls -n '*.heic'         # only names matching a pattern
-o2cloud ls --json | jq '.files[].id'   # JSON for scripts
+o2cloud ls --json | jq '.items[].ids[0]'   # JSON for scripts
 o2cloud ls /Photos --folder-only      # fast on a large account (no subfolder totals)
 o2cloud ls --no-folder                # only the photos and videos the phone app uploaded
 o2cloud find invoice           # case-insensitive search
@@ -288,7 +288,7 @@ o2cloud fix ./photos --apply    # rename them and repair the JPEGs, keeping thei
 > **Shared links are public**: anyone with the URL can open the file or folder. Sharing the root folder is refused, since it would publish the whole account.
 
 - **Deletes go to the trash**, so they can be restored: `o2cloud trash` lists it and `o2cloud trash restore <id>` brings a folder (with everything in it) or a file back where it was. What is inside a trashed folder isn't listed on its own; it comes back with the folder. A folder comes back as `name (1)` if its place has a folder of that name again, and a file next to a newer one of its name (both kept). O2 Cloud deletes what is in the trash for good after a while (60 days; `quota` says it).
-- **An account can have at most 10,000 folders**, the root aside (creating one more fails with `FOL-1035`), and **folders in the trash count too** until they're deleted for good. `upload-dir` counts the folders an upload needs before starting: if they don't fit, it doesn't start (with `--dry-run`, it says so; its `--json-lines` summary has `new_folders`). Folders in the trash are freed with `o2cloud trash rm <id>` or `o2cloud trash empty`. Both ask first (or take `-y`) and can't be undone. `trash rm` takes only IDs the trash lists right then and that aren't in use, as O2 Cloud would delete anything given to it; if the same ID is a folder and a file there, say `folder:<id>` or `file:<id>`.
+- **An account can have at most 10,000 folders**, the root aside (creating one more fails with `FOL-1035`), and **folders in the trash count too** until they're deleted for good. `upload-dir` counts the folders an upload needs before starting: if they don't fit, it doesn't start (with `--dry-run`, it says so; its JSON summary has `new_folders`). Folders in the trash are freed with `o2cloud trash rm <id>` or `o2cloud trash empty`. Both ask first (or take `-y`) and can't be undone. `trash rm` takes only IDs the trash lists right then and that aren't in use, as O2 Cloud would delete anything given to it; if the same ID is a folder and a file there, say `folder:<id>` or `file:<id>`.
 - **Nothing is overwritten**: `download` never replaces a local file, and `mkdir`, `mv`, `cp` and `rename` refuse to make a second item with the same name in the same place.
 - **Running a transfer again carries on**: uploads skip what's already there, and downloads resume where they stopped.
 - **New uploads take up to a minute to show up** in listings. Their IDs work right away.
@@ -301,13 +301,13 @@ o2cloud fix ./photos --apply    # rename them and repair the JPEGs, keeping thei
 
 - **Files already there:** `upload`, `upload-dir` and `upload-zip` skip a file (or part) the target folder already has with the same name and size (the contents aren't compared), so running them again carries on where they stopped. A file there with the same name but another size (whole, or in parts, also when it crossed the 4 GB part size) is a conflict, settled by `--on-conflict`:
   - `ask` (the default at a terminal): shows both copies' size and date and asks: overwrite, skip, overwrite all, skip all, or quit. `upload-dir` asks everything before uploading anything, so the run then goes on by itself.
-  - `fail` (the default otherwise, e.g. in a script, an app, or with the messages sent to a file): doesn't upload it and ends with exit code 5. With `--json` the entry has `"action": "conflict"`, the local `size` and `modified`, and `cloud` with the cloud copy's `id` (or `parts`), `size` and `modified`, so an app can ask its user and run it again with `overwrite` or `skip`.
-  - `skip` (or `--skip-existing`): leaves the cloud's copy alone (`"action": "differs"`).
+  - `fail` (the default otherwise, e.g. in a script, an app, or with the messages sent to a file): doesn't upload it and ends with exit code 5. In JSON the item has `"action": "conflict"`, the local `size` and `modified`, and `existing` with the cloud copy's `ids`, `size` and `modified`, so an app can ask its user and run it again with `overwrite` or `skip`.
+  - `skip`: leaves the cloud's copy alone (`"action": "skipped"`, `"reason": "differs"`).
   - `overwrite`: uploads the new version, and once that worked moves the old one to the trash and gives the new one its name (`"action": "updated"`, with `replaced`).
   - `duplicate`: uploads everything anyway, as before 1.0: O2 Cloud keeps both, naming the new one `name (1)`, and files already there are uploaded again.
 - **`upload-dir --update`** also uploads files that changed locally: another size, or a modification date more than 2 seconds newer than the one the cloud's copy was uploaded with. It uploads the new version first, and only when that worked moves the old one to the trash and gives the new one its name, so a failed upload leaves the old version alone. A file older locally than in the cloud is left alone, even if its size differs: `--update` never puts an older version over a newer one. `overwrite` and `--update` also replace a file of the same size that is newer locally (a container or database that changed in place). Files are compared by name, size and date, not contents. `--dry-run` shows what it would do: worth running first on a large folder.
-- **An upload O2 Cloud doesn't answer may still have gone up.** When O2 Cloud answers `502`/`504` once the whole file (or part) was sent, the connection dies waiting for the answer, or the answer can't be read, the file may be stored all the same (seen listed minutes after a `504`). Instead of failing, `upload`, `upload-dir` and `upload-zip` wait for it to show up in its folder: 2 minutes, plus 4 per GB, up to 20 (`O2CLOUD_LANDED_WAIT` sets it, in seconds). It's taken as the file only if it has its name, size and date and was uploaded after it was sent (never an old copy being replaced); then the run carries on. If it doesn't show up, the run fails as before, saying to wait a while before running again; after two such waits in vain in one run, the rest aren't waited for. `--json-lines` has a `waiting` event (`reason: "unanswered"`, `patience_s`).
-- **`upload-zip` keeps its zip until the upload is done.** It builds the `.zip` in a folder of its own (`O2CLOUD_ZIP_DIR`, or the user's cache folder: `~/Library/Caches/o2cli/zips` on macOS, `~/.cache/o2cli/zips` on Linux, `%LOCALAPPDATA%\o2cli\zips` on Windows) and deletes it once it is up. If the upload fails (a big zip goes up in parts, and O2 Cloud can answer an error at the end of one), the zip is kept, and the message says where: running the same `upload-zip` again, with the directory unchanged (the same files, sizes and dates), uploads that very zip and skips the parts already up, instead of zipping again. If the directory changed, it zips again and says so; the parts of the old zip then are another version (a conflict, as for any file). `--discard` deletes the kept zip (even once the directory is gone); one kept over 30 days, or left half-written by a run cut short over 2 days ago, is deleted by the next `upload-zip`. A directory that holds that folder (`upload-zip ~`) is zipped without it. `O2CLOUD_ZIP_DIR` must be a folder only you can change. Files already compressed (photos, videos, music, archives, Office documents) are stored as they are instead of compressed again, which is much faster. In `--json`, `local` is the zip's path in that folder; `--json-lines` has `zipping` (`files`, `bytes`) and `zipped` (`path`, `size`) events, and `zip_kept` (`path`, `size`) when it's kept.
+- **An upload O2 Cloud doesn't answer may still have gone up.** When O2 Cloud answers `502`/`504` once the whole file (or part) was sent, the connection dies waiting for the answer, or the answer can't be read, the file may be stored all the same (seen listed minutes after a `504`). Instead of failing, `upload`, `upload-dir` and `upload-zip` wait for it to show up in its folder: 2 minutes, plus 4 per GB, up to 20 (`O2CLOUD_LANDED_WAIT` sets it, in seconds). It's taken as the file only if it has its name, size and date and was uploaded after it was sent (never an old copy being replaced); then the run carries on. If it doesn't show up, the run fails as before, saying to wait a while before running again; after two such waits in vain in one run, the rest aren't waited for. `--format jsonl` has a `waiting` event (`reason: "unanswered"`, `patience_s`).
+- **`upload-zip` keeps its zip until the upload is done.** It builds the `.zip` in a folder of its own (`O2CLOUD_ZIP_DIR`, or the user's cache folder: `~/Library/Caches/o2cli/zips` on macOS, `~/.cache/o2cli/zips` on Linux, `%LOCALAPPDATA%\o2cli\zips` on Windows) and deletes it once it is up. If the upload fails (a big zip goes up in parts, and O2 Cloud can answer an error at the end of one), the zip is kept, and the message says where: running the same `upload-zip` again, with the directory unchanged (the same files, sizes and dates), uploads that very zip and skips the parts already up, instead of zipping again. If the directory changed, it zips again and says so; the parts of the old zip then are another version (a conflict, as for any file). `--discard` deletes the kept zip (even once the directory is gone); one kept over 30 days, or left half-written by a run cut short over 2 days ago, is deleted by the next `upload-zip`. A directory that holds that folder (`upload-zip ~`) is zipped without it. `O2CLOUD_ZIP_DIR` must be a folder only you can change. Files already compressed (photos, videos, music, archives, Office documents) are stored as they are instead of compressed again, which is much faster. In JSON, `local` is the zip's path in that folder; `--format jsonl` has `phase` events: `zipping` (`files`, `bytes`), `zipped` (`local`, `size`), and `zip_kept` when it's kept.
 - **Uploaded moments ago:** `upload`, `upload-zip` and `upload-dir` remember what this computer uploaded and wait (up to 2 minutes) for it to be listed before deciding, so running them again right away, for example after the session expired, doesn't upload those files twice. Files uploaded from elsewhere moments ago may still not be seen.
 - **Skipped:** `upload-dir` skips hidden files and folders (`.git`, `.DS_Store`…), because O2 Cloud rejects them, and the files the OS keeps for itself (`Thumbs.db`, `desktop.ini`, `$RECYCLE.BIN`…). `upload-zip` includes them inside the zip. It doesn't send empty `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp` or `.heic` files either (O2 Cloud rejects empty images); other empty files are uploaded.
 - **Symlinks:** links to files are followed; links to folders are skipped with a warning, so a link back to a parent folder can't cause an endless loop. A link to something that no longer exists is skipped.
@@ -331,7 +331,7 @@ Once the uploads are done, what the cloud folder has and the directory no longer
 - Before deleting, it asks O2 Cloud's change log (after 10 s: it takes a few seconds to show a change) what changed in the account since the plan, besides this run's uploads. A file changed, moved or renamed meanwhile isn't deleted; and if anything changed, no folder is deleted, as a new or moved file could be inside. Folders are deleted like `rm -r`. Something uploaded elsewhere in the last seconds before a folder is deleted can still go with it, to the trash.
 - More than 1,000 files and folders, or without `--delete-max` more than half the cloud folder's files, stops the run before anything is uploaded; `--delete-max <n>` allows up to `n` (and then the half rule doesn't apply). If the second plan is over the limit, nothing is deleted.
 - Two local names O2 Cloud would store as one (`a😀.jpg` and `a.jpg`, or `"a.jpg"` and `a.jpg`), or that differ only in how their accents are encoded: the upload goes on, but nothing is deleted, as which cloud copy is which can't be told. A directory with no files, or whose own name has emoji or quotes around it, is refused.
-- Whenever deletions are held back for one of these reasons, it says why and the run ends as partial (exit code 6); the `--json-lines` summary has the reasons in `delete_withheld`.
+- Whenever deletions are held back for one of these reasons, it says why and the run ends as partial (exit code 6); the JSON summary has the reasons in `delete_withheld`.
 - `--delete` doesn't go with `--ext`. `--dry-run -v` lists what it would delete; each deletion is also said as it happens.
 
 </details>
@@ -378,15 +378,37 @@ Once the uploads are done, what the cloud folder has and the directory no longer
 
 ## 🧩 For scripts and apps
 
-Most commands take `--json` and print one JSON value to stdout; progress messages go to stderr. `upload`, `upload-dir`, `upload-zip`, `download` and `download-dir` can instead print events as they happen with `--json-lines`. Every error is `Error: …` on stderr and, with `--json`, also a JSON value on stdout:
+Every command takes `--format json` (or `--json`): one JSON object on stdout for the run, written as it goes, so a listing of the whole account doesn't wait for (or hold in memory) all of it. `--format jsonl` (or `--json-lines`) prints one JSON object per line as things happen, for an app following a transfer. Messages and progress go to stderr. The full format, field by field, is in [docs/SCHEMA.md](docs/SCHEMA.md); `o2cloud capabilities --json` says which version of it this binary prints, and its commands.
+
+```console
+$ o2cloud upload ./movie.mkv /Videos --json 2>/dev/null | jq .
+{
+  "schema": 2,
+  "command": "upload",
+  "run": "3fa9c1d2",
+  "items": [
+    { "kind": "file", "action": "uploaded", "ids": [1234567890], "name": "movie.mkv",
+      "path": "/Videos/movie.mkv", "folderid": 12345678, "local": "/home/ana/movie.mkv",
+      "size": 1048576, "sha256": "9f2c…" }
+  ],
+  "summary": { "files": 1, "uploaded": 1, "updated": 0, "skipped": 0, "conflict": 0, "failed": 0, "bytes": 1048576 }
+}
+```
+
+- `items`: one per file, folder, link… listed or acted on. The same names mean the same everywhere: `kind`, `action` (what was done: `uploaded`, `skipped`, `deleted`…), `reason` (why it was skipped: `same`, `older`, `differs`, `empty`), `ids` (always a list: several for a file stored in parts), `name`, `path` (in the cloud), `folderid`, `local` (on this computer, absolute), `rel` (inside the directory transferred), `size`, and dates in ISO 8601 UTC.
+- `summary`: counts and totals.
+- `error`: only when the run failed, after the items it got through. A run that fails halfway still gives every file's outcome; a file that failed has its own `error`.
+- A dry run (`--dry-run`) has `"dry_run": true` and uses the same words for what it would do.
 
 ```json
-{ "error": { "code": "session_expired", "message": "Session expired: …", "retryable": false, "exit_code": 4, "run": "3fa9c1d2" } }
+{ "code": "server_error", "message": "…", "retryable": true, "status": 502, "sapi_code": null, "exit_code": 7, "run": "3fa9c1d2" }
 ```
+
+An error says what kind it is (`code`), whether trying again may work (`retryable`), and what O2 Cloud answered: its HTTP `status` and SAPI code (`sapi_code`, such as `MED-1017`), `null` when there was none. A mistake in the command line itself comes out the same way (`invalid`, exit 2) when a JSON format was asked for.
 
 When the session has expired, the login window only opens by itself at a terminal. A script or an app gets exit code 4, and logs in with `o2cloud login` when it chooses (set `O2CLOUD_LOGIN_WINDOW=1` to open it anyway).
 
-> **Upgrading from 0.x?** 1.0 changed exit codes, errors with `--json`, the login window and uploads of files already in the cloud: see [MIGRATING.md](MIGRATING.md).
+> **Upgrading from 1.x?** 2.0 changed the JSON output (schema 2) and dropped flags kept for old scripts: see [MIGRATING.md](MIGRATING.md).
 
 <details>
 <summary><b>🚦 Exit codes</b></summary>
@@ -401,62 +423,59 @@ When the session has expired, the login window only opens by itself at a termina
 | `5` | Conflict: something with that name is already there | `conflict` |
 | `6` | Some files of a run failed and the rest were done: run it again, what's already there is skipped | `partial_failure` |
 | `7` | The network or O2 Cloud failed: worth trying again later | `network`, `server_error`, `bad_response` |
+| `130` | Cancelled: Ctrl-C, SIGTERM, or a confirmation answered no | `cancelled` |
 
-`retryable` is `true` for 6 and 7. Exit codes are the same with `--json-lines`.
+`retryable` is `true` for 6 and 7. A cancelled run still ends its JSON: the object (or the `end` event) with `cancelled`.
 
 </details>
 
 <details>
-<summary><b>📡 <code>--json-lines</code> events</b></summary>
+<summary><b>📡 <code>--format jsonl</code> events</b></summary>
 
 ```json
-{"event":"start","command":"upload-dir","files":3,"bytes":40000004,"schema":1,"run":"3fa9c1d2"}
-{"event":"progress","local":"big.bin","bytes":8126464,"size":20000000}
-{"event":"file","local":"big.bin","action":"uploaded","ids":[1615362889],"id":1615362889,"size":20000000,"sha256":"9f2c…"}
-{"event":"summary","files":3,"uploaded":3,"skipped":0,"conflicts":0,"failed":0}
+{"event":"start","schema":2,"command":"upload-dir","run":"3fa9c1d2","dry_run":false,"files":3,"bytes":40000004}
+{"event":"progress","rel":"big.bin","bytes":8126464,"size":20000000}
+{"event":"item","kind":"file","action":"uploaded","ids":[1615362889],"name":"big.bin","rel":"big.bin","size":20000000,"sha256":"9f2c…"}
+{"event":"end","summary":{"files":3,"uploaded":3,"skipped":0,"conflict":0,"failed":0}}
 ```
 
-- `start` opens the run, with `files`, `bytes` and the format's version, `schema`.
+- `start` opens the run, with `files` and `bytes` when known, and the format's version, `schema`.
+- `item` is an item, as in `--format json`. A file uploaded whole in this run has its `sha256`, computed while it's read to be sent.
 - `progress` comes at most four times a second per file, with the bytes moved so far.
-- `file` is the same entry `--json` gives. It has `ids` (always a list) and, for a file uploaded whole in this run, its `sha256`, computed while it's read to be sent.
-- `retry` says the server was busy, failing or still processing a file, and the request (or an upload) goes again.
-- `waiting` says a replacement is waiting for O2 Cloud to finish checking the cloud copy (one uploaded moments ago), up to 2 minutes, with the file's `name`.
-- `summary` gives the counts.
-- `error` closes a run that failed, as in `--json`.
+- `retry`: a request goes again, with `reason` (`busy`, `server`, `connection`, `validating`, `outage`), `attempt`, `wait_ms`, `status` and `sapi_code`.
+- `waiting`: a file waited for, with `name` and `reason` (`validating`: O2 Cloud is still checking it; `unanswered`: an upload not answered, waited for to show up, `patience_s`).
+- `phase` (`upload-zip`): `zipping`, `zipped`, and `zip_kept` when the zip stays for the next run.
+- `end` is always the last line, also for a run that failed or was cancelled: its `summary`, and `error` if it failed.
 
 </details>
 
 <details>
-<summary><b>📋 JSON fields of each command</b></summary>
+<summary><b>📋 What each command lists</b></summary>
 
-```console
-$ o2cloud upload ./movie.mkv --json 2>/dev/null
-{ "id": 1234567890, "name": "movie.mkv", "folderid": 12345678, "size": 1048576 }
-$ o2cloud mkdir -p /Backups --json 2>/dev/null
-{ "id": 12345679, "path": "/Backups", "created": false }
-```
+Use the IDs in scripts: a new upload takes up to a minute to show up in `ls`, `find` and paths, but `rm`, `mv`, `rename`, `cp`, `share` and `download` accept its ID right away (waiting a few seconds for the server if needed).
 
-- `ls`: `path`, `folders` (`id`, `name`, and the `files` and `size` they hold, `null` with `--folder-only`) and `files` (`id`, `name`, `size`, `date`, `added`). `date` is when the file was taken or created (else when it was uploaded), `added` when it was added to the account, as the web's "added date" (a rename or move doesn't change it; a copy is added when it's made). `ls -a --json` is a list of files with their `path`.
-- `find`: `folders` (`id`, `name`, `path`) and `files` (`id`, `name`, `size`, `date`, `added`, `path`), as in `ls --json`.
-- `upload` and `upload-zip`: one object for one file, a list for several: `local` (the path given), `name`, `folderid`, `size`, `action` (`uploaded`, `skipped` if it was already there, `updated` with `replaced`, `differs`, `conflict` with `cloud` and `modified`, or `failed` with `error` for one of several), `ids` (always a list), `skipped`, and `id` (or `parts`, one ID per part, for a file uploaded in parts). If a single file fails (other than a conflict), there's no entry: stdout has the JSON error instead. Use the IDs in scripts: a new upload takes up to a minute to show up in `ls`, `find` and paths, but `rm`, `mv`, `rename`, `cp`, `share` and `download` accept its ID right away (waiting a few seconds for the server if needed).
-- `upload-dir`: an array with one object per file: `local` (its path inside the directory), `name`, `folderid`, `size`, `skipped`, and `id` (or `parts`), or `error` if that file failed. An empty image isn't sent: it has `"skipped": true, "empty": true` and no `id`. Each entry also has `ids` (always a list) and `action`: `uploaded`, `skipped`, `empty`, `failed`, `differs` (another size than in the cloud, left alone with `--on-conflict skip`), `conflict` (another size, not uploaded), `updated` (plus `replaced`, the IDs of the old version now in the trash) or, with `--update`, `older`. An `older` entry has the cloud copy's `id`, and a `differs` entry its `id`, or `parts` if it's in parts. With `--dry-run` the entries have `"dry_run": true`, no `skipped`, and `action` is what it would do: `upload`, `update` (plus `replaces`), `resume`, `unchanged`, `differs`, `conflict`, `older`, `empty`, or `failed` for a file beyond O2 Cloud's limits; `folderid` is `null` for a folder that doesn't exist yet. With `--delete`, each file or folder moved to the trash has an entry with `action` `deleted` (`delete` with `--dry-run`, `failed` with an `error`), `cloud` (its path inside the uploaded folder), `id`, `folder` (`true` for a folder), `files` (how many files it held) and `folders` (how many folders, itself included); the `--json-lines` summary adds `deleted`, `deleted_folders`, `delete_failed` and `delete_withheld` (why deletions were held back, if they were; `delete` and `delete_folders` with `--dry-run`). A file there more than once (its parts, or under its very name, all alike) has `duplicates` (the extra copies' IDs: with `--dry-run`, or those left in a real run) and `duplicates_trashed` when they went to the trash.
-- `download`: `id` (or `parts`, for a file uploaded in parts), `ids`, `name`, `path` (where it was saved, absolute), `size` and `"action": "downloaded"`.
-- `download-dir`: an array with one object per file: `id` (or `parts`), `name`, `cloud` (its path in the cloud), `local` (its path inside the output folder, with `/`), `path` (where it was saved), `folderid`, `size`, `action` (`downloaded`, `skipped` or `failed`), `error` if it failed, and `renamed: true` if its local name differs from the cloud one. `path` is relative if `-o` was. With `--dry-run`, the entries have `"dry_run": true` and `action` is what it would do with what's on disk: `download`, `resume` (a cut download it would carry on), `skipped` (already there) or `failed` (a local file of that name it won't overwrite).
-- `labels`: an array of labels: `id`, `name`, `kind` (`moment`, `place`, `person`, `album`), `origin` (O2 Cloud's: `flashback`, `event`, `geolocalized`, `face`, `omh`, `shared_label`), `count`, `date`, `cover` (the ID of its cover photo), `thumbnail` (its cover's, or its first photo's), `location` (`{"lat", "lon"}`, where that photo was taken, if it has GPS data; otherwise `null`) and `items` (the IDs of its photos and videos). `labels <label> --json` is one label with `files` (`id`, `name`, `size`, `date`, `path` — `/name` for files with no folder, such as the phone app's photos, and `null` only for one not listed yet —, `type` — `picture` or `video` —, `location`, `thumbnail` of about 320 px and `preview` of about 1440 px).
-- `media <kind>`: an array of files with `id`, `name`, `size`, `date`, `path`, `type` (`picture`, `video`, `audio`, `file`), `location`, `thumbnail`, `preview`, `url` (opens or streams the file; signed like the thumbnails) and, for music, `duration` in seconds and the song's tags: `title`, `artist`, `album`, `track` (a number) and `genre` (`null` where the file has none).
-- `thumbnails`: an array with one entry per ID that exists, in the order given: `id`, `type` (`picture`, `video`, `audio`, `file`), `thumbnail` (about 320 px) and `preview` (about 1440 px), `null` for files without them (audio, documents other than PDFs, and files O2 keeps as plain files, such as `.bmp` or `.3gp`). A file uploaded seconds ago may be left out while O2 processes it (a document for some 5–10 s); ask again later.
+- `ls`: the folder's subfolders (`kind: "folder"`, with `files` and `size`, what they hold; `null` with `--folder-only`), then its files: `ids`, `name`, `path`, `folderid`, `size`, `date`, `added`. `date` is when the file was taken or created (else when it was uploaded), `added` when it was added to the account, as the web's "added date" (a rename or move doesn't change it; a copy is added when it's made). The summary has `path`, `folders`, `files`, `bytes` and `total` (how many match, before `--limit`). `ls -a`: every file under the folder. `--tree` is for people only.
+- `find`: the folders and files whose name has the text, as in `ls`; the summary has `query`.
+- `upload`, `upload-zip`: an item per file, the same for one file as for several. `action` is `uploaded`, `updated` (with `replaced`, the IDs of the old version now in the trash), `skipped` (with `reason`), `conflict` (with `existing`: the cloud copy's `ids`, `size` and `modified`, and the local `modified`) or `failed` (with `error`). `upload-zip`'s `local` is the zip, and its summary has `zip` (`local`, `size`, `kept`).
+- `upload-dir`: as `upload`, with `rel` (the path inside the directory). `skipped` has `reason` `same`, `older` (with `--update`), `differs` (another size, left alone with `--on-conflict skip`) or `empty` (an empty image, not sent). A file beyond O2 Cloud's limits is `failed`. With `--dry-run`, what it would do (`ids` is empty for what isn't there yet, and `folderid` `null` for a folder that doesn't exist yet). With `--delete`, each file or folder moved to the trash is an item with `action` `deleted` (or `failed`), `path`, `files` (how many files it held) and `folders` (how many folders, itself included); the summary adds `deleted`, `deleted_folders`, `delete_failed` and `delete_withheld` (why deletions were held back, if they were). The summary also has `not_done` (files left when the session expired), `beyond_limits` and `new_folders`. A file there more than once (its parts, or under its very name, all alike) has `duplicates` (the extra copies' IDs) and `duplicates_trashed` when they went to the trash.
+- `download`: the file, `action: "downloaded"`, with `local` (where it was saved).
+- `download-dir`: an item per file: `action` `downloaded`, `skipped` (`reason: "same"`, already there) or `failed` (a local file of that name it won't overwrite, or an error), `path`, `local`, `rel`, and `renamed: true` if its local name differs from the cloud one. With `--dry-run`, what it would do with what's on disk, `resumed` for a cut download it would carry on.
+- `labels`: an item per label: `kind: "label"`, `ids`, `name`, `label_kind` (`moment`, `place`, `person`, `album`), `origin` (O2 Cloud's: `flashback`, `event`, `geolocalized`, `face`, `omh`, `shared_label`), `count`, `date`, `cover` (the ID of its cover photo), `thumbnail` (its cover's, or its first photo's), `location` (`{"lat", "lon"}`, where that photo was taken, if it has GPS data; otherwise `null`) and `items` (the IDs of its photos and videos). `labels <label>`: its files (`path` is `/name` for files with no folder, such as the phone app's photos, and `null` only for one not listed yet; `type` `picture` or `video`, `location`, `thumbnail` of about 320 px and `preview` of about 1440 px), with the label in the summary.
+- `media <kind>`: its files, with `type` (`picture`, `video`, `audio`, `file`), `location`, `thumbnail`, `preview`, `url` (opens or streams the file; signed like the thumbnails) and, for music, `duration` in seconds and the song's tags: `title`, `artist`, `album`, `track` (a number) and `genre` (`null` where the file has none).
+- `thumbnails`: an item per ID that exists, in the order given: `ids`, `type`, `thumbnail` (about 320 px) and `preview` (about 1440 px), `null` for files without them (audio, documents other than PDFs, and files O2 keeps as plain files, such as `.bmp` or `.3gp`). A file uploaded seconds ago may be left out while O2 processes it (a document for some 5–10 s); ask again later.
 - Thumbnail and file URLs (`thumbnail`, `preview`, `url`) are signed: they open without the session for a while (a request with no `User-Agent` gets a 403; browsers always send one). Treat them like the photos themselves.
-- `fix`: an array with one object per file (or folder) with a problem: `path`, `problem` (`name`, `extension`, `mislabelled` or `damaged`), `fixed`, and `error` if renaming or repairing it failed. A `name` entry has `stored_as` (what O2 Cloud keeps it as) and `rename_to` (`null` if nothing would be left), plus `named_as` and `is` if its extension is wrong too; an `extension` entry has `named_as`, `is` and `rename_to`; the others have `chunks`.
-- `mkdir`: `id`, `path`, and `created` (`false` when `-p` found it already there).
-- `cp`: `id` of the copy, `name`, `folderid`, `path`, and `source` (the original's ID); for a file in parts, `parts` and `source_parts` instead of `id` and `source`.
-- `share`: `id` and `url` of the link, `path`, and `folder` (`true` for a folder; its `id` is what `unshare` takes).
-- `shares`: an array of links: `id`, `url`, `uses`, `folderid`, `path` and `foldername`.
-- `quota`: `quota`, `used`, `free`, `softdeleted` (in the trash; `used` counts it too), in bytes, `nolimit`, and `limits`, as O2 Cloud gives them (`null` if it doesn't): `trash_expiry_minutes` (how long the trash keeps things), `folder_move_items` and `folder_delete_items` (the most items a folder move or delete takes) and `max_upload_mb`.
-- `trash`: `items`, each with `id`, `kind` (`folder`, `file`, or `unknown` for something this version can't handle), `name`, `mediatype` (`picture`, `video`, `audio`, `file`; `null` for a folder), `size` (`null` for a folder), `deleted` and `deleted_ms` (when it was moved there), `expires` and `expires_ms` (when O2 Cloud deletes it for good, `null` if unknown) and `origin`; then `folders` and `files` (how many), `trash_size` (bytes, from `quota`: it includes what is inside trashed folders, so it isn't the sum of `size`), `trash_expiry_minutes` and `truncated` (`true` if the listing stopped early). O2 Cloud doesn't say where an item was.
-- `trash restore`: `restored` (`id`, `kind`, `name` — the name it has now, `o2t (1)` for a renamed folder —, `folder_id` and `path` where it is now), `failed` (`id`, `kind`, `name`, `error`), `verified` (the trash was listed afterwards to check) and `warnings`. An ID not in the trash makes it do nothing (exit 3); some failing, exit 6.
-- `trash rm`: `deleted` and `failed` (as in `restore`), `verified` and `aborted` (`true`, with nothing deleted, when the question was answered no).
-- `trash empty`: `emptied`, `folders` and `files` (what the trash listed before: anything moved there meanwhile went too), `freed` and `trash_size` (bytes), `left` (items listed afterwards), `purged` (how many of those listed before O2 Cloud's empty left, then deleted one by one as `trash rm` does, each checked just before; `null` if the trash couldn't be listed again), `not_deleted` (those still there, with `id`, `kind`, `name` and `error`; exit 6 if any), `verified` and `aborted`.
-- `status`: `logged_in`, `phone`, `since`, `session` (`active`, `expired` or `unknown`), `renews_silently`, `login` (`app` for the login that renews without SMS, `web` otherwise), and `storage` (as in `quota`, or `null`).
+- `fix`: an item per file (or folder) with a problem: `local`, `problem` (`name`, `extension`, `mislabelled` or `damaged`), `action` (`found`, `fixed` with `--apply`, or `failed` with `error`). A `name` item has `stored_as` (what O2 Cloud keeps it as) and `rename_to` (`null` if nothing would be left), plus `named_as` and `is` if its extension is wrong too; an `extension` item has `named_as`, `is` and `rename_to`; the others have `chunks`.
+- `mkdir`: each folder of the path, `action` `created` or `exists`.
+- `cp`: the copy, `action: "copied"`, with `source_ids`.
+- `mv`, `rename`: the file or folder where it is now, `action` `moved` or `renamed` (`skipped` if it was already so), with `from` (`path`, `name`).
+- `rm`: each target, `action` `deleted` (to the trash) or `failed` (with `target`, as given, and `error`).
+- `share`: the link, `kind: "link"`, `ids` (what `unshare` takes), `url`, `path`, `target_kind` and `target_ids`. `unshare`: each link removed. `shares`: an item per link: `ids`, `url`, `uses`, `folderid`, `path` and `name`.
+- `quota`: the summary only: `quota`, `used`, `free`, `trash` (`used` counts it too), in bytes, `nolimit`, and `limits`, as O2 Cloud gives them (`null` if it doesn't): `trash_expiry_minutes` (how long the trash keeps things), `folder_move_items` and `folder_delete_items` (the most items a folder move or delete takes) and `max_upload_mb`.
+- `trash list` (or `trash`): an item per thing in the trash: `kind` (`folder`, `file`, or `unknown` for something this version can't handle), `ids`, `name`, `type` (`null` for a folder), `size` (`null` for a folder), `deleted` (when it was moved there), `expires` (when O2 Cloud deletes it for good, `null` if unknown) and `origin`. The summary has `folders`, `files`, `trash_size` (bytes, from `quota`: it includes what is inside trashed folders), `trash_expiry_minutes` and `truncated` (`true` if the listing stopped early). O2 Cloud doesn't say where an item was.
+- `trash restore`: each, `restored` (with the name it has now, `o2t (1)` for a renamed folder, `folderid` and `path`) or `failed`; the summary has `verified` (the trash was listed afterwards to check) and `warnings`. An ID not in the trash makes it do nothing (exit 3); some failing, exit 6.
+- `trash rm`: each, `purged` or `failed`. `trash empty`: what is still there afterwards (`failed`); the summary has `folders` and `files` (what the trash listed before: anything moved there meanwhile went too), `freed`, `trash_size`, `left`, `purged` (how many O2 Cloud's empty left and were deleted one by one), `failed` and `verified`. Answering no to either's question cancels (exit 130).
+- `status`: the account: `logged_in`, `phone`, `since`, `session` (`active`, `expired` or `unknown`), `renews_silently`, `login` (`app` for the login that renews without SMS, `web` otherwise); `storage` in the summary (as in `quota`, or `null`). `login` and `logout` say the account too.
+- `capabilities`: in the summary, `version`, `schema`, `formats`, `commands` and `features`.
 
 </details>
 
@@ -557,7 +576,7 @@ Community projects that use o2cloud-cli:
 
 - **[o2cloud-app](https://github.com/dcarnicer/o2cloud-app)** by [dcarnicer](https://github.com/dcarnicer): an unofficial desktop client for O2 Cloud / Movistar Cloud, built with Tauri on top of this CLI. It has folder views with thumbnails and previews, downloads of whole folders, and music by album.
 
-Building something on it? The `--json` and `--json-lines` output and the exit codes (see [For scripts and apps](#-for-scripts-and-apps)) are meant for apps. Open an issue or a pull request to have it listed here.
+Building something on it? The JSON output ([docs/SCHEMA.md](docs/SCHEMA.md)) and the exit codes (see [For scripts and apps](#-for-scripts-and-apps)) are meant for apps. Open an issue or a pull request to have it listed here.
 
 ## 📄 License
 

@@ -434,7 +434,13 @@ where
         match call().await {
             Err(e) if is_validating(&e) && attempt < VALIDATION_RETRIES => {
                 attempt += 1;
-                let fields = serde_json::json!({ "code": "MED-1017", "attempt": attempt });
+                let fields = crate::events::retry_fields(
+                    "validating",
+                    attempt,
+                    Some(VALIDATION_RETRY_DELAY),
+                    None,
+                    Some("MED-1017"),
+                );
                 crate::events::emit("retry", fields.clone());
                 crate::log::debug(
                     "retry",
@@ -1128,10 +1134,8 @@ impl O2Client {
                 {
                     let wait = backoff(dropped);
                     dropped += 1;
-                    let fields = serde_json::json!({
-                        "error": "connection", "attempt": dropped,
-                        "wait_ms": wait.as_millis() as u64,
-                    });
+                    let fields =
+                        crate::events::retry_fields("connection", dropped, Some(wait), None, None);
                     crate::events::emit("retry", fields.clone());
                     crate::log::info("retry", &format!("no answer ({e}); trying again"), fields);
                     tokio::time::sleep(crate::testing::wait(wait)).await;
@@ -1144,11 +1148,20 @@ impl O2Client {
             }
             let wait = busy_wait(&resp, retry);
             retry += 1;
+            let status = resp.status().as_u16();
             crate::events::emit(
                 "retry",
-                serde_json::json!({
-                    "status": resp.status().as_u16(), "attempt": retry, "wait_ms": wait.as_millis() as u64,
-                }),
+                crate::events::retry_fields(
+                    if matches!(status, 429 | 503) {
+                        "busy"
+                    } else {
+                        "server"
+                    },
+                    retry,
+                    Some(wait),
+                    Some(status),
+                    None,
+                ),
             );
             crate::log::info(
                 "retry",
@@ -1567,7 +1580,13 @@ impl O2Client {
             if !outage || retry >= READ_RETRIES {
                 return Ok((status, raw));
             }
-            let fields = serde_json::json!({ "code": "FOL-1000", "attempt": retry + 1 });
+            let fields = crate::events::retry_fields(
+                "outage",
+                retry + 1,
+                Some(Duration::from_secs(1 << retry)),
+                Some(status.as_u16()),
+                Some("FOL-1000"),
+            );
             crate::events::emit("retry", fields.clone());
             crate::log::info(
                 "retry",
@@ -2888,10 +2907,14 @@ impl O2Client {
             }
             let wait = busy_wait(&resp, retry);
             retry += 1;
-            let fields = serde_json::json!({
-                "status": resp.status().as_u16(), "attempt": retry,
-                "wait_ms": wait.as_millis() as u64, "name": meta.name,
-            });
+            let mut fields = crate::events::retry_fields(
+                "busy",
+                retry,
+                Some(wait),
+                Some(resp.status().as_u16()),
+                None,
+            );
+            fields["name"] = meta.name.clone().into();
             crate::events::emit("retry", fields.clone());
             crate::log::info(
                 "retry",

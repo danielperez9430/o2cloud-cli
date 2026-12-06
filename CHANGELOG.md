@@ -4,6 +4,37 @@ All notable changes to o2cloud-cli will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking (for programs reading the JSON; see MIGRATING.md)
+- JSON output, schema 2 (`docs/SCHEMA.md`): every command prints one
+  object, `{"schema":2,"command","run","items","summary","error"}`, with
+  the same names meaning the same everywhere: `ids` always a list (no
+  `id`/`parts`), `path` always in the cloud, `local` absolute and `rel`
+  inside the directory, `skipped` with a `reason` instead of `differs`,
+  `older`, `empty`, `unchanged`, and a dry run in the real run's words.
+  A run that fails halfway gives its items and then its error; a failed
+  file's error is an object. Compact, not indented.
+- Items are written as they come: `ls -a --json` on 300,000 files takes
+  0.4 s and 124 MB (1.9: 0.7 s and 458 MB), and a run that is killed
+  leaves what it did.
+- `--format human|json|jsonl` on every command (`--json` and
+  `--json-lines` are its aliases, and now global). Events: `start`,
+  `item`, `progress`, `retry` (one shape: `reason`, `attempt`,
+  `wait_ms`, `status`, `sapi_code`), `waiting`, `phase` (the zip's) and
+  `end`, always the last line.
+- Errors say the HTTP status and SAPI code O2 Cloud answered (`status`,
+  `sapi_code`). A mistake in the command line is an `invalid` error in
+  JSON when a JSON format was asked for.
+- Ctrl-C and SIGTERM end the run with `cancelled`, exit 130, closing the
+  JSON; so does answering no to a confirmation (`rm -r`, `trash rm`,
+  `trash empty`, Quit at an upload conflict), which exited 0 or 2.
+- Removed: `upload --skip-existing` (use `--on-conflict skip`),
+  `download-dir --skip-existing`, the `fix-jpeg` alias (`fix`),
+  `ls -s uploaded` (`-s added`) and `login --phone`.
+
+### Added
+- `o2cloud capabilities`: the version, JSON schema, formats and commands
+  of the binary, for apps.
+
 ### Changed
 - Faster and lighter on large accounts: the file list cache is now two
   files, its state (`media-cache.json`) and the files (`media-list.json`,

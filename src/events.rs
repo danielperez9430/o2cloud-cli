@@ -1,40 +1,20 @@
-//! `--json-lines`: what a transfer does, as it happens, for apps. One
-//! JSON object per line on stdout, each with `event`:
-//!
-//! - `start`: `command`, `files`, `bytes`, `schema` (this format's
-//!   version), `run`.
-//! - `progress`: a file's `local` (or `name`), `bytes` sent or received so
-//!   far and its `size`; at most every `PROGRESS_EVERY` per file.
-//! - `file`: a file done, as its `--json` entry (`action`, `ids`…) plus,
-//!   for an upload sent whole in this run, its `sha256`.
-//! - `retry`: the server was busy or failing and the request goes again.
-//! - `waiting`: a file waited for: `name`, `reason` (`validating`: O2
-//!   Cloud still checks it; `unanswered`: an upload sent whole but not
-//!   answered, waited for to show up, with `patience_s`).
-//! - `summary`: the counts at the end.
-//! - `zipping` (`upload-zip`): `files`, `bytes`, when it starts zipping;
-//!   `zipped`: `path`, `size`, when the zip is made; `zip_kept`: `path`,
-//!   `size`, when the upload failed and the zip stays for the next run.
-//! - `error`: the error a run ended with, as in `--json` (then the exit
-//!   code says what kind).
-//!
-//! stdout carries nothing else then; messages stay on stderr.
+//! Events of a transfer for programs (see `output` and `docs/SCHEMA.md`):
+//! each file done (`item`, in `--format json` too), and as it happens in
+//! `--format jsonl`, `progress`, `retry`, `waiting` and `phase`. This
+//! module tracks the file being transferred (its progress and SHA-256);
+//! `output` writes.
 
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-/// This format's version, in `start`; it changes only if a field changes
-/// meaning or goes.
-pub const SCHEMA: u64 = 1;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
 static ON: AtomicBool = AtomicBool::new(false);
-static OUT: Mutex<()> = Mutex::new(());
 
+/// Events are on: the output is for a program.
 pub fn enable() {
     ON.store(true, Ordering::Relaxed);
 }
@@ -43,20 +23,37 @@ pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// Print `fields` as an `event` line (only with `--json-lines`).
+/// An event, to `output`: `item` an item, `start` the run's start (with
+/// `files`, `bytes`), `summary` fields of the summary; the rest are
+/// events of `--format jsonl` only.
 pub fn emit(event: &str, fields: serde_json::Value) {
     if !on() {
         return;
     }
-    let mut record = serde_json::Map::new();
-    record.insert("event".into(), event.into());
-    if let serde_json::Value::Object(map) = fields {
-        record.extend(map);
+    match event {
+        "item" => crate::output::item(&fields),
+        "start" => crate::output::start(fields["files"].as_u64(), fields["bytes"].as_u64()),
+        "summary" => crate::output::summary(fields),
+        _ => crate::output::event(event, fields),
     }
-    let _guard = OUT.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{}", serde_json::Value::Object(record));
-    let _ = out.flush();
+}
+
+/// A `retry` event's fields: `reason` (`busy`, `server`, `connection`,
+/// `validating`, `outage`), `attempt`, `wait_ms`, `status`, `sapi_code`.
+pub fn retry_fields(
+    reason: &str,
+    attempt: impl Into<u64>,
+    wait: Option<Duration>,
+    status: Option<u16>,
+    sapi_code: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "reason": reason,
+        "attempt": attempt.into(),
+        "wait_ms": wait.map(|w| w.as_millis() as u64),
+        "status": status,
+        "sapi_code": sapi_code,
+    })
 }
 
 /// The file a transfer future is working on, for `progress` events and

@@ -1,8 +1,125 @@
+# Migrar
+
+- [De la 1.x a la 2.0](#migrar-de-la-1x-a-la-20): la salida JSON (esquema 2), opciones que se mantenían para scripts antiguos, quitadas.
+- [De la 0.x a la 1.0](#migrar-de-la-0x-a-la-10): códigos de salida, errores con `--json`, la ventana de acceso, archivos que ya están en la nube.
+
+> Read in English: [MIGRATING.md](MIGRATING.md)
+
+# Migrar de la 1.x a la 2.0
+
+La 2.0 no cambia nada para quien la usa en una terminal: comandos, opciones, mensajes y códigos de salida siguen igual, y también la sesión y los archivos que subiste (la caché se rehace una vez, sola). Cambia la salida JSON, para programas: una sola forma para todos los comandos (el esquema 2), escrita a medida que avanza. Si un script o una app lee `--json` o `--json-lines`, lee esta página. El formato completo está en [docs/SCHEMA.md](docs/SCHEMA.md). La 1.x sigue recibiendo arreglos en la rama `1.x`.
+
+## Resumen
+
+| Tema | 1.x | 2.0 | Qué hacer |
+|---|---|---|---|
+| [Forma](#una-forma-para-todos-los-comandos) | Un valor por comando: un objeto, una lista, o un objeto para un archivo | Siempre `{"schema":2,"command","run","items":[…],"summary":{…},"error"?}` | Leer `items` y `summary` |
+| [Qué comandos](#todos-los-comandos-los-dos-formatos) | `--json` en casi todos; `--json-lines` solo en transferencias | Los dos en todos (`--format json\|jsonl`) | Nada; `--json` y `--json-lines` siguen funcionando |
+| [IDs](#ids-rutas-y-acciones) | `id`, o `parts` para un archivo en partes, más `ids` | Solo `ids`, siempre una lista | Usar `ids` (`ids[0]` para un archivo entero) |
+| [Rutas](#ids-rutas-y-acciones) | `path` era a veces local (`download`, `download-dir`, `fix`) | `path` es siempre en la nube; `local`, en este ordenador (absoluta), y `rel`, dentro del directorio | Leer `local` para dónde está un archivo aquí |
+| [Acciones](#ids-rutas-y-acciones) | `differs`, `older`, `empty`, `unchanged` y `upload`/`update`/`resume`/`delete` en simulaciones | `skipped` con `reason`; una simulación usa las palabras de la ejecución real | Traducir las acciones antiguas (tabla abajo) |
+| [Errores](#errores) | Un texto por archivo fallido; el error de la ejecución en lugar de su resultado | Un objeto por archivo fallido (`code`, `message`, `retryable`, `status`, `sapi_code`); el error de la ejecución después de sus elementos | Leer `error.message`; mirar `error` en el objeto |
+| [Eventos](#eventos) | `start`, `file`, `summary`, `error`, eventos del zip | `start`, `item`, `end` (siempre el último), `phase`; `retry` con una sola forma | Renombrar los eventos que lees |
+| [Cancelar](#cancelar) | Ctrl-C cortaba sin salida; responder que no salía con `0` o `2` | `cancelled`, código `130`, y la salida se cierra | Tratar `130` como cancelado |
+| [Quitado](#quitado) | `--skip-existing`, `fix-jpeg`, `ls -s uploaded`, `login --phone` | Ya no existen (código `2`) | Usar `--on-conflict skip`, `fix`, `-s added` |
+| [Salida bonita](#una-forma-para-todos-los-comandos) | `--json` iba sangrado | Compacto | Pásalo por `jq` |
+
+## Una forma para todos los comandos
+
+La 1.x escribía lo que tenía cada comando: `ls --json` un objeto con `folders` y `files`, `ls -a --json` una lista, `upload --json` un objeto para un archivo y una lista para varios, y solo el error cuando fallaba un único archivo. La 2.0 escribe un objeto compacto para todos los comandos, con las claves en este orden:
+
+```json
+{"schema":2,"command":"ls","run":"3fa9c1d2","items":[…],"summary":{"path":"/Fotos","folders":1,"files":2,"bytes":40,"total":2}}
+```
+
+- `items`: lo listado o hecho, uno por archivo, carpeta, enlace, etiqueta… (en `ls`, primero las carpetas y después los archivos).
+- `summary`: recuentos y totales; lo que la 1.x tenía al lado de la lista (`path` en `ls`, `trash_size` en `trash`…) está aquí. `quota` y `capabilities` solo tienen resumen; el `softdeleted` de `quota` es `trash`.
+- `error`: solo si falla, al final.
+- `dry_run`: en los comandos con `--dry-run`.
+
+Los elementos se escriben según llegan: `ls -a --json` con 300.000 archivos tarda 0,4 s y usa 124 MB, donde la 1.9 tardaba 0,7 s y usaba 458 MB. Una ejecución que se mata deja los elementos hechos hasta entonces (al objeto le falta entonces su final).
+
+```sh
+# 1.x                                  # 2.0
+o2cloud ls --json | jq '.files[].id'   o2cloud ls --json | jq '.items[] | select(.kind=="file") | .ids[0]'
+o2cloud ls -a --json | jq '.[].path'   o2cloud ls -a --json | jq '.items[].path'
+o2cloud quota --json | jq .used        o2cloud quota --json | jq .summary.used
+```
+
+## Todos los comandos, los dos formatos
+
+`--format json` (alias `--json`) y `--format jsonl` (alias `--json-lines`) funcionan con todos los comandos, también `rm`, `mv`, `login` y `status`, donde la 1.x rechazaba `--json-lines` fuera de las transferencias. `--json` es ahora una opción global: puede ir en cualquier parte de la línea. `o2cloud capabilities --json` dice el esquema y los comandos del binario que tienes.
+
+## IDs, rutas y acciones
+
+| 1.x | 2.0 |
+|---|---|
+| `id`, `parts` | `ids` (siempre una lista; varios para un archivo en partes) |
+| `source`, `source_parts` (`cp`) | `source_ids` |
+| `folder_id` (`trash restore`) | `folderid` |
+| `folder: true` (`share`, entradas de `--delete`) | `kind: "folder"` (`target_kind` en `share`) |
+| `kind` de una etiqueta | `label_kind` (`kind` es `label`) |
+| `mediatype` (`trash`) | `type` |
+| `deleted_ms`, `expires_ms` (`trash`) | quitados: `deleted`, `expires` (ISO 8601) |
+| ruta `cloud` (`download-dir`, entradas de `--delete`) | `path` |
+| objeto `cloud` de un conflicto | `existing` (`ids`, `size`, `modified`) |
+| `path` donde se guardó un archivo (`download`, `download-dir`), `path` de `fix` | `local` (absoluta) |
+| `local` relativa al directorio (`upload-dir`, `download-dir`) | `rel`; `local` es absoluta |
+| `foldername` (`shares`) | `name` |
+| `skipped: true/false` | quitado: lo dice `action` |
+| `replaces` (simulación) | `replaced` |
+| listas `files` y `folders` (`ls`, `find`), listas `restored`/`deleted`/`not_deleted` (`trash`) | `items`, con `kind` y `action` |
+
+| `action` de la 1.x | `action` de la 2.0 |
+|---|---|
+| `differs` | `skipped`, `reason: "differs"` |
+| `older` | `skipped`, `reason: "older"` |
+| `empty` (o `empty: true`) | `skipped`, `reason: "empty"` |
+| `skipped` (ya estaba) | `skipped`, `reason: "same"` |
+| simulación `upload`, `update`, `resume` | `uploaded`, `updated`, `resumed` |
+| simulación `unchanged` | `skipped`, `reason: "same"` |
+| simulación `download`, `resume` | `downloaded`, `resumed` |
+| simulación `delete` de `--delete` | `deleted` |
+| `deleted` de `trash rm` | `purged` |
+| `created: true/false` de `mkdir` | `created` / `exists`, un elemento por carpeta de la ruta |
+
+Una simulación se dice una vez, en `dry_run: true` arriba, ya no en cada entrada.
+
+## Errores
+
+El error de la ejecución mantiene sus campos (`code`, `message`, `retryable`, `exit_code`, `run`) y añade `status` (el estado HTTP que respondió O2 Cloud) y `sapi_code` (su código, como `MED-1017`), `null` si no hubo. Va después de los elementos: una ejecución que falla a medias (código 6) tiene el resultado de cada archivo y después el error, donde la 1.x solo tenía la lista. Un único `upload` que falla también tiene su elemento. El `error` de un archivo fallido es un objeto con esos mismos campos, sin `exit_code` ni `run`: lee `error.message` donde la 1.x tenía el texto. Un error en la línea de comandos (una opción que no existe) es un error `invalid` en el formato pedido, código 2, donde la 1.x solo escribía el texto de clap en stderr.
+
+## Eventos
+
+| 1.x | 2.0 |
+|---|---|
+| `start` (`schema: 1`) | `start` (`schema: 2`, `dry_run` si el comando lo tiene) |
+| `file` | `item` |
+| `summary`, y `error` si falló | `end`, con `summary` y `error`; siempre la última línea, también cuando la ejecución falla antes de empezar o se cancela |
+| `progress` con `local` o `name` | `progress` con `rel` (comandos de directorio) o `local` |
+| `retry` con cuatro formas (`code`, `error`, `status`…) | `retry`: `reason`, `attempt`, `wait_ms`, `status`, `sapi_code` |
+| `waiting` con `code` | `waiting` con `sapi_code` |
+| `zipping`, `zipped`, `zip_kept` (`path`) | `phase` con `phase: "zipping"`… (`local`) |
+
+## Cancelar
+
+Ctrl-C o SIGTERM terminan ahora la ejecución con `cancelled`: el objeto JSON (o el evento `end`) se cierra con ese error, y el código de salida es `130`. Responder que no a una confirmación (`rm -r`, `trash rm`, `trash empty`, salir en un conflicto de subida) también cancela: código `130`, donde la 1.x salía con `0` (con `aborted: true`) o `2`.
+
+## Quitado
+
+| 1.x | 2.0 |
+|---|---|
+| `upload --skip-existing` | `--on-conflict skip` |
+| `download-dir --skip-existing` (no hacía nada desde la 1.0) | nada: lo que ya está se salta |
+| `fix-jpeg` | `fix` |
+| `ls -s uploaded` | `ls -s added` |
+| `login --phone` (no hacía nada desde la 1.0) | nada: el número va en la ventana de acceso |
+
+Los tres tipos de acceso se mantienen: la ventana de acceso (web), el acceso avanzado que se renueva sin SMS (app), y `--jsessionid`/`--validationkey` (una sesión tuya).
+
 # Migrar de la 0.x a la 1.0
 
 La 1.0 cambia algunos comportamientos por defecto para que la CLI sea más segura y más fácil de usar desde scripts y apps. Casi todo el mundo solo notará que subir dos veces ya no crea copias. Si llamas a `o2cloud` desde un script u otro programa, lee esta página: aquí está todo lo que puede romper algo y qué hacer en cada caso.
-
-> Read in English: [MIGRATING.md](MIGRATING.md)
 
 ## Resumen
 

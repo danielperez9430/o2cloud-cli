@@ -204,6 +204,15 @@ pub fn run_id() -> &'static str {
     LOGGER.get().map_or("", |l| l.run.as_str())
 }
 
+/// This run's ID for JSON: null before the run has one (a mistake in the
+/// command line).
+pub fn run_json() -> serde_json::Value {
+    match run_id() {
+        "" => serde_json::Value::Null,
+        id => id.into(),
+    }
+}
+
 /// This run's log file, if it has one.
 pub fn path() -> Option<&'static PathBuf> {
     LOGGER.get().and_then(|l| l.path.as_ref())

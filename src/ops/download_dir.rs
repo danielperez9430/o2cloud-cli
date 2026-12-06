@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{file_parts, made_by_cli, print_json, resolve_target, Tree};
+use super::{file_parts, made_by_cli, resolve_target, Tree};
 use crate::api::{MediaItem, O2Client};
 use crate::config::AuthConfig;
 use crate::error::O2Error;
@@ -68,7 +68,6 @@ pub async fn download_dir(
     target: &str,
     output: Option<PathBuf>,
     opts: &DownloadDirOptions,
-    json: bool,
 ) -> Result<(), O2Error> {
     let folders = client.get_all_folders(auth).await?;
     let folder_name: HashMap<u64, String> =
@@ -94,17 +93,7 @@ pub async fn download_dir(
         &opts.extensions,
         cfg!(windows),
     );
-    run_jobs(
-        client,
-        auth,
-        &tree.path(folder),
-        dirs,
-        jobs,
-        out_root,
-        opts,
-        json,
-    )
-    .await
+    run_jobs(client, auth, &tree.path(folder), dirs, jobs, out_root, opts).await
 }
 
 /// Download the photos and videos of a label (`media`, named `name`: a
@@ -117,11 +106,10 @@ pub async fn download_label(
     media: &[MediaItem],
     output: Option<PathBuf>,
     opts: &DownloadDirOptions,
-    json: bool,
 ) -> Result<(), O2Error> {
     let out_root = output.unwrap_or_else(|| PathBuf::from("."));
     let (dirs, jobs) = plan_flat(media, name, &opts.extensions, cfg!(windows));
-    run_jobs(client, auth, name, dirs, jobs, out_root, opts, json).await
+    run_jobs(client, auth, name, dirs, jobs, out_root, opts).await
 }
 
 /// The folder (`top`) and the files to download for a flat list of media
@@ -174,16 +162,10 @@ async fn run_jobs(
     mut jobs: Vec<Job<'_>>,
     out_root: PathBuf,
     opts: &DownloadDirOptions,
-    json: bool,
 ) -> Result<(), O2Error> {
     let total: u64 = jobs.iter().filter_map(|j| j.size).sum();
-    crate::events::emit(
-        "start",
-        serde_json::json!({
-            "command": "download-dir", "files": jobs.len(), "bytes": total,
-            "dry_run": opts.dry_run, "schema": crate::events::SCHEMA, "run": crate::log::run_id(),
-        }),
-    );
+    crate::output::set_dry_run(opts.dry_run);
+    crate::output::start(Some(jobs.len() as u64), Some(total));
     crate::info!(
         "→ {} {} ({}) — {} files, {} folders, into {}",
         if opts.dry_run {
@@ -224,26 +206,26 @@ async fn run_jobs(
     if opts.dry_run {
         // What the real run would do with what's on disk now.
         let (mut new, mut resume, mut there, mut in_the_way) = (0usize, 0usize, 0usize, 0usize);
-        let (mut to_get, mut entries) = (0u64, Vec::new());
+        let mut to_get = 0u64;
         for job in &jobs {
             let mut entry = job_json(job, &out_root);
-            entry["dry_run"] = true.into();
             let size = job.size.unwrap_or(0);
             let action = match local_state(job, &out_root, opts, &aliases) {
                 Local::Missing => {
                     crate::detail!("  + {}", job.cloud);
                     new += 1;
                     to_get += size;
-                    "download"
+                    "downloaded"
                 }
                 Local::Partial(have) => {
                     crate::detail!("  + {} (resumed)", job.cloud);
                     resume += 1;
                     to_get += size.saturating_sub(have);
-                    "resume"
+                    "resumed"
                 }
                 Local::Same => {
                     there += 1;
+                    entry["reason"] = "same".into();
                     "skipped"
                 }
                 Local::InTheWay => {
@@ -257,14 +239,12 @@ async fn run_jobs(
                             " (add --skip-existing to skip it)"
                         }
                     );
+                    entry["error"] = in_the_way_error().item_json();
                     "failed"
                 }
             };
             entry["action"] = action.into();
-            crate::events::emit("file", entry.clone());
-            if json {
-                entries.push(entry);
-            }
+            crate::events::emit("item", entry);
         }
         crate::info!(
             "Dry run: {} to download, {} to resume, {} already there, {} in the way \
@@ -278,13 +258,10 @@ async fn run_jobs(
         crate::events::emit(
             "summary",
             serde_json::json!({
-                "dry_run": true, "download": new, "resume": resume, "skipped": there,
-                "in_the_way": in_the_way, "bytes": to_get,
+                "files": jobs.len(), "downloaded": new, "resumed": resume, "skipped": there,
+                "failed": in_the_way, "bytes": to_get,
             }),
         );
-        if json {
-            print_json(&serde_json::Value::Array(entries));
-        }
         return Ok(());
     }
 
@@ -315,7 +292,7 @@ async fn run_jobs(
     for (job, outcome) in jobs.iter().zip(&outcomes) {
         if let Some(outcome) = outcome {
             crate::ui::file_done(job.size.unwrap_or(0), false);
-            crate::events::emit("file", described(job, &out_root, Some(outcome)));
+            crate::events::emit("item", described(job, &out_root, Some(outcome)));
         }
     }
     let pending: Vec<(usize, &Job)> = jobs
@@ -346,19 +323,17 @@ async fn run_jobs(
                 async move {
                     if stop.load(Ordering::Relaxed) {
                         let outcome = Outcome::NotStarted;
-                        crate::events::emit("file", described(job, out_root, Some(&outcome)));
+                        crate::events::emit("item", described(job, out_root, Some(&outcome)));
                         return (i, outcome);
                     }
-                    let key = serde_json::json!({ "local": job_json(job, out_root)["local"] });
+                    let key = serde_json::json!({ "rel": job_json(job, out_root)["rel"] });
                     let outcome = crate::events::track(
                         key,
                         job.size.unwrap_or(0),
                         download_job(client, auth, job, out_root, urls, i, count),
                     )
                     .await;
-                    if crate::events::on() {
-                        crate::events::emit("file", described(job, out_root, Some(&outcome)));
-                    }
+                    crate::events::emit("item", described(job, out_root, Some(&outcome)));
                     if let Outcome::Failed(e) = &outcome {
                         let fatal = matches!(e, O2Error::SessionExpired)
                             || matches!(e, O2Error::Io(io) if io.kind() == std::io::ErrorKind::StorageFull);
@@ -392,7 +367,6 @@ async fn run_jobs(
     drop(bar);
 
     let (mut done, mut bytes, mut skipped, mut failed) = (0usize, 0u64, 0usize, 0usize);
-    let mut entries = Vec::new();
     for (i, job) in jobs.iter().enumerate() {
         match &outcomes[i] {
             Some(Outcome::Downloaded(n)) => {
@@ -404,19 +378,16 @@ async fn run_jobs(
             None => {
                 failed += 1;
                 // Never started: said once here.
-                crate::events::emit("file", described(job, &out_root, None));
+                crate::events::emit("item", described(job, &out_root, None));
             }
-        }
-        if json {
-            entries.push(described(job, &out_root, outcomes[i].as_ref()));
         }
     }
 
     crate::events::emit(
         "summary",
         serde_json::json!({
-            "files": count, "downloaded": done, "bytes": bytes, "skipped": skipped,
-            "failed": failed,
+            "files": count, "downloaded": done, "resumed": 0, "skipped": skipped,
+            "failed": failed, "bytes": bytes,
         }),
     );
     crate::log::info(
@@ -439,9 +410,6 @@ async fn run_jobs(
         format_size(bytes),
         out_root.display()
     );
-    if json {
-        print_json(&serde_json::Value::Array(entries));
-    }
     if session_over.load(Ordering::Relaxed) {
         return Err(O2Error::SessionExpired);
     }
@@ -959,20 +927,28 @@ pub(super) async fn finish(
     Ok(())
 }
 
+/// A file in the way of a download, for its item's `error`.
+fn in_the_way_error() -> O2Error {
+    O2Error::Conflict("a different file of that name is already here; it is left alone".into())
+}
+
 /// A job's `--json` entry with what became of it (`None`: it never
 /// started, because the run stopped).
 fn described(job: &Job<'_>, out_root: &Path, outcome: Option<&Outcome>) -> serde_json::Value {
     let mut entry = job_json(job, out_root);
     match outcome {
         Some(Outcome::Downloaded(_)) => entry["action"] = "downloaded".into(),
-        Some(Outcome::Skipped) => entry["action"] = "skipped".into(),
+        Some(Outcome::Skipped) => {
+            entry["action"] = "skipped".into();
+            entry["reason"] = "same".into();
+        }
         Some(Outcome::Failed(e)) => {
             entry["action"] = "failed".into();
-            entry["error"] = crate::redact::text(&e.to_string()).into();
+            entry["error"] = e.item_json();
         }
         Some(Outcome::NotStarted) | None => {
             entry["action"] = "failed".into();
-            entry["error"] = "not started: the run stopped".into();
+            entry["error"] = O2Error::api("not started: the run stopped").item_json();
         }
     }
     entry
@@ -984,21 +960,18 @@ fn job_json(job: &Job<'_>, out_root: &Path) -> serde_json::Value {
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
+    let ids: Vec<u64> = job.pieces.iter().map(|p| p.id).collect();
+    let abs = std::path::absolute(out_root.join(&job.local)).unwrap_or(out_root.join(&job.local));
     let mut entry = serde_json::json!({
+        "kind": "file",
+        "ids": ids,
         "name": job.cloud.rsplit('/').next(),
-        "cloud": job.cloud,
-        "local": local.join("/"),
-        "path": out_root.join(&job.local).display().to_string(),
+        "path": job.cloud,
         "folderid": job.pieces[0].folderid,
+        "local": super::plain_path(abs).display().to_string(),
+        "rel": local.join("/"),
         "size": job.size,
     });
-    let ids: Vec<u64> = job.pieces.iter().map(|p| p.id).collect();
-    if ids.len() > 1 {
-        entry["parts"] = ids.clone().into();
-    } else {
-        entry["id"] = ids[0].into();
-    }
-    entry["ids"] = ids.into();
     if job.renamed {
         entry["renamed"] = true.into();
     }

@@ -2,7 +2,7 @@
 //! Cloud's website shows as Música, Documentos and its gallery.
 
 use super::labels::{details_json, merge, Paths};
-use super::{format_date, format_date_iso, print_json};
+use super::{format_date, format_date_iso};
 use crate::api::O2Client;
 use crate::config::AuthConfig;
 use crate::error::O2Error;
@@ -81,28 +81,33 @@ pub async fn list_media_kind(
         media.sort_by_cached_key(|(m, _)| m.name.as_deref().unwrap_or("").to_lowercase());
     }
     if json {
-        let files: Vec<serde_json::Value> = media
-            .iter()
-            .map(|(m, details)| {
-                let mut file = serde_json::json!({
-                    "id": m.id,
-                    "name": m.name,
-                    "size": m.size,
-                    "date": format_date_iso(m.creationdate.or(m.date)),
-                    "path": paths.of(m),
-                    "duration": details.duration(),
-                    // Signed, like the thumbnails: it opens (and streams,
-                    // with ranges) without the session, for a while.
-                    "url": m.url.as_deref().map(crate::api::absolute_url),
-                });
-                merge(&mut file, details_json(details));
-                if kind == MediaKind::Music {
-                    merge(&mut file, song_json(details));
-                }
-                file
-            })
-            .collect();
-        print_json(&serde_json::Value::Array(files));
+        let mut bytes = 0;
+        for (m, details) in &media {
+            bytes += m.size.unwrap_or(0);
+            let mut file = serde_json::json!({
+                "kind": "file",
+                "ids": [m.id],
+                "name": m.name,
+                "path": paths.of(m),
+                "folderid": m.folderid,
+                "size": m.size,
+                "date": format_date_iso(m.creationdate.or(m.date)),
+                "duration": details.duration(),
+                // Signed, like the thumbnails: it opens (and streams,
+                // with ranges) without the session, for a while.
+                "url": m.url.as_deref().map(crate::api::absolute_url),
+            });
+            merge(&mut file, details_json(details));
+            if kind == MediaKind::Music {
+                merge(&mut file, song_json(details));
+            }
+            crate::output::item(&file);
+        }
+        crate::output::summary(serde_json::json!({
+            "files": media.len(),
+            "bytes": bytes,
+            "media": kind.sapi(),
+        }));
         return Ok(());
     }
     if media.is_empty() {
@@ -167,11 +172,13 @@ pub async fn show_thumbnails(
     }
     let entries: Vec<_> = wanted.iter().filter_map(|id| found.get(id)).collect();
     if json {
-        let list: Vec<serde_json::Value> = entries
-            .iter()
-            .map(|(media, details)| thumbnail_json(media.id, details))
-            .collect();
-        print_json(&serde_json::Value::Array(list));
+        for (media, details) in &entries {
+            crate::output::item(&thumbnail_json(media.id, details));
+        }
+        crate::output::summary(serde_json::json!({
+            "requested": wanted.len(),
+            "found": entries.len(),
+        }));
         return Ok(());
     }
     for (media, details) in &entries {
@@ -199,7 +206,8 @@ pub async fn show_thumbnails(
 fn thumbnail_json(id: u64, details: &crate::api::MediaDetails) -> serde_json::Value {
     let (thumbnail, preview) = details.thumbnail_and_preview();
     serde_json::json!({
-        "id": id,
+        "kind": "file",
+        "ids": [id],
         "type": details.mediatype,
         "thumbnail": thumbnail.map(|t| t.absolute_url()),
         "preview": preview.map(|t| t.absolute_url()),
@@ -232,7 +240,7 @@ mod tests {
         );
         assert_eq!(
             thumbnail_json(5, &song),
-            serde_json::json!({"id": 5, "type": "audio", "thumbnail": null, "preview": null})
+            serde_json::json!({"kind": "file", "ids": [5], "type": "audio", "thumbnail": null, "preview": null})
         );
         let photo: crate::api::MediaDetails = serde_json::from_value(serde_json::json!({
             "mediatype": "picture",

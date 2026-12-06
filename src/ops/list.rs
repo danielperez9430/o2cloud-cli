@@ -11,7 +11,6 @@ pub enum SortKey {
     Size,
     Date,
     // When the file was added to the account (the web's "added date").
-    #[value(alias = "uploaded")]
     Added,
 }
 
@@ -62,7 +61,7 @@ pub async fn list_folder(
 
     if media.is_empty() && folders.is_empty() {
         if opts.json {
-            println!("[]");
+            crate::output::summary(serde_json::json!({ "folders": 0, "files": 0, "bytes": 0 }));
         } else {
             println!("(empty)");
         }
@@ -352,31 +351,51 @@ pub(super) fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", n, if n == 1 { one } else { many })
 }
 
-pub(super) fn file_json(item: &crate::api::MediaItem, path: Option<String>) -> serde_json::Value {
-    let mut v = serde_json::json!({
-        "id": item.id,
-        "name": item.name,
-        "size": item.size,
-        "date": format_date_iso(file_date(item)),
-        "added": format_date_iso(item.uploaded),
-    });
-    if let Some(path) = path {
-        v["path"] = path.into();
-    }
-    v
+/// A file, as an item of the output for programs (`docs/SCHEMA.md`):
+/// serialized as it is, without a `Value` per file (a listing has 300k).
+#[derive(serde::Serialize)]
+pub(super) struct FileItem<'a> {
+    kind: &'static str,
+    ids: [u64; 1],
+    name: Option<&'a str>,
+    path: String,
+    folderid: Option<u64>,
+    size: Option<u64>,
+    date: serde_json::Value,
+    added: serde_json::Value,
 }
 
-/// Print one JSON value to stdout, for `--json`.
-/// Set once a command has printed its JSON result, so an error after it
-/// isn't printed as a second JSON value (stdout holds one).
-pub static PRINTED_JSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) fn file_item(item: &crate::api::MediaItem, path: String) -> FileItem<'_> {
+    FileItem {
+        kind: "file",
+        ids: [item.id],
+        name: item.name.as_deref(),
+        path,
+        folderid: item.folderid,
+        size: item.size,
+        date: format_date_iso(file_date(item)),
+        added: format_date_iso(item.uploaded),
+    }
+}
 
-pub fn print_json(v: &serde_json::Value) {
-    PRINTED_JSON.store(true, std::sync::atomic::Ordering::Relaxed);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(v).unwrap_or_else(|_| "null".into())
-    );
+/// A folder, as an item of the output for programs.
+pub(super) fn folder_item(f: &crate::api::FolderEntry, path: String) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "folder",
+        "ids": [f.id],
+        "name": f.name,
+        "path": path,
+        "folderid": f.parentid,
+    })
+}
+
+/// `name` in the folder at `folder_path`.
+pub(super) fn join_path(folder_path: &str, name: &str) -> String {
+    if folder_path == "/" {
+        format!("/{name}")
+    } else {
+        format!("{folder_path}/{name}")
+    }
 }
 
 /// Footer for the table views: what matched, its size, and how many
@@ -423,19 +442,26 @@ pub(super) fn print_folder_contents(tree: &Tree, target: u64, opts: &ListOptions
     );
 
     if opts.json {
-        let folders_json: Vec<_> = child_folders
-            .iter()
-            .zip(&folder_sizes)
-            .map(|(f, totals)| {
-                let (n, size) = totals.unzip();
-                serde_json::json!({ "id": f.id, "name": f.name, "files": n, "size": size })
-            })
-            .collect();
-        let files_json: Vec<_> = files.iter().map(|m| file_json(m, None)).collect();
-        print_json(&serde_json::json!({
+        for (f, totals) in child_folders.iter().zip(&folder_sizes) {
+            let (n, size) = totals.unzip();
+            let mut item = folder_item(f, join_path(&path, &f.name));
+            item["files"] = n.into();
+            item["size"] = size.into();
+            crate::output::item(&item);
+        }
+        for m in &files {
+            crate::output::item(&file_item(
+                m,
+                join_path(&path, m.name.as_deref().unwrap_or("?")),
+            ));
+        }
+        let folders_size: u64 = folder_sizes.iter().flatten().map(|&(_, size)| size).sum();
+        crate::output::summary(serde_json::json!({
             "path": path,
-            "folders": folders_json,
-            "files": files_json,
+            "folders": child_folders.len(),
+            "files": files.len(),
+            "bytes": total_size + folders_size,
+            "total": total,
         }));
         return;
     }
@@ -531,11 +557,15 @@ pub(super) fn print_flat_all(tree: &Tree, target: u64, opts: &ListOptions) {
     };
 
     if opts.json {
-        let files_json: Vec<_> = files
-            .iter()
-            .map(|m| file_json(m, Some(full_path(m))))
-            .collect();
-        print_json(&serde_json::Value::Array(files_json));
+        for m in &files {
+            crate::output::item(&file_item(m, full_path(m)));
+        }
+        crate::output::summary(serde_json::json!({
+            "folders": 0,
+            "files": files.len(),
+            "bytes": files.iter().map(|m| m.size.unwrap_or(0)).sum::<u64>(),
+            "total": total,
+        }));
         return;
     }
 
@@ -814,15 +844,15 @@ pub async fn find(
 
     let q = query.to_lowercase();
     let mut found = 0u32;
-    let mut folders_json = Vec::new();
-    let mut files_json = Vec::new();
+    let (mut found_folders, mut found_files, mut bytes) = (0u64, 0u64, 0u64);
 
     // Folders
     for f in &folders {
         if f.name.to_lowercase().contains(&q) {
             let path = resolve_path(f.id, &folder_name, &folders);
+            found_folders += 1;
             if json {
-                folders_json.push(serde_json::json!({ "id": f.id, "name": f.name, "path": path }));
+                crate::output::item(&folder_item(f, path));
             } else {
                 println!("📁 {:<12}  {}/", f.id, path);
             }
@@ -844,8 +874,10 @@ pub async fn find(
             } else {
                 format!("{}/{}", folder_path, name)
             };
+            found_files += 1;
+            bytes += item.size.unwrap_or(0);
             if json {
-                files_json.push(file_json(item, Some(full)));
+                crate::output::item(&file_item(item, full));
             } else {
                 let size = item.size.map(format_size).unwrap_or_else(|| "-".into());
                 println!("📄 {:<12} {:>8}  {}", item.id, size, full);
@@ -855,7 +887,9 @@ pub async fn find(
     }
 
     if json {
-        print_json(&serde_json::json!({ "folders": folders_json, "files": files_json }));
+        crate::output::summary(serde_json::json!({
+            "query": query, "folders": found_folders, "files": found_files, "bytes": bytes,
+        }));
     } else if found == 0 {
         println!("No results for '{}'", query);
     } else {

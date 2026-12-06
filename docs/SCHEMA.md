@@ -1,0 +1,116 @@
+# JSON output, schema 2
+
+This is what `o2cloud` prints for programs: with `--format json` (alias `--json`) one JSON object per run, and with `--format jsonl` (alias `--json-lines`) one JSON object per line as things happen. Every command has both. Human text and progress go to stderr; stdout carries only this. 2.0 introduced schema 2; schema 1 (1.x) is gone (see `MIGRATING.md`).
+
+## `--format json`
+
+One compact object (use `jq` for indentation), keys in this order:
+
+```json
+{"schema":2,"command":"upload-dir","run":"3fa9c1d2","dry_run":false,
+ "items":[ ... ],"summary":{ ... },"error":{ ... }}
+```
+
+- `schema`: `2`.
+- `command`: the command as typed, subcommand included: `ls`, `upload-dir`, `trash empty`…
+- `run`: the run's ID, which also finds its log (`o2cloud debug-report`).
+- `dry_run`: only on commands with `--dry-run`.
+- `items`: what the command listed or did, one object per file, folder, link… (`[]` if none).
+- `summary`: counts and totals (`{}` if none).
+- `error`: only if the run failed, last. A run that fails halfway still gives the items it got through.
+
+Items are written as they come, so a large listing doesn't wait for (or hold in memory) the whole account, and a run that is killed leaves the items done so far (the object then lacks its end).
+
+## `--format jsonl`
+
+```
+{"event":"start","schema":2,"command":"upload-dir","run":"3fa9c1d2","dry_run":false,"files":120,"bytes":5242880}
+{"event":"progress","rel":"fotos/a.jpg","bytes":1048576,"size":4194304}
+{"event":"item","kind":"file","action":"uploaded","ids":[1636579324], ...}
+{"event":"retry","reason":"busy","attempt":1,"wait_ms":1200,"status":503,"sapi_code":null}
+{"event":"end","summary":{ ... },"error":{ ... }}
+```
+
+- `start`: first, with `files` and `bytes` when known beforehand (null otherwise).
+- `item`: an item, as in `items` above.
+- `progress`: a transfer's bytes so far (at most every 250 ms per file): `rel` (directory commands) or `local`, `bytes`, `size`.
+- `retry`: a request tried again: `reason` (`busy`, `server`, `connection`, `validating`, `outage`), `attempt`, `wait_ms`, `status` and `sapi_code` (null when not known), and `name` for a file's transfer.
+- `waiting`: waiting for a file the server hasn't confirmed: `name`, `reason` (`unanswered`, `validating`), `patience_s`.
+- `phase`: a step of `upload-zip`: `phase` (`zipping`, `zipped`, `zip_kept`), with `files`, `bytes`, `local`, `size` as they apply.
+- `end`: always last, also when the run failed before `start`: `summary`, and `error` if it failed.
+
+## Errors
+
+```json
+{"code":"server_error","message":"Upload failed (status 502): ...","retryable":true,
+ "exit_code":7,"run":"3fa9c1d2","status":502,"sapi_code":null}
+```
+
+- `code`: `network`, `auth_failed`, `config`, `login_window`, `invalid`, `io`, `server_error`, `api_error`, `not_found`, `ambiguous`, `session_expired`, `not_logged_in`, `conflict`, `partial_failure`, `bad_response`, `cancelled`.
+- `retryable`: whether running the same command again may well work.
+- `exit_code`: the process's exit status (below).
+- `status`, `sapi_code`: the HTTP status and SAPI code (e.g. `MED-1017`) the server answered, null when there was none.
+- An item's `error` (with `action` `failed` or `conflict`) is the same object without `exit_code` and `run`.
+- With `--format json|jsonl`, a mistake in the command line (an unknown option, a missing value) is an error too (`invalid`, exit 2), in the same shape.
+
+Exit status: `0` done, `1` other error, `2` invalid request, `3` not found, `4` not logged in or session expired, `5` conflict, `6` some items failed, `7` network or server failure (worth trying again), `130` cancelled (Ctrl-C, SIGTERM, or a confirmation answered no).
+
+## Items
+
+One meaning per name, in every command:
+
+| Field | Meaning |
+|---|---|
+| `kind` | `file`, `folder`, `link`, `label`, `account` |
+| `action` | what was done (below); absent in listings |
+| `reason` | why an item was skipped: `same`, `older`, `differs`, `empty` |
+| `ids` | the cloud IDs, always a list: one for a file or folder, several for a file stored in parts; empty for what has none yet (a dry run's new files, a failed upload) |
+| `name` | the name in the cloud |
+| `path` | the path in the cloud, from `/` |
+| `folderid` | the ID of the folder it is in |
+| `local` | the local path, absolute |
+| `rel` | the path relative to the directory transferred, with `/` (directory commands) |
+| `size` | bytes |
+| `date`, `added`, `modified`, `deleted`, `expires` | ISO 8601 UTC (`2024-05-01T10:00:00Z`) |
+| `type` | `picture`, `video`, `audio`, `file` |
+| `error` | an error object (above) |
+
+Actions: `uploaded`, `updated`, `downloaded`, `resumed`, `skipped`, `conflict`, `failed`, `deleted` (to the trash), `purged` (for good), `restored`, `created`, `exists`, `copied`, `moved`, `renamed`, `shared`, `unshared`, `fixed`, `found`. A dry run (`dry_run: true`) uses the same words for what it would do.
+
+## Summary
+
+For commands that act on files, how many there were (`files`), a count for each action they can take (0 when none) and `bytes` (what was moved, where bytes move); then what is particular to the command.
+
+## Per command
+
+| Command | Items | Summary |
+|---|---|---|
+| `status` | one `account`: `logged_in`, `phone`, `since`, `session`, `renews_silently`, `login` (`{"kind":"account","logged_in":false}` when not) | `storage` |
+| `login`, `logout` | one `account`, `action` `logged_in`/`logged_out` | |
+| `quota` | none | `quota`, `used`, `free`, `trash`, `nolimit`, `limits` |
+| `ls` | its folders, then its files: `kind`, `ids`, `name`, `path`, `folderid`, `size`, `date`, `added`; a folder has `files` (how many under it) | `path`, `folders`, `files`, `bytes`, `total` (matching, before `--limit`) |
+| `ls -a` | every file under the folder, as `ls` | `files`, `bytes`, `total` |
+| `find` | the folders, then the files, whose name has the text | `query`, `folders`, `files`, `bytes` |
+| `media` | files, with `type`, `url`, `thumbnail`, `preview`, `location`, `duration`; music adds `title`, `artist`, `album`, `track`, `genre` | `files`, `bytes`, `media` |
+| `thumbnails` | `file`: `ids`, `type`, `thumbnail`, `preview` | `requested`, `found` |
+| `labels` | `label`: `ids`, `name`, `label_kind`, `origin`, `count`, `date`, `cover`, `location`, `thumbnail`, `items` | `labels` |
+| `labels <label>` | its files | `files`, `bytes`, `label` (the label) |
+| `shares` | `link`: `ids`, `url`, `uses`, `folderid`, `path`, `name` | `links` |
+| `share` | one `link`, `action` `shared`, with `url`, `path`, `target_kind` and `target_ids` | |
+| `unshare` | each `link` removed, `action` `unshared` | |
+| `mkdir` | each folder of the path, `action` `created`/`exists` | `created` |
+| `cp` | the copy, `action` `copied`, with `source_ids` | |
+| `mv`, `rename` | the item where it is now, `action` `moved`/`renamed`, with `from` (`path`, `name`); `skipped` (`reason` `same`) if it already was | |
+| `rm` | each target, `action` `deleted`, or `failed` with `target` (as given) and `error` | `deleted`, `failed` |
+| `upload`, `upload-zip` | each file, the same for one as for several: `action`, `reason`, `ids`, `name`, `path`, `folderid`, `local`, `size`, and `sha256`, `replaced`, `duplicates`, `duplicates_trashed`, `modified` and `existing` (`ids`, `size`, `modified`: what was already there, on a conflict) as they apply | `files`, `uploaded`, `updated`, `skipped`, `conflict`, `failed`, `bytes`; `upload-zip` adds `zip` (`local`, `size`, `kept`) |
+| `upload-zip --discard` | the zip deleted, if one was kept: `action` `deleted`, `local` (the directory), `size` | `discarded` |
+| `upload-dir` | as `upload`, with `rel`; what `--delete` sent to the trash: `kind`, `action` `deleted` (or `failed`), `ids`, `path`, `files`, `folders` | `files`, `uploaded`, `updated`, `resumed`, `skipped`, `conflict`, `failed`, `bytes` (null in a dry run), `not_done`, `beyond_limits`, `new_folders`; with `--delete`, `deleted`, `deleted_folders`, and in a real run `delete_failed`, `delete_withheld` |
+| `download` | the file, `action` `downloaded`, with `local` | `downloaded`, `bytes` |
+| `download-dir` | each file: `action`, `reason`, `ids`, `name`, `path`, `folderid`, `local`, `rel`, `size`, `renamed` | `files`, `downloaded`, `resumed`, `skipped`, `failed`, `bytes` |
+| `trash list` | `kind`, `ids`, `name`, `type`, `size`, `deleted`, `expires`, `origin` | `folders`, `files`, `trash_size`, `trash_expiry_minutes`, `truncated` |
+| `trash restore` | each, `action` `restored`/`failed`, with `folderid`, `path` | `restored`, `failed`, `verified`, `warnings` |
+| `trash rm` | each, `action` `purged`/`failed` | `purged`, `failed`, `verified` |
+| `trash empty` | those not deleted (`failed`) | `emptied`, `folders`, `files`, `freed`, `trash_size`, `left`, `purged`, `failed`, `verified` |
+| `fix` | each local file with a problem: `local`, `problem`, `action` `found`/`fixed`/`failed`, and `rename_to`, `stored_as`, `named_as`, `is`, `chunks` as they apply | `checked`, `found`, `fixed`, `failed` |
+| `debug-report` | the report, `action` `created`, with `local`, `size` (`--stdout` is text only) | |
+| `capabilities` | none | `version`, `schema`, `commands`, `formats`, `features` |

@@ -66,12 +66,14 @@ pub async fn copy_item(
             };
             crate::info!("✓ Copied {} ({} parts) → {}", base, parts.len(), to);
             if json {
-                print_json(&serde_json::json!({
-                    "parts": ids,
+                crate::output::item(&serde_json::json!({
+                    "kind": "file",
+                    "action": "copied",
+                    "ids": ids,
                     "name": name,
-                    "folderid": dest_id,
                     "path": to,
-                    "source_parts": parts.iter().map(|p| p.id).collect::<Vec<_>>(),
+                    "folderid": dest_id,
+                    "source_ids": parts.iter().map(|p| p.id).collect::<Vec<_>>(),
                 }));
             }
             return Ok(());
@@ -101,12 +103,14 @@ pub async fn copy_item(
     };
     crate::info!("✓ Copied {} → {} (id:{})", from, to, id);
     if json {
-        print_json(&serde_json::json!({
-            "id": id,
+        crate::output::item(&serde_json::json!({
+            "kind": "file",
+            "action": "copied",
+            "ids": [id],
             "name": name,
-            "folderid": dest_id,
             "path": to,
-            "source": item.id,
+            "folderid": dest_id,
+            "source_ids": [item.id],
         }));
     }
     Ok(())
@@ -139,6 +143,7 @@ pub async fn make_folder(
         .map(|f| f.id)
         .ok_or_else(|| O2Error::NotFound("the root folder".into()))?;
     let mut shown = String::new();
+    let mut created_n = 0usize;
 
     for (i, part) in parts.iter().enumerate() {
         shown.push('/');
@@ -154,7 +159,15 @@ pub async fn make_folder(
                     shown, f.id
                 )));
             }
-            Some(f) => current = f.id,
+            Some(f) => {
+                if json {
+                    crate::output::item(&serde_json::json!({
+                        "kind": "folder", "action": "exists", "ids": [f.id],
+                        "name": f.name, "path": shown, "folderid": current,
+                    }));
+                }
+                current = f.id
+            }
             None if !last && !parents => {
                 return Err(O2Error::NotFound(format!(
                     "folder {}/ (use -p to create missing parents)",
@@ -162,10 +175,17 @@ pub async fn make_folder(
                 )));
             }
             None => {
-                current = client
-                    .create_folder(&crate::util::composed(part), current, auth)
-                    .await?;
+                let name = crate::util::composed(part);
+                let parent = current;
+                current = client.create_folder(&name, current, auth).await?;
                 crate::info!("✓ Created folder {}/ (id:{})", shown, current);
+                created_n += 1;
+                if json {
+                    crate::output::item(&serde_json::json!({
+                        "kind": "folder", "action": "created", "ids": [current],
+                        "name": name, "path": shown, "folderid": parent,
+                    }));
+                }
             }
         }
     }
@@ -174,11 +194,7 @@ pub async fn make_folder(
         crate::info!("{}/ already exists (id:{})", shown, current);
     }
     if json {
-        print_json(&serde_json::json!({
-            "id": current,
-            "path": shown,
-            "created": created,
-        }));
+        crate::output::summary(serde_json::json!({ "created": created_n }));
     }
     Ok(())
 }
@@ -191,8 +207,11 @@ pub async fn show_quota(client: &O2Client, auth: &AuthConfig, json: bool) -> Res
     let limits = limits.unwrap_or_default();
     if json {
         let mut v = serde_json::json!(space);
+        if let Some(trash) = v.as_object_mut().and_then(|m| m.remove("softdeleted")) {
+            v["trash"] = trash;
+        }
         v["limits"] = serde_json::json!(limits);
-        print_json(&v);
+        crate::output::summary(v);
         return Ok(());
     }
     if space.nolimit {
@@ -307,8 +326,7 @@ pub(super) async fn delete_folder_checked(
     }
     let path = resolve_path(folder_id, folder_name, folders);
     if !confirm_recursive_delete(folder_id, &path, folders, media, recursive, assume_yes)? {
-        eprintln!("Aborted.");
-        return Ok(());
+        return Err(O2Error::Cancelled);
     }
     delete_folder(client, auth, folder_id, folders, media, recursive).await
 }
