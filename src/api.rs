@@ -3905,7 +3905,9 @@ pub struct MediaItem {
     /// When the file was added to the account, in Unix milliseconds: a
     /// rename doesn't change it (checked live). It is what the web's
     /// gallery sorts by in its "added date" view.
-    #[serde(default, deserialize_with = "deserialize_optional_timestamp")]
+    /// Read leniently: a field the CLI only sorts and shows by mustn't
+    /// break a listing if it ever comes in another form.
+    #[serde(default, deserialize_with = "deserialize_lenient_timestamp")]
     pub uploaded: Option<u64>,
     /// When the file itself was created (for a photo, when it was taken),
     /// in Unix milliseconds.
@@ -3975,6 +3977,22 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(Option::<i64>::deserialize(deserializer)?.and_then(|ms| u64::try_from(ms).ok()))
+}
+
+/// A Unix-ms timestamp as a number or a numeric string; anything else
+/// (or a negative one) is `None` rather than an error.
+fn deserialize_lenient_timestamp<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v {
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    })
 }
 
 fn deserialize_optional_id<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
@@ -4684,6 +4702,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(item.uploaded, Some(1650000000000));
+        // Another form never breaks the listing.
+        for (raw, want) in [
+            (r#""1650000000000""#, Some(1650000000000)),
+            ("1.65e12", Some(1650000000000)),
+            ("-5", None),
+            ("null", None),
+            (r#""soon""#, None),
+            ("[1]", None),
+            ("{}", None),
+        ] {
+            let m: MediaItem =
+                serde_json::from_str(&format!(r#"{{"id":1,"uploaded":{raw}}}"#)).unwrap();
+            assert_eq!(m.uploaded, want, "{raw}");
+        }
         let cached = item.to_cached();
         let json = serde_json::to_string(&cached).unwrap();
         let back = MediaItem::from_cached(&serde_json::from_str(&json).unwrap());

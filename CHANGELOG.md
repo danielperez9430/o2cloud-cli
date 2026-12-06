@@ -20,7 +20,7 @@ All notable changes to o2cloud-cli will be documented in this file.
   `--delete` moved to the trash (#86). Files already there aren't
   listed; `-v` adds them. Without `--update` the lines come with `-v`, so
   a first upload of many files stays quiet. `--dry-run` lists the same
-  without `-v`. The `-v` lines and the warnings for a file (failed, empty,
+  without `-v`, and with it the files it would leave alone (`=`). The `-v` lines and the warnings for a file (failed, empty,
   session expired) name it by its path inside the folder, not just its
   name. A file replaced by `--on-conflict overwrite` (without `--update`)
   is listed too.

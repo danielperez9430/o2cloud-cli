@@ -256,11 +256,11 @@ fn added_date(item: &crate::api::MediaItem) -> Option<u64> {
     item.uploaded.or(item.date)
 }
 
-/// The date `ls -l` shows: when the file was added with `-s added`,
-/// else `file_date`.
+/// The date `ls -l` shows: when the file was added with `-s added`
+/// (none if O2 Cloud didn't say, as in JSON), else `file_date`.
 fn shown_date(item: &crate::api::MediaItem, opts: &ListOptions) -> Option<u64> {
     match opts.sort {
-        SortKey::Added => added_date(item),
+        SortKey::Added => item.uploaded,
         _ => file_date(item),
     }
 }
@@ -1954,8 +1954,15 @@ async fn upload_local_file(
     existing: &ExistingFiles,
     opts: &UploadOptions,
     done: &mut Vec<u64>,
+    label: Option<&str>,
 ) -> Result<Uploaded, O2Error> {
     let pieces = upload_pieces(name, size, opts.part_size)?;
+    // How `-v` names a piece: `upload-dir` gives the path inside its
+    // folder, so two files of one name in two folders can be told apart.
+    let shown = |piece: &str| match (label, piece.strip_prefix(name)) {
+        (Some(label), Some(suffix)) => format!("{label}{suffix}"),
+        _ => piece.to_string(),
+    };
     let split = pieces.len() > 1;
     // Said once, when something is sent: a file already there isn't
     // uploaded, and saying it then reads as if it were (#70).
@@ -2020,7 +2027,11 @@ async fn upload_local_file(
                     .min_by_key(|(_, id)| *id)
             });
         if let Some((_, id)) = already {
-            crate::detail!("  = {} is already there (id: {}), skipped", piece_name, id);
+            crate::detail!(
+                "  = {} is already there (id: {}), skipped",
+                shown(piece_name),
+                id
+            );
             uploaded.ids.push(*id);
             uploaded.skipped += 1;
             crate::events::hash_gap();
@@ -2617,6 +2628,7 @@ async fn replace_stepping_aside(
         &ExistingFiles::new(),
         &fresh,
         &mut done,
+        None,
     )
     .await
     {
@@ -2754,6 +2766,7 @@ async fn replace_then_rename(
         &ExistingFiles::new(),
         &fresh,
         &mut done,
+        None,
     )
     .await
     {
@@ -3738,6 +3751,7 @@ pub async fn upload_file(
                 &existing,
                 opts,
                 &mut Vec::new(),
+                None,
             )
             .await?
         };
@@ -4443,7 +4457,10 @@ pub async fn upload_dir(
                                  --on-conflict)",
                                 local
                             ),
-                            _ => {}
+                            Decision::Unchanged => crate::detail!("  = {} (already there)", local),
+                            Decision::Older { .. } => {
+                                crate::detail!("  = {} (older locally: left alone)", local)
+                            }
                         }
                         result["action"] = decision.label().into();
                         result["dry_run"] = true.into();
@@ -4526,11 +4543,13 @@ pub async fn upload_dir(
                         }
                         _ => None,
                     };
+                    let replacing = matches!(decision, Some(Decision::Changed { .. }));
                     let uploaded = match decision {
                         _ if repeated.is_some() => {
                             Err(O2Error::Conflict(repeated.clone().unwrap_or_default()))
                         }
                         Some(Decision::Changed { old }) => {
+                            crate::detail!("  ↻ {} changed locally: replacing the cloud's copy…", local);
                             replace_file(
                                 client, auth, file_path, &name, size, modified, folder, opts, &old,
                             )
@@ -4580,6 +4599,7 @@ pub async fn upload_dir(
                             existing,
                             opts,
                             &mut Vec::new(),
+                            Some(&local),
                         )
                         .await
                         .map(FileOutcome::Uploaded),
@@ -4592,7 +4612,12 @@ pub async fn upload_dir(
                         }
                         Err(e) => {
                             let e = crate::redact::text(&e.to_string());
-                            crate::warn!("  ⚠ Upload failed for {}: {}", local, e);
+                            crate::warn!(
+                                "  ⚠ Upload failed for {}{}: {}",
+                                local,
+                                if replacing { " (replacing the cloud's copy)" } else { "" },
+                                e
+                            );
                             crate::log::warn(
                                 "upload-dir",
                                 "file failed",
@@ -9061,7 +9086,7 @@ mod tests {
         assert_eq!(shown_date(&media[0], &added), Some(1000));
         assert_eq!(shown_date(&media[0], &by_date), Some(500));
         assert_eq!(shown_date(&media[0], &list_opts()), Some(500));
-        assert_eq!(shown_date(&media[3], &added), Some(2500));
+        assert_eq!(shown_date(&media[3], &added), None);
 
         // JSON has both.
         let v = file_json(&media[0], None);
