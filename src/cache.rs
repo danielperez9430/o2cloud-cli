@@ -568,7 +568,7 @@ mod tests {
         assert_eq!(ids, vec![5, 1, 2, 4, 9, 3, 8]);
         // Many at once: the same order, sorted once.
         // Names that go between the others, not after them.
-        let more: Vec<MediaItem> = (100..200).map(|i| media(i, &format!("b{i}"))).collect();
+        let more: Vec<MediaItem> = (100..200).map(|i| media(i, &format!("a{i}"))).collect();
         insert_sorted(&mut many, more.clone());
         let mut one_by_one = v[..0].to_vec();
         one_by_one.extend(many.iter().filter(|m| m.id < 100).cloned());
