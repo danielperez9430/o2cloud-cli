@@ -1,7 +1,9 @@
 //! Hooks for the integration tests (`tests/`), which run the binary
 //! against a mock O2 Cloud server. They exist in debug builds only, which
-//! is how `cargo test` builds the binary: a release build ignores the
-//! variables, so they can't send a real session anywhere else.
+//! is how `cargo test` builds the binary, and in release builds made with
+//! `--features bench` to time it against a mock account (`examples/`):
+//! a published build has neither, and ignores the variables, so they
+//! can't send a real session anywhere else.
 //!
 //! - `O2CLOUD_TEST_SERVER=http://127.0.0.1:PORT`: every O2 Cloud and
 //!   Telefónica URL goes to that server instead, with the same path, and
@@ -29,13 +31,13 @@ pub const REAL_HOSTS: &[&str] = &[
     "apiseg.telefonica.es",
 ];
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "bench"))]
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
 /// The mock server, if this is a test run.
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "bench"))]
 fn server() -> Option<&'static str> {
     static SERVER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     SERVER
@@ -43,14 +45,14 @@ fn server() -> Option<&'static str> {
         .as_deref()
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(any(debug_assertions, feature = "bench")))]
 fn server() -> Option<&'static str> {
     None
 }
 
 /// `http://127.0.0.1:PORT` as given, if it is exactly that: no user,
 /// path or query that could make it another host.
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "bench"))]
 fn loopback(s: &str) -> Option<String> {
     let u = url::Url::parse(s).ok()?;
     let port = u.port()?;
@@ -90,7 +92,7 @@ pub fn active() -> bool {
 /// server that isn't loopback: it would talk to the real service with
 /// test files, or to the mock one with the real session.
 pub fn check() -> Result<(), String> {
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "bench"))]
     {
         let server_set = env("O2CLOUD_TEST_SERVER").is_some();
         let dir_set = env("O2CLOUD_TEST_DIR").is_some();
@@ -135,7 +137,7 @@ pub fn wait(d: std::time::Duration) -> std::time::Duration {
 
 /// The folder the test keeps its config and cache in.
 fn dir() -> Option<PathBuf> {
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "bench"))]
     {
         if let Some(d) = env("O2CLOUD_TEST_DIR") {
             return Some(PathBuf::from(d));
