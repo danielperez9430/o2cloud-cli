@@ -80,15 +80,18 @@ pub async fn download_file(
     };
     let ids: Vec<u64> = pieces.iter().map(|m| m.id).collect();
 
+    let file_name = || match name
+        .as_deref()
+        .and_then(|n| safe_local_file_name(n, cfg!(windows)))
+    {
+        Some(name) => PathBuf::from(name),
+        None => PathBuf::from(format!("{}.bin", ids[0])),
+    };
     let output_path = match output {
+        // A folder that is there: the file goes in it, under its name.
+        Some(p) if p.is_dir() => p.join(file_name()),
         Some(p) => p,
-        None => match name
-            .as_deref()
-            .and_then(|n| safe_local_file_name(n, cfg!(windows)))
-        {
-            Some(name) => PathBuf::from(name),
-            None => PathBuf::from(format!("{}.bin", ids[0])),
-        },
+        None => file_name(),
     };
 
     // The file is written in place (an app may follow its size as the

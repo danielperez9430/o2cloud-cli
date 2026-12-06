@@ -661,7 +661,8 @@ enum Commands {
         /// or file name if it is unique
         target: String,
 
-        /// Output file path (defaults to current directory)
+        /// Where to save it: a file path, or a folder that exists to save
+        /// it there under its name (default: the current folder)
         #[arg(short, long)]
         output: Option<String>,
     },

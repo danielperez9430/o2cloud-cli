@@ -2475,6 +2475,26 @@ mod tests {
             d("same.txt", 10, t + 3000, true),
             Decision::Changed { old: vec![11] }
         );
+        // A date in the future here: not newer, as O2 Cloud doesn't keep
+        // it; another size still is.
+        let future = (crate::config::now_unix() + 86_400) * 1000;
+        let mut later = mdates.clone();
+        later.insert(11, crate::config::now_unix() * 1000);
+        later.insert(31, crate::config::now_unix() * 1000);
+        let at = |name, size| {
+            decide(
+                name,
+                size,
+                future,
+                Some(1),
+                &existing,
+                &later,
+                &none,
+                &opts(true),
+            )
+        };
+        assert_eq!(at("same.txt", 10), Decision::Unchanged);
+        assert_eq!(at("sized.txt", 10), Decision::Changed { old: vec![31] });
         // Without --update a newer file of the same size is left alone.
         assert_eq!(d("same.txt", 10, t + 3000, false), Decision::Unchanged);
         assert_eq!(

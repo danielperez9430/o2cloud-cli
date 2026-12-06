@@ -247,7 +247,11 @@ pub(super) fn decide(
     });
     let cloud_ms = main_id.and_then(|id| mdates.get(&id).copied());
     let older = cloud_ms.is_some_and(|c| local_ms + MODIFY_WINDOW_MS < c);
-    let newer = cloud_ms.is_some_and(|c| local_ms > c + MODIFY_WINDOW_MS);
+    // A date in the future here (a camera's clock set wrong) isn't kept
+    // by O2 Cloud, which puts the upload's instead: it would always look
+    // newer, and be uploaded again on every run. Only a size tells then.
+    let future = local_ms > crate::config::now_unix().saturating_add(60) * 1000;
+    let newer = !future && cloud_ms.is_some_and(|c| local_ms > c + MODIFY_WINDOW_MS);
     let older_ids = || main_id.into_iter().collect::<Vec<_>>();
     // Another version: replaced with --update, unless older locally.
     let other_version = || {

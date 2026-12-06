@@ -2,7 +2,7 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
-## [Unreleased]
+## [2.0.0] — 2026-12-06
 
 ### Breaking (for programs reading the JSON; see MIGRATING.md)
 - JSON output, schema 2 (`docs/SCHEMA.md`): every command prints one
@@ -51,6 +51,8 @@ All notable changes to o2cloud-cli will be documented in this file.
 - `config.toml`: defaults for `jobs`, `bwlimit` and `on_conflict`, for
   every run or a profile's. `--profile <name>` (or `O2CLOUD_PROFILE`)
   uses another account, with its own session and cache.
+- `download -o <folder>`: a folder that exists gets the file inside,
+  under its name (it refused, as if it were a file there).
 - `download-dir --update`: a local file of another size, or older than
   the cloud's, is replaced by the cloud's copy (one newer here is kept,
   `reason: "older"`; one with no date to tell, `"differs"`); the
@@ -108,6 +110,12 @@ All notable changes to o2cloud-cli will be documented in this file.
   drops before the answer (up to 3 times) or can't be made (once); a
   timeout isn't, nor a request that changes something. `quota` counts
   as one that only reads, here and on a server error.
+
+### Fixed
+- `upload-dir --update` uploaded a file dated in the future (a camera
+  with its clock set wrong) again on every run: O2 Cloud doesn't keep
+  such a date and puts the upload's, so the local copy always looked
+  newer. Of the same size, it is now left alone.
 
 ### Internal
 - `src/ops.rs` (10,000 lines) is split into a module per group of
