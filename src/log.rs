@@ -91,7 +91,7 @@ static LOGGER: OnceLock<Logger> = OnceLock::new();
 
 /// `<cache dir>/o2cli/logs`, where run logs and crash reports go.
 pub fn dir() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| d.join("o2cli").join("logs"))
+    crate::testing::cache_dir().map(|d| d.join("o2cli").join("logs"))
 }
 
 /// Start logging. `debug` is `--debug`: debug detail on stderr and in the

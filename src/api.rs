@@ -14,6 +14,18 @@ const AUTHORIZE_URL_PREFIX: &str = "https://apiseg.telefonica.es/";
 /// Separate host for binary uploads.
 const UPLOAD_URL: &str = "https://upload.cloud.o2online.es";
 
+/// `url` (one of the consts here), or the same path on the test server
+/// (see `crate::testing`).
+fn real_or_test(url: &'static str) -> std::borrow::Cow<'static, str> {
+    crate::testing::url(url)
+}
+fn base_url() -> std::borrow::Cow<'static, str> {
+    real_or_test(BASE_URL)
+}
+fn upload_url() -> std::borrow::Cow<'static, str> {
+    real_or_test(UPLOAD_URL)
+}
+
 /// Telefónica OpenID Connect endpoints used by the optional token-login
 /// flow (the one the mobile app uses). This flow exchanges the code on
 /// the client side with an OAuth `client_id`/`client_secret`, which the
@@ -384,7 +396,7 @@ where
                     "file still being validated (MED-1017); trying again",
                     fields,
                 );
-                tokio::time::sleep(VALIDATION_RETRY_DELAY).await;
+                tokio::time::sleep(crate::testing::wait(VALIDATION_RETRY_DELAY)).await;
             }
             result => return result,
         }
@@ -588,12 +600,27 @@ trait SendTraced {
 
 impl SendTraced for reqwest::RequestBuilder {
     async fn send_traced(self) -> Result<reqwest::Response, reqwest::Error> {
+        // A test run sends nothing but to the mock server (see
+        // `crate::testing`): anything else is a bug in the switch, and
+        // stops the run before it goes out.
+        let this = if crate::testing::active() {
+            let (client, req) = self.build_split();
+            let req = req.map_err(reqwest::Error::without_url)?;
+            assert!(
+                crate::testing::allowed(req.url()),
+                "a test run tried to reach {}",
+                req.url().host_str().unwrap_or("?")
+            );
+            reqwest::RequestBuilder::from_parts(client, req)
+        } else {
+            self
+        };
         let n = REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let logged = crate::log::enabled(crate::log::Level::Debug);
         if !tracing() && !logged {
-            return self.send().await.map_err(reqwest::Error::without_url);
+            return this.send().await.map_err(reqwest::Error::without_url);
         }
-        let (client, req) = self.build_split();
+        let (client, req) = this.build_split();
         let req = req.map_err(reqwest::Error::without_url)?;
         let url = req.url();
         let action = url
@@ -793,12 +820,35 @@ impl O2Client {
         };
 
         let jar = std::sync::Arc::new(reqwest::cookie::Jar::default());
-        let client = Client::builder()
+        // A test run (see `crate::testing`): no proxy, the real hosts
+        // resolve to this machine, and redirects only to the mock server.
+        let builder = || {
+            let mut b = Client::builder();
+            if crate::testing::active() {
+                let here = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+                for host in crate::testing::REAL_HOSTS {
+                    b = b.resolve(host, here);
+                }
+                b = b
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                        if !crate::testing::allowed(attempt.url()) {
+                            attempt.error("a test run only talks to the mock server")
+                        } else if attempt.previous().len() > 10 {
+                            attempt.error("too many redirects")
+                        } else {
+                            attempt.follow()
+                        }
+                    }));
+            }
+            b
+        };
+        let client = builder()
             .cookie_provider(jar.clone())
             .default_headers(headers.clone())
             .connect_timeout(Duration::from_secs(15))
             .build()?;
-        let no_redirect = Client::builder()
+        let no_redirect = builder()
             .cookie_provider(jar)
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(15))
@@ -825,7 +875,7 @@ impl O2Client {
     /// before making any SAPI calls — CloudFront blocks requests that
     /// lack a valid session cookie.
     pub async fn init_session(&self) -> Result<Option<String>, O2Error> {
-        let url = format!("{}/", BASE_URL);
+        let url = format!("{}/", base_url());
 
         let resp = self
             .client
@@ -854,7 +904,7 @@ impl O2Client {
     /// Network failures are returned as errors, so being offline doesn't
     /// trigger a re-login (and its login window).
     pub async fn is_session_valid(&self, auth: &AuthConfig) -> Result<bool, O2Error> {
-        let url = format!("{}/sapi/profile/role", BASE_URL);
+        let url = format!("{}/sapi/profile/role", base_url());
         let req = self
             .client
             .get(&url)
@@ -1011,7 +1061,7 @@ impl O2Client {
                     "status": resp.status().as_u16(), "attempt": retry, "wait_ms": wait.as_millis() as u64,
                 }),
             );
-            tokio::time::sleep(wait).await;
+            tokio::time::sleep(crate::testing::wait(wait)).await;
         }
     }
 
@@ -1024,7 +1074,7 @@ impl O2Client {
     /// `GET /sapi/system/information?action=get`
     #[allow(dead_code)]
     pub async fn system_information(&self) -> Result<SystemInfo, O2Error> {
-        let url = format!("{}/sapi/system/information", BASE_URL);
+        let url = format!("{}/sapi/system/information", base_url());
         let req = self.client.get(&url).query(&[("action", "get")]);
 
         let resp = self
@@ -1049,7 +1099,7 @@ impl O2Client {
     /// Telefónica authorization page, whose URL is returned. The user
     /// enters their phone number and SMS code there.
     pub async fn start_oauth_login(&self) -> Result<String, O2Error> {
-        let url = format!("{}/sapi/oauth/pkce/authorize", BASE_URL);
+        let url = format!("{}/sapi/oauth/pkce/authorize", base_url());
         let resp = self
             .no_redirect
             .get(&url)
@@ -1093,7 +1143,7 @@ impl O2Client {
         code: &str,
         state: &str,
     ) -> Result<SessionTokens, O2Error> {
-        let url = format!("{}/sapi/login/oauth", BASE_URL);
+        let url = format!("{}/sapi/login/oauth", base_url());
         let resp = self
             .no_redirect
             .get(&url)
@@ -1136,7 +1186,7 @@ impl O2Client {
         let (verifier, challenge) = pkce_pair();
         let state = hex_of(&random_bytes(7)); // 14 hex chars, as the app sends
         let nonce = random_nonce();
-        let mut url = url::Url::parse(OIDC_AUTHORIZE_URL)
+        let mut url = url::Url::parse(&real_or_test(OIDC_AUTHORIZE_URL))
             .map_err(|e| O2Error::Auth(format!("bad authorize URL: {}", e)))?;
         url.query_pairs_mut()
             .append_pair("state", &state)
@@ -1168,7 +1218,7 @@ impl O2Client {
         // 1. Exchange the code for OIDC tokens at Telefónica.
         let token_resp = self
             .client
-            .post(OIDC_TOKEN_URL)
+            .post(real_or_test(OIDC_TOKEN_URL).as_ref())
             .timeout(REQUEST_TIMEOUT)
             .form(&[
                 ("grant_type", "authorization_code"),
@@ -1230,7 +1280,7 @@ impl O2Client {
         auth_header: &str,
         existing: Option<(&str, &str)>,
     ) -> Result<SapiSession, O2Error> {
-        let url = format!("{}/sapi/login/oauth", BASE_URL);
+        let url = format!("{}/sapi/login/oauth", base_url());
         // The renewal carries the existing `validationkey` (CSRF guard);
         // the first login has none yet.
         let mut query = vec![("action", "login"), ("responsetime", "true")];
@@ -1324,7 +1374,7 @@ impl O2Client {
     ///
     /// `GET /sapi/profile?action=get`
     pub async fn get_profile_msisdn(&self, auth: &AuthConfig) -> Result<Option<String>, O2Error> {
-        let url = format!("{}/sapi/profile", BASE_URL);
+        let url = format!("{}/sapi/profile", base_url());
         let req = self
             .client
             .get(&url)
@@ -1400,7 +1450,7 @@ impl O2Client {
         &self,
         auth: &AuthConfig,
     ) -> Result<(reqwest::StatusCode, String), O2Error> {
-        let url = format!("{}/sapi/media/folder", BASE_URL);
+        let url = format!("{}/sapi/media/folder", base_url());
         // A short outage can also answer 200 with `FOL-1000` ("Unknown
         // exception in folder handling"): tried again like a 500.
         let mut retry = 0;
@@ -1425,7 +1475,7 @@ impl O2Client {
                 "folder list: FOL-1000 (outage); trying again",
                 fields,
             );
-            tokio::time::sleep(Duration::from_secs(1 << retry)).await;
+            tokio::time::sleep(crate::testing::wait(Duration::from_secs(1 << retry))).await;
             retry += 1;
         }
     }
@@ -1541,7 +1591,7 @@ impl O2Client {
                 );
                 said = true;
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(crate::testing::wait(Duration::from_secs(5))).await;
         }
     }
 
@@ -1645,7 +1695,7 @@ impl O2Client {
     ///
     /// `GET /sapi/profile/changes?action=get&from=<ms>&origin=omh,dropbox`
     async fn changes_since(&self, from: u64, auth: &AuthConfig) -> Result<Changes, O2Error> {
-        let url = format!("{}/sapi/profile/changes", BASE_URL);
+        let url = format!("{}/sapi/profile/changes", base_url());
         let req = self.client.get(&url).timeout(REQUEST_TIMEOUT).query(&[
             ("action", "get"),
             ("from", &from.to_string()),
@@ -1735,7 +1785,7 @@ impl O2Client {
             media: Vec<MediaItem>,
         }
 
-        let url = format!("{}/sapi/media", BASE_URL);
+        let url = format!("{}/sapi/media", base_url());
         let payload = serde_json::json!({
             "data": {
                 "fields": ["name", "size", "folderid", "url", "creationdate", "modificationdate",
@@ -1829,7 +1879,7 @@ impl O2Client {
             }
         });
         let request = || async {
-            let url = format!("{}/sapi/media", BASE_URL);
+            let url = format!("{}/sapi/media", base_url());
             let req = self
                 .client
                 .post(&url)
@@ -1901,7 +1951,7 @@ impl O2Client {
             }
         });
         let request = || async {
-            let url = format!("{}/sapi/media", BASE_URL);
+            let url = format!("{}/sapi/media", base_url());
             let req = self
                 .client
                 .post(&url)
@@ -1958,7 +2008,7 @@ impl O2Client {
         // At most 2,000 pages (a million files): a server that ignored the
         // offset would otherwise be asked forever.
         for _ in 0..2000 {
-            let url = format!("{}/sapi/media/{}", BASE_URL, kind);
+            let url = format!("{}/sapi/media/{}", base_url(), kind);
             let offset = all.len().to_string();
             let req = self.client.get(&url).timeout(REQUEST_TIMEOUT).query(&[
                 ("action", "get"),
@@ -2020,7 +2070,7 @@ impl O2Client {
         });
         let mut labels = Vec::new();
         loop {
-            let url = format!("{}/sapi/label", BASE_URL);
+            let url = format!("{}/sapi/label", base_url());
             let offset = labels.len().to_string();
             let req = self
                 .client
@@ -2074,7 +2124,7 @@ impl O2Client {
                 Some(url) => return Ok(url),
                 None if attempt < VALIDATION_RETRIES => {
                     attempt += 1;
-                    tokio::time::sleep(VALIDATION_RETRY_DELAY).await;
+                    tokio::time::sleep(crate::testing::wait(VALIDATION_RETRY_DELAY)).await;
                 }
                 None => {
                     return Err(O2Error::NotFound(format!(
@@ -2106,7 +2156,7 @@ impl O2Client {
                 problem
             )));
         }
-        let url = format!("{}/sapi/media/folder", BASE_URL);
+        let url = format!("{}/sapi/media/folder", base_url());
         let now = crate::util::system_time_to_compact_iso(std::time::SystemTime::now());
 
         #[derive(Serialize)]
@@ -2246,7 +2296,7 @@ impl O2Client {
     ///
     /// `GET /sapi/media?action=get-storage-space&softdeleted=true`
     pub async fn storage_space(&self, auth: &AuthConfig) -> Result<StorageSpace, O2Error> {
-        let url = format!("{}/sapi/media", BASE_URL);
+        let url = format!("{}/sapi/media", base_url());
         let req = self.client.get(&url).timeout(REQUEST_TIMEOUT).query(&[
             ("action", "get-storage-space"),
             ("softdeleted", "true"),
@@ -2283,7 +2333,7 @@ impl O2Client {
     }
 
     async fn delete_folder_once(&self, folder_id: u64, auth: &AuthConfig) -> Result<(), O2Error> {
-        let url = format!("{}/sapi/media/folder", BASE_URL);
+        let url = format!("{}/sapi/media/folder", base_url());
         let req = self.client.post(&url).timeout(REQUEST_TIMEOUT).query(&[
             ("action", "softdelete"),
             ("id", &folder_id.to_string()),
@@ -2316,7 +2366,7 @@ impl O2Client {
     }
 
     async fn delete_files_once(&self, media_ids: &[u64], auth: &AuthConfig) -> Result<(), O2Error> {
-        let url = format!("{}/sapi/media/file", BASE_URL);
+        let url = format!("{}/sapi/media/file", base_url());
         let payload = serde_json::json!({ "data": { "files": media_ids } });
 
         let req = self
@@ -2363,7 +2413,7 @@ impl O2Client {
         what: &str,
         auth: &AuthConfig,
     ) -> Result<String, O2Error> {
-        let url = format!("{}/sapi/{}", BASE_URL, path);
+        let url = format!("{}/sapi/{}", base_url(), path);
         let mut req = self
             .client
             .post(&url)
@@ -2542,7 +2592,7 @@ impl O2Client {
     ///
     /// `GET /sapi/system/information?action=get`
     pub async fn account_limits(&self, auth: &AuthConfig) -> Result<Limits, O2Error> {
-        let url = format!("{}/sapi/system/information", BASE_URL);
+        let url = format!("{}/sapi/system/information", base_url());
         let req = self
             .client
             .get(&url)
@@ -2593,7 +2643,7 @@ impl O2Client {
         offset: u64,
         auth: &AuthConfig,
     ) -> Result<UploadEnd, O2Error> {
-        let url = format!("{}/sapi/upload", UPLOAD_URL);
+        let url = format!("{}/sapi/upload", upload_url());
 
         let metadata = serde_json::to_string(&RawRequest { data: meta })
             .map_err(|e| O2Error::Api(format!("Failed to serialize upload metadata: {}", e)))?;
@@ -2633,7 +2683,7 @@ impl O2Client {
                 "upload turned away (busy); sending it again",
                 fields,
             );
-            tokio::time::sleep(wait).await;
+            tokio::time::sleep(crate::testing::wait(wait)).await;
         };
 
         let status = resp.status();
@@ -2797,7 +2847,7 @@ impl O2Client {
         auth: &AuthConfig,
         what: &str,
     ) -> Result<String, O2Error> {
-        let url = format!("{}{}", BASE_URL, path);
+        let url = format!("{}{}", base_url(), path);
         let req = self
             .client
             .post(&url)
@@ -2956,7 +3006,7 @@ impl O2Client {
         // name sent as UTF-8 came out garbled ("Ã±" for "ñ").
         let form_value = ascii_json(&serde_json::json!({ "data": data }).to_string());
 
-        let url = format!("{}/sapi/upload/{}", BASE_URL, kind);
+        let url = format!("{}/sapi/upload/{}", base_url(), kind);
         let req = self
             .client
             .post(&url)
@@ -3765,10 +3815,10 @@ impl Thumbnail {
 
 /// An O2 URL to open: O2 gives most as paths on its own server.
 pub fn absolute_url(url: &str) -> String {
-    url::Url::parse(BASE_URL)
+    url::Url::parse(&base_url())
         .and_then(|base| base.join(url))
         .map(String::from)
-        .unwrap_or_else(|_| format!("{}/{}", BASE_URL, url.trim_start_matches('/')))
+        .unwrap_or_else(|_| format!("{}/{}", base_url(), url.trim_start_matches('/')))
 }
 
 impl MediaDetails {
@@ -4361,7 +4411,7 @@ mod tests {
         assert!(small.unwrap().absolute_url().ends_with("k=small"));
         assert_eq!(
             big.unwrap().absolute_url(),
-            format!("{}/sapi/download/picture?action=get&k=big", BASE_URL)
+            format!("{}/sapi/download/picture?action=get&k=big", base_url())
         );
         // No GPS, or 0,0 (a camera without a fix): no location.
         let none: MediaDetails = serde_json::from_value(serde_json::json!({
@@ -4406,13 +4456,13 @@ mod tests {
         // URLs: relative, absolute and without a slash.
         assert_eq!(
             absolute_url("/sapi/x?k=1"),
-            format!("{}/sapi/x?k=1", BASE_URL)
+            format!("{}/sapi/x?k=1", base_url())
         );
         assert_eq!(
             absolute_url("https://other.example/a"),
             "https://other.example/a"
         );
-        assert_eq!(absolute_url("sapi/x"), format!("{}/sapi/x", BASE_URL));
+        assert_eq!(absolute_url("sapi/x"), format!("{}/sapi/x", base_url()));
         // An item that isn't one: an error, not a panic.
         assert!(detailed_items(Some(&serde_json::json!([{"name": "x"}]))).is_err());
         assert!(detailed_items(None).unwrap().is_empty());

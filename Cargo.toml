@@ -48,5 +48,8 @@ strip = true
 codegen-units = 1
 
 [dev-dependencies]
+assert_cmd = "2.2.2"
+tempfile = "3.27.0"
 # A paused clock for the --bwlimit tests.
 tokio = { version = "1", features = ["test-util"] }
+wiremock = "0.6.5"
