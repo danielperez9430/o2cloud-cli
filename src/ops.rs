@@ -7806,6 +7806,42 @@ mod tests {
     }
     use super::*;
 
+    /// A rejected upload says why, keeping the error's kind.
+    #[test]
+    fn test_explain_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let heic = dir.path().join("photo.jpg");
+        let mut bytes = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic".to_vec();
+        bytes.extend([7u8; 2000]);
+        std::fs::write(&heic, &bytes).unwrap();
+        let rejected = || O2Error::api_coded("MED-1050", "Upload failed: not supported (MED-1050)");
+        let e = explain_rejection(rejected(), &heic);
+        assert!(e.to_string().contains("named .jpg"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("Upload failed: not supported (MED-1050)"),
+            "{e}"
+        );
+        assert_eq!(e.sapi_code(), Some("MED-1050"));
+        // Another code, or a file that is what it says: as it was.
+        let other = O2Error::api_coded("MED-1004", "Quota exceeded (MED-1004)");
+        assert_eq!(
+            explain_rejection(other, &heic).to_string(),
+            "API error: Quota exceeded (MED-1004)"
+        );
+        let txt = dir.path().join("a.txt");
+        std::fs::write(&txt, b"hello").unwrap();
+        assert_eq!(
+            explain_rejection(rejected(), &txt).to_string(),
+            rejected().to_string()
+        );
+        // Not an API error: untouched.
+        assert!(matches!(
+            explain_rejection(O2Error::NotLoggedIn, &heic),
+            O2Error::NotLoggedIn
+        ));
+    }
+
     #[test]
     fn test_build_zip_produces_readable_archive() {
         let tmp = std::env::temp_dir().join(format!("o2cli_test_zip_{}", std::process::id()));
