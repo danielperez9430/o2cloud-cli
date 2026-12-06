@@ -52,6 +52,11 @@ impl O2 {
         self.dir.path().join("config").join("o2cli")
     }
 
+    /// A file of the binary's cache (`media-cache.json`…).
+    pub fn cache_file(&self, name: &str) -> PathBuf {
+        self.dir.path().join("cache").join("o2cli").join(name)
+    }
+
     /// The session as the binary left it.
     pub fn saved_session(&self) -> Option<Value> {
         let raw = std::fs::read(self.config_dir().join("auth.json")).ok()?;
@@ -198,4 +203,78 @@ pub fn write(dir: &Path, name: &str, content: &[u8]) -> PathBuf {
     }
     std::fs::write(&p, content).unwrap();
     p
+}
+
+/// A proxy to `o2`'s mock that drops the first `drops` connections as
+/// soon as a request comes in, unanswered (a reset, a Wi-Fi change), and
+/// passes the rest through. Its address, for `O2CLOUD_TEST_SERVER`, and
+/// how many connections it has had. On threads of its own: the test's
+/// runtime is blocked while the binary runs.
+pub fn dropping_proxy(
+    o2: &O2,
+    drops: usize,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    proxy(o2, drops, None)
+}
+
+/// A proxy to `o2`'s mock that drops the connection of any request
+/// containing `pattern` (e.g. `action=save`), unanswered.
+pub fn dropping_requests(
+    o2: &O2,
+    pattern: &'static str,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    proxy(o2, 0, Some(pattern))
+}
+
+fn proxy(
+    o2: &O2,
+    drops: usize,
+    pattern: Option<&'static str>,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let target = *o2.server.address();
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = seen.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { return };
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 64 * 1024];
+                if n < drops {
+                    let _ = conn.read(&mut buf);
+                    return;
+                }
+                let Ok(up) = std::net::TcpStream::connect(target) else {
+                    return;
+                };
+                let (mut up_r, mut up_w) = (up.try_clone().unwrap(), up);
+                let mut c_w = conn.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut up_r, &mut c_w);
+                    let _ = c_w.shutdown(std::net::Shutdown::Both);
+                });
+                // Client to server, looking at each request's start.
+                loop {
+                    let Ok(got) = conn.read(&mut buf) else { break };
+                    if got == 0 {
+                        break;
+                    }
+                    let chunk = String::from_utf8_lossy(&buf[..got]);
+                    if pattern.is_some_and(|p| chunk.contains(p)) {
+                        break;
+                    }
+                    if up_w.write_all(&buf[..got]).is_err() {
+                        break;
+                    }
+                }
+                let _ = up_w.shutdown(std::net::Shutdown::Both);
+                let _ = conn.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    (format!("http://{addr}"), seen)
 }

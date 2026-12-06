@@ -4,27 +4,44 @@
 //! server's change log (`/sapi/profile/changes`), which reports every file
 //! added, changed, moved or deleted since a point in time.
 //!
-//! The file holds file names, so it gets the same permissions as the
-//! session file, and `logout` deletes it. `O2CLOUD_CACHE=0` turns it off.
+//! It is two files, so that what most commands check (whether uploads
+//! are still pending) doesn't read a list of hundreds of thousands of
+//! files, and a run that changed nothing writes nothing:
+//! - `media-cache.json`, the state: account, cursor, pending uploads;
+//! - `media-list.json`, the files, in listing order, one row each.
+//!
+//! Both carry the same `generation`, set when the list is written: a list
+//! that doesn't match the state (another run wrote one in between) isn't
+//! used, and everything is listed again.
+//!
+//! The files hold file names, so they get the same permissions as the
+//! session file, and `logout` deletes them. `O2CLOUD_CACHE=0` turns it off.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::api::MediaItem;
+
 /// Bumped when the format changes; an older file is ignored (2: files
-/// carry `modificationdate`; 3: `uploaded`).
-const VERSION: u32 = 3;
+/// carry `modificationdate`; 3: `uploaded`; 4: two files, rows).
+const VERSION: u32 = 4;
 
 /// After this long the whole account is listed again, in case the change
 /// log ever missed something.
 pub const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 
-/// The file list as of `cursor`.
-#[derive(Serialize, Deserialize)]
+/// The state of the cache: everything but the files.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct MediaCache {
     version: u32,
     /// Whose files these are (the phone number of the session).
     pub account: String,
+    /// Which list of files goes with this state (see the module's doc).
+    pub generation: u64,
+    /// How many files the list holds.
+    pub files: usize,
     /// Server time (Unix ms) up to which the change log has been applied.
     pub cursor: u64,
     /// When the whole account was last listed (Unix seconds).
@@ -40,11 +57,10 @@ pub struct MediaCache {
     /// uploaded rather than 10–60 s later.
     #[serde(default)]
     pub provisional: Vec<CachedItem>,
-    pub media: Vec<CachedItem>,
 }
 
 /// The fields of a `MediaItem` the CLI uses, minus the download URL,
-/// which expires.
+/// which expires: what this CLI sent of a file it uploaded.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct CachedItem {
     pub id: u64,
@@ -60,17 +76,85 @@ pub struct CachedItem {
 }
 
 impl MediaCache {
-    pub fn new(account: &str, cursor: u64, media: Vec<CachedItem>) -> Self {
+    pub fn new(account: &str, cursor: u64) -> Self {
         MediaCache {
             version: VERSION,
             account: account.to_string(),
+            generation: 0,
+            files: 0,
             cursor,
             listed_at: crate::config::now_unix(),
             pending: Vec::new(),
             provisional: Vec::new(),
-            media,
         }
     }
+}
+
+/// A file of the list, written as a row (`[id, name, folder, size, date,
+/// uploaded, created, modified]`): half the size of named fields, and
+/// read without the server's lenient parsing.
+type RowTuple = (
+    u64,
+    Option<String>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+);
+
+struct Row<'a>(&'a MediaItem);
+
+impl Serialize for Row<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let m = self.0;
+        (
+            m.id,
+            &m.name,
+            m.folderid,
+            m.size,
+            m.date,
+            m.uploaded,
+            m.creationdate,
+            m.modificationdate,
+        )
+            .serialize(s)
+    }
+}
+
+struct OwnedRow(MediaItem);
+
+impl<'de> Deserialize<'de> for OwnedRow {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (id, name, folderid, size, date, uploaded, creationdate, modificationdate) =
+            RowTuple::deserialize(d)?;
+        Ok(OwnedRow(MediaItem {
+            id,
+            name,
+            folderid,
+            size,
+            url: None,
+            date,
+            uploaded,
+            creationdate,
+            modificationdate,
+        }))
+    }
+}
+
+#[derive(Serialize)]
+struct ListOut<'a> {
+    version: u32,
+    generation: u64,
+    media: Vec<Row<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ListIn {
+    version: u32,
+    generation: u64,
+    media: Vec<OwnedRow>,
 }
 
 /// Whether the cache is on (it is unless `O2CLOUD_CACHE` is `0`).
@@ -78,18 +162,93 @@ pub fn enabled() -> bool {
     std::env::var("O2CLOUD_CACHE").map_or(true, |v| v != "0")
 }
 
-/// `<cache dir>/o2cli/media-cache.json`
-fn path() -> Option<PathBuf> {
-    crate::testing::cache_dir().map(|d| d.join("o2cli").join("media-cache.json"))
+/// `<cache dir>/o2cli/<name>`
+fn file(name: &str) -> Option<PathBuf> {
+    crate::testing::cache_dir().map(|d| d.join("o2cli").join(name))
 }
 
-/// The cache of `account`, unless there is none, it is unreadable, from
-/// another version or account, or older than `MAX_AGE_SECS`.
+const STATE: &str = "media-cache.json";
+const LIST: &str = "media-list.json";
+
+/// The state as this run last read or wrote it, so the checks a command
+/// makes (`pending_count`, `provisional_ids`…) read the file once.
+static MEMO: Mutex<Option<MediaCache>> = Mutex::new(None);
+
+fn memo() -> std::sync::MutexGuard<'static, Option<MediaCache>> {
+    MEMO.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_state() -> Option<MediaCache> {
+    let json = std::fs::read(file(STATE)?).ok()?;
+    serde_json::from_slice(&json).ok()
+}
+
+/// The state of `account`'s cache, unless there is none, it is
+/// unreadable, from another version or account, or older than
+/// `MAX_AGE_SECS`.
 pub fn load(account: &str) -> Option<MediaCache> {
-    let json = std::fs::read(path()?).ok()?;
-    let cache: MediaCache = serde_json::from_slice(&json).ok()?;
+    let mut memo = memo();
+    if memo.as_ref().is_none_or(|c| c.account != account) {
+        *memo = read_state();
+    }
+    let cache = memo.as_ref()?;
     let fresh = crate::config::now_unix().saturating_sub(cache.listed_at) < MAX_AGE_SECS;
-    (cache.version == VERSION && cache.account == account && fresh).then_some(cache)
+    (cache.version == VERSION && cache.account == account && fresh).then(|| cache.clone())
+}
+
+/// The files of `cache`, in listing order, unless the list is missing,
+/// unreadable or not the one that goes with it.
+pub fn load_media(cache: &MediaCache) -> Option<Vec<MediaItem>> {
+    let json = std::fs::read(file(LIST)?).ok()?;
+    let list: ListIn = serde_json::from_slice(&json).ok()?;
+    drop(json);
+    (list.version == VERSION && list.generation == cache.generation)
+        .then(|| list.media.into_iter().map(|r| r.0).collect())
+}
+
+/// Save `cache` and its files (in listing order), under a new generation.
+/// The cache is only a speed-up, so failing to save it isn't an error.
+pub fn save(cache: &mut MediaCache, media: &[MediaItem]) {
+    // Any number another run won't pick at the same time.
+    cache.generation = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+        ^ u64::from(std::process::id());
+    cache.files = media.len();
+    let list = ListOut {
+        version: VERSION,
+        generation: cache.generation,
+        media: media.iter().map(Row).collect(),
+    };
+    // The list first: a state is never saved before its list.
+    if serde_json::to_vec(&list).is_ok_and(|json| write(LIST, &json)) {
+        save_state(cache);
+    }
+}
+
+/// Save `cache` (its list of files is unchanged).
+pub fn save_state(cache: &MediaCache) {
+    if serde_json::to_vec(cache).is_ok_and(|json| write(STATE, &json)) {
+        *memo() = Some(cache.clone());
+    }
+}
+
+/// Write `json` to the cache file `name`, through a temporary file, so a
+/// reader never sees half of it.
+fn write(name: &str, json: &[u8]) -> bool {
+    let Some(path) = file(name) else { return false };
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+    if crate::config::write_private(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        return true;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    false
 }
 
 /// Note files just uploaded to `account` (as sent): listings can take a
@@ -102,22 +261,23 @@ pub fn note_uploaded(account: &str, items: &[CachedItem]) {
     if !enabled() || account.is_empty() || items.is_empty() {
         return;
     }
+    // From the file, not this run's copy: another run may have saved
+    // since, and its changes are kept.
+    *memo() = None;
     let Some(mut cache) = load(account) else {
         return;
     };
     if note(&mut cache, items, crate::config::now_unix()) {
-        save(&cache);
+        save_state(&cache);
     }
 }
 
-/// `note_uploaded` on a loaded cache; whether anything was added.
+/// `note_uploaded` on a loaded cache; whether anything was added. A file
+/// the list already has is dropped from the provisional ones when the
+/// list is read (see `with_provisional`).
 fn note(cache: &mut MediaCache, items: &[CachedItem], now: u64) -> bool {
-    let mut known: std::collections::HashSet<u64> = cache
-        .media
-        .iter()
-        .map(|m| m.id)
-        .chain(cache.pending.iter().map(|(id, _)| *id))
-        .collect();
+    let mut known: std::collections::HashSet<u64> =
+        cache.pending.iter().map(|(id, _)| *id).collect();
     let mut added = false;
     for item in items {
         if known.insert(item.id) {
@@ -127,6 +287,48 @@ fn note(cache: &mut MediaCache, items: &[CachedItem], now: u64) -> bool {
         }
     }
     added
+}
+
+/// The order listings show files in: by name, ignoring case (each name's
+/// exact form, then its ID, break ties).
+pub fn listing_key(m: &MediaItem) -> (String, &str, u64) {
+    let name = m.name.as_deref().unwrap_or("");
+    (name.to_lowercase(), name, m.id)
+}
+
+/// Put `media` in listing order.
+pub fn sort(media: &mut [MediaItem]) {
+    media.sort_by_cached_key(|m| {
+        let (lower, name, id) = listing_key(m);
+        (lower, name.to_string(), id)
+    });
+}
+
+/// Insert `item` into `media` (in listing order) where it goes.
+pub fn insert_sorted(media: &mut Vec<MediaItem>, item: MediaItem) {
+    let at = {
+        let key = listing_key(&item);
+        media.partition_point(|m| listing_key(m) < key)
+    };
+    media.insert(at, item);
+}
+
+/// `media` (from the list) with the files this CLI uploaded that the
+/// server doesn't return yet, as sent, unless the list has them already.
+pub fn with_provisional(cache: &MediaCache, mut media: Vec<MediaItem>) -> Vec<MediaItem> {
+    let mut pending: std::collections::HashSet<u64> =
+        cache.pending.iter().map(|(id, _)| *id).collect();
+    if cache.provisional.iter().all(|p| !pending.contains(&p.id)) {
+        return media;
+    }
+    // One pass over the list for what it has already.
+    for m in &media {
+        pending.remove(&m.id);
+    }
+    for p in cache.provisional.iter().filter(|p| pending.contains(&p.id)) {
+        insert_sorted(&mut media, MediaItem::from_cached(p));
+    }
+    media
 }
 
 /// How many files the cache of `account` is still waiting for the server
@@ -190,7 +392,7 @@ struct Recent {
 
 /// `<cache dir>/o2cli/recent-uploads.json`
 fn recent_path() -> Option<PathBuf> {
-    crate::testing::cache_dir().map(|d| d.join("o2cli").join("recent-uploads.json"))
+    file("recent-uploads.json")
 }
 
 fn load_recent(now: u64) -> Vec<Recent> {
@@ -239,31 +441,16 @@ pub fn recent_in(account: &str, folder_id: u64) -> Vec<(u64, CachedItem)> {
         .collect()
 }
 
-/// Save the cache. It is only a speed-up, so failing to save it isn't an
-/// error. It is written to a temporary file first, so a reader never sees
-/// half of it.
-pub fn save(cache: &MediaCache) {
-    let Some(path) = path() else { return };
-    let Some(dir) = path.parent() else { return };
-    let Ok(json) = serde_json::to_vec(cache) else {
-        return;
-    };
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let tmp = dir.join(format!("media-cache.{}.tmp", std::process::id()));
-    if crate::config::write_private(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-        return;
-    }
-    let _ = std::fs::remove_file(&tmp);
-}
-
 /// Delete the cache, if there is one.
 pub fn clear() -> std::io::Result<()> {
+    *memo() = None;
     if let Some(p) = recent_path() {
         let _ = std::fs::remove_file(p);
     }
-    match path() {
+    if let Some(p) = file(LIST) {
+        let _ = std::fs::remove_file(p);
+    }
+    match file(STATE) {
         Some(path) if path.exists() => std::fs::remove_file(path),
         _ => Ok(()),
     }
@@ -286,12 +473,18 @@ mod tests {
         }
     }
 
+    fn media(id: u64, name: &str) -> MediaItem {
+        MediaItem::from_cached(&CachedItem {
+            name: Some(name.to_string()),
+            ..item(id)
+        })
+    }
+
     #[test]
     fn test_note_uploaded_is_provisional() {
-        let mut cache = MediaCache::new("600", 0, vec![item(1)]);
-        // A file already listed isn't noted again; a new one is, both as
-        // pending and as what was sent.
-        assert!(note(&mut cache, &[item(1), item(2)], 50));
+        let mut cache = MediaCache::new("600", 0);
+        // A new file is noted both as pending and as what was sent, once.
+        assert!(note(&mut cache, &[item(2)], 50));
         assert_eq!(cache.pending, vec![(2, 50)]);
         assert_eq!(cache.provisional, vec![item(2)]);
         assert!(!note(&mut cache, &[item(2)], 60));
@@ -300,5 +493,68 @@ mod tests {
         assert_eq!(unknown_pending(&cache), 0);
         cache.pending.push((3, 70));
         assert_eq!(unknown_pending(&cache), 1);
+    }
+
+    #[test]
+    fn test_provisional_listed_in_order_once() {
+        let mut cache = MediaCache::new("600", 0);
+        let list = vec![media(1, "a.txt"), media(4, "C.txt")];
+        // Nothing provisional: the list as it is.
+        assert_eq!(with_provisional(&cache, list.clone()), list);
+        note(
+            &mut cache,
+            &[
+                CachedItem {
+                    name: Some("b.txt".into()),
+                    ..item(5)
+                },
+                // Already in the list (the server returned it since).
+                CachedItem {
+                    name: Some("C.txt".into()),
+                    ..item(4)
+                },
+            ],
+            1,
+        );
+        let ids: Vec<u64> = with_provisional(&cache, list.clone())
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec![1, 5, 4]);
+        // No longer pending: not shown as sent.
+        cache.pending.clear();
+        assert_eq!(with_provisional(&cache, list.clone()), list);
+    }
+
+    #[test]
+    fn test_listing_order() {
+        let mut v = vec![media(3, "b"), media(2, "B"), media(1, "a"), media(9, "B")];
+        sort(&mut v);
+        let ids: Vec<u64> = v.iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![1, 2, 9, 3]);
+        insert_sorted(&mut v, media(5, "A"));
+        insert_sorted(&mut v, media(8, "c"));
+        insert_sorted(&mut v, media(4, "B"));
+        let ids: Vec<u64> = v.iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![5, 1, 2, 4, 9, 3, 8]);
+    }
+
+    #[test]
+    fn test_rows_round_trip() {
+        let mut m = media(7, "x.jpg");
+        m.size = None;
+        let list = ListOut {
+            version: VERSION,
+            generation: 9,
+            media: vec![Row(&m)],
+        };
+        let json = serde_json::to_string(&list).unwrap();
+        assert_eq!(
+            json,
+            r#"{"version":4,"generation":9,"media":[[7,"x.jpg",9,null,1,1,1,1]]}"#
+        );
+        let back: ListIn = serde_json::from_str(&json).unwrap();
+        assert_eq!((back.version, back.generation), (VERSION, 9));
+        assert_eq!(back.media[0].0, m);
     }
 }
