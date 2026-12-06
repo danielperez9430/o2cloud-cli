@@ -359,8 +359,90 @@ enum Commands {
 
     /// Search files and folders by name
     Find {
-        /// Search query (case-insensitive substring match)
-        query: String,
+        /// Text the name contains (any case). Optional with a filter
+        query: Option<String>,
+
+        /// Only names matching this pattern (`*` and `?` wildcards, any
+        /// case), e.g. 'IMG_*.heic'
+        #[arg(short = 'n', long = "name", value_name = "PATTERN")]
+        pattern: Option<String>,
+
+        /// Only these kinds (comma-separated or repeated): folder, photo,
+        /// video, music, document. Files go by their extension
+        #[arg(
+            short = 't',
+            long = "type",
+            value_enum,
+            value_delimiter = ',',
+            value_name = "TYPE"
+        )]
+        types: Vec<ops::FindType>,
+
+        /// Only files of at least this size: bytes, or 500K, 10M, 2G
+        #[arg(long, value_name = "SIZE", value_parser = ops::parse_size)]
+        min_size: Option<u64>,
+
+        /// Only files of at most this size: bytes, or 500K, 10M, 2G
+        #[arg(long, value_name = "SIZE", value_parser = ops::parse_size)]
+        max_size: Option<u64>,
+
+        /// Only files taken or created (else uploaded) from this date on:
+        /// YYYY, YYYY-MM or YYYY-MM-DD (UTC)
+        #[arg(long, value_name = "DATE", value_parser = ops::parse_date_from)]
+        after: Option<u64>,
+
+        /// Only files taken or created (else uploaded) before the end of
+        /// this date: `--before 2024` is up to New Year's Eve 2024
+        #[arg(long, value_name = "DATE", value_parser = ops::parse_date_until)]
+        before: Option<u64>,
+
+        /// Only files added to the account from this date on
+        #[arg(long, value_name = "DATE", value_parser = ops::parse_date_from)]
+        added_after: Option<u64>,
+
+        /// Only files added to the account up to the end of this date
+        #[arg(long, value_name = "DATE", value_parser = ops::parse_date_until)]
+        added_before: Option<u64>,
+
+        /// Only under this folder (path or ID)
+        #[arg(long = "in", value_name = "FOLDER")]
+        within: Option<String>,
+
+        /// Sort files by name, size, date or added (as `ls`)
+        #[arg(short = 's', long, value_enum, default_value_t = ops::SortKey::Name)]
+        sort: ops::SortKey,
+
+        /// Reverse the sort order
+        #[arg(short = 'r', long)]
+        reverse: bool,
+
+        /// Also show each file's date
+        #[arg(short = 'l', long)]
+        long: bool,
+
+        /// Show at most N files (folders are all shown)
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
+
+    /// How much each folder holds (files, size, subfolders), biggest
+    /// first, and how many folders the account has of the 10,000 O2 Cloud
+    /// allows (the trash counts)
+    Du {
+        /// Folder path or ID (the whole account by default)
+        path: Option<String>,
+
+        /// Levels of subfolders to show (0: only the total)
+        #[arg(short = 'd', long, default_value_t = 1, value_name = "N")]
+        depth: usize,
+    },
+
+    /// Print a shell completion script, e.g.
+    /// `o2cloud completions zsh > ~/.zfunc/_o2cloud`
+    Completions {
+        /// The shell
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
     },
 
     /// Create a public link to a file or folder and print its URL
@@ -1070,9 +1152,68 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             ops::upload_files(&client, &auth, &files, folder, &upload.options(1), json).await?;
         }
 
-        Commands::Find { query } => {
+        Commands::Find {
+            query,
+            pattern,
+            types,
+            min_size,
+            max_size,
+            after,
+            before,
+            added_after,
+            added_before,
+            within,
+            sort,
+            reverse,
+            long,
+            limit,
+        } => {
+            let opts = ops::FindOptions {
+                query,
+                pattern,
+                types,
+                min_size,
+                max_size,
+                after,
+                before,
+                added_after,
+                added_before,
+                within,
+                list: ops::ListOptions {
+                    all: true,
+                    tree: false,
+                    folder_only: false,
+                    no_folder: false,
+                    sort,
+                    reverse,
+                    long,
+                    pattern: None,
+                    limit,
+                    json,
+                },
+            };
             let (client, auth) = require_client_and_auth().await?;
-            ops::find(&client, &auth, &query, json).await?;
+            ops::find(&client, &auth, &opts).await?;
+        }
+
+        Commands::Du { path, depth } => {
+            let (client, auth) = require_client_and_auth().await?;
+            ops::du(&client, &auth, path.as_deref(), depth, json).await?;
+        }
+
+        Commands::Completions { shell } => {
+            if json {
+                return Err(O2Error::Invalid(
+                    "completions prints a shell script: without --json".into(),
+                ));
+            }
+            use clap::CommandFactory;
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "o2cloud",
+                &mut std::io::stdout(),
+            );
         }
 
         Commands::Share { target } => {
@@ -1299,6 +1440,8 @@ async fn main() {
         cli.command,
         Commands::Ls { .. }
             | Commands::Find { .. }
+            | Commands::Du { .. }
+            | Commands::Completions { .. }
             | Commands::Status { .. }
             | Commands::Quota { .. }
             | Commands::Trash {

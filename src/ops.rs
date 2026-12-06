@@ -29,6 +29,8 @@ mod zipup;
 pub use zipup::{discard_zip, prepare_zip, upload_prepared_zip};
 mod list;
 pub use list::*;
+mod find;
+pub use find::{du, find, parse_date_from, parse_date_until, parse_size, FindOptions, FindType};
 mod upload;
 pub use upload::*;
 mod upload_dir;
