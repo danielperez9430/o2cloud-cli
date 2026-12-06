@@ -5,8 +5,9 @@ use super::*;
 // ------------------------------------------------------------------
 
 /// How `ls` orders files.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum SortKey {
+    #[default]
     Name,
     Size,
     Date,
@@ -15,7 +16,7 @@ pub enum SortKey {
 }
 
 /// Display options for `ls`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ListOptions {
     /// Every file under the folder, recursively, as a flat list.
     pub all: bool,
@@ -829,73 +830,3 @@ pub(super) fn resolve_path(
 // ------------------------------------------------------------------
 // Find
 // ------------------------------------------------------------------
-
-/// Search files and folders by name (case-insensitive substring).
-pub async fn find(
-    client: &O2Client,
-    auth: &AuthConfig,
-    query: &str,
-    json: bool,
-) -> Result<(), O2Error> {
-    let folders = client.get_all_folders(auth).await?;
-    let media = client.get_all_media(auth).await?;
-
-    let folder_name: HashMap<u64, String> =
-        folders.iter().map(|f| (f.id, f.name.clone())).collect();
-
-    let q = query.to_lowercase();
-    let mut found = 0u32;
-    let (mut found_folders, mut found_files, mut bytes) = (0u64, 0u64, 0u64);
-
-    // Folders
-    for f in &folders {
-        if f.name.to_lowercase().contains(&q) {
-            let path = resolve_path(f.id, &folder_name, &folders);
-            found_folders += 1;
-            if json {
-                crate::output::item(&folder_item(f, path));
-            } else {
-                println!("📁 {:<12}  {}/", f.id, path);
-            }
-            found += 1;
-        }
-    }
-
-    // Files (each folder's path worked out once, not once per file)
-    let tree = Tree::new(&folders, &folder_name, &[]);
-    for item in &media {
-        let name = item.name.as_deref().unwrap_or("");
-        if name.to_lowercase().contains(&q) {
-            let folder_path = item
-                .folderid
-                .map(|fid| tree.path(fid))
-                .unwrap_or_else(|| "/".into());
-            let full = if folder_path == "/" {
-                format!("/{}", name)
-            } else {
-                format!("{}/{}", folder_path, name)
-            };
-            found_files += 1;
-            bytes += item.size.unwrap_or(0);
-            if json {
-                crate::output::item(&file_item(item, full));
-            } else {
-                let size = item.size.map(format_size).unwrap_or_else(|| "-".into());
-                println!("📄 {:<12} {:>8}  {}", item.id, size, full);
-            }
-            found += 1;
-        }
-    }
-
-    if json {
-        crate::output::summary(serde_json::json!({
-            "query": query, "folders": found_folders, "files": found_files, "bytes": bytes,
-        }));
-    } else if found == 0 {
-        println!("No results for '{}'", query);
-    } else {
-        println!("──\n{} results for '{}'", found, query);
-    }
-
-    Ok(())
-}
