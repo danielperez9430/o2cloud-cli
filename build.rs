@@ -3,9 +3,9 @@
 //! and macOS give 8 MB. Ask for the same 8 MB on Windows.
 
 fn main() {
-    let target = std::env::var("TARGET").unwrap_or_default();
-    if target.contains("windows") {
-        if target.ends_with("-msvc") {
+    let var = |k| std::env::var(k).unwrap_or_default();
+    if var("CARGO_CFG_TARGET_OS") == "windows" {
+        if var("CARGO_CFG_TARGET_ENV") == "msvc" {
             println!("cargo:rustc-link-arg-bins=/STACK:8388608");
         } else {
             // MinGW (GNU ld).
