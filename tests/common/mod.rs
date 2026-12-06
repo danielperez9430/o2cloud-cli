@@ -238,13 +238,7 @@ pub fn dropping(o2: &O2, pattern: &'static str, drops: usize) -> String {
                         break;
                     }
                     let chunk = String::from_utf8_lossy(&buf[..got]);
-                    if chunk.contains(pattern)
-                        && dropped
-                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                                (n < drops).then_some(n + 1)
-                            })
-                            .is_ok()
-                    {
+                    if chunk.contains(pattern) && dropped.fetch_add(1, Ordering::SeqCst) < drops {
                         break;
                     }
                     if up_w.write_all(&buf[..got]).is_err() {
