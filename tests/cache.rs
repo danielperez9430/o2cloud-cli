@@ -83,13 +83,27 @@ async fn changes_are_applied_in_listing_order() {
     names(&o2);
     let state = std::fs::read(o2.cache_file("media-cache.json")).unwrap();
 
-    // 11 deleted, 13 added, 10 renamed.
+    // 11 deleted, 13 added, 10 renamed: reported to a query from before
+    // the change, and not to one from after it.
     Mock::given(method("GET"))
         .and(path("/sapi/profile/changes"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "requesttime": 9_000_000_000_000u64, "responsetime": 9_000_000_000_000u64,
-            "data": {"picture": {"N": [13], "U": ["10"], "D": [11]}}
-        })))
+        .respond_with(|req: &Request| {
+            let from: u64 = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "from")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap();
+            let data = if from < 9_000_000_000_000 - 60_000 {
+                json!({"picture": {"N": [13], "U": ["10"], "D": [11]}})
+            } else {
+                json!({})
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "requesttime": 9_000_000_000_000u64, "responsetime": 9_000_000_000_000u64,
+                "data": data
+            }))
+        })
         .with_priority(1)
         .mount(&o2.server)
         .await;
@@ -122,11 +136,12 @@ async fn changes_are_applied_in_listing_order() {
         serde_json::from_slice(&std::fs::read(o2.cache_file("media-cache.json")).unwrap()).unwrap();
     assert_eq!(saved["cursor"], 9_000_000_000_000u64);
     assert_eq!(saved["files"], 3);
-    // And read back as saved.
+    // And read back as saved, with nothing more to apply.
     assert_eq!(
         names(&o2),
         [json!("B2.jpg"), json!("C.jpg"), json!("z.jpg")]
     );
+    assert_eq!(by_id(&o2).await, 1);
 }
 
 async fn by_id(o2: &O2) -> usize {
