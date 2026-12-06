@@ -284,7 +284,13 @@ impl AuthLock {
                     );
                     return Some(AuthLock { path });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Windows refuses to create a file still being deleted
+                // (the other run just let go) with "access denied":
+                // waited for like one that is there.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                {
                     let old = fs::metadata(&path)
                         .and_then(|m| m.modified())
                         .ok()
