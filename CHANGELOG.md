@@ -49,6 +49,21 @@ All notable changes to o2cloud-cli will be documented in this file.
   PowerShell and elvish.
 
 ### Changed
+- `-j` is 4 by default (it was 2) for `upload-dir` and `download-dir`,
+  and plain `upload` has it too: several files go up at once, with one
+  progress bar. They go one at a time when two would have the same name
+  in the cloud, and at a terminal when the folder already has one of
+  their names (to ask about it). Its JSON items come as each file ends.
+- `upload-dir` creates the folders of each level 4 at a time, and reads
+  the local disk once (it walked it twice, which is slow on a network
+  share).
+- `upload-dir --delete` plans first on the listing of the cloud folder
+  it mirrors and its subfolders, not the whole account's, when that
+  takes fewer requests: on a large account, a few requests instead of
+  hundreds. What it deletes is still checked on the whole account's
+  listing (a folder's own can take longer to show a change), and
+  mirroring into the root lists everything, as the phone app's photos
+  are only in that listing.
 - Faster and lighter on large accounts: the file list cache is now two
   files, its state (`media-cache.json`) and the files (`media-list.json`,
   one compact row each, kept in listing order). Checks for pending

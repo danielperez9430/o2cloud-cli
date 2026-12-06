@@ -123,7 +123,7 @@ $ o2cloud upload-dir ./vacaciones --folder 12345678
 | 📂 `ls [carpeta]` | Lista una carpeta (`-t` árbol, `-a` todos los archivos, `-l` fechas, `-s` ordenar, `-n` filtrar, `--folder-only`, `--no-folder`) |
 | 🔍 `find [texto]` | Busca archivos y carpetas por nombre, tipo, tamaño, fecha o carpeta (`-n`, `--type`, `--min-size`, `--after`, `--in`, `-s`, `--limit`) |
 | 📏 `du [carpeta]` | Cuánto ocupa cada carpeta, de mayor a menor, y cuántas carpetas tiene la cuenta de las 10.000 permitidas (`-d` niveles) |
-| ⬆️ `upload <archivo>… [/carpeta]` | Sube archivos a una carpeta (un ID o una ruta como `/Fotos/2024`, que debe existir) |
+| ⬆️ `upload <archivo>… [/carpeta]` | Sube archivos a una carpeta (un ID o una ruta como `/Fotos/2024`, que debe existir), `-j` a la vez |
 | 📁 `upload-dir <dir>` | Sube una carpeta con todo su contenido (`-j` archivos a la vez, `--ext jpg,mp4`, `--update`, `--update --delete` para hacer espejo, `--dry-run`) |
 | 🗜️ `upload-zip <dir>` | Comprime una carpeta y sube el `.zip` |
 | ⬇️ `download <archivo>` | Descarga un archivo (`-o` para elegir la ruta local) |
@@ -314,7 +314,7 @@ o2cloud fix ./fotos --apply     # los renombra y repara los JPEG, conservando su
 - **No se sobrescribe nada**: `download` nunca reemplaza un archivo local, y `mkdir`, `mv`, `cp` y `rename` no crean un segundo elemento con el mismo nombre en el mismo sitio.
 - **Repetir una transferencia sigue donde se quedó**: las subidas se saltan lo que ya está, y las descargas se reanudan.
 - **Lo recién subido tarda hasta un minuto en aparecer** en los listados. Sus IDs funcionan al momento.
-- **Muchas fotos van más rápido con `-j`**: O2 Cloud procesa cada foto antes de responder (cerca de un segundo cada una), así que con `upload-dir` van una detrás de otra salvo que envíes varias a la vez. En nuestra prueba, 24 fotos de unos 9 MB tardaron 38 s con `-j 1` y 8,5 s con `-j 8` (los archivos que O2 Cloud no procesa pasaron de 18 s a 5 s).
+- **Muchas fotos van más rápido con `-j`**: O2 Cloud procesa cada foto antes de responder (cerca de un segundo cada una), así que `upload` y `upload-dir` envían 4 a la vez (`-j 4`, hasta 8; `-j 1`, una detrás de otra). En nuestra prueba, 24 fotos de unos 9 MB tardaron 38 s con `-j 1` y 8,5 s con `-j 8` (los archivos que O2 Cloud no procesa pasaron de 18 s a 5 s).
 - **`--bwlimit 10M`** limita la velocidad de subida o descarga, como el de rsync (en bytes por segundo: `10M` son unos 84 Mbit/s; con `-j`, las transferencias se lo reparten).
 - **Aún no se puede:** dejar de compartir un archivo ni copiar carpetas. Para eso, usa la web.
 

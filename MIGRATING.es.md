@@ -7,7 +7,7 @@
 
 # Migrar de la 1.x a la 2.0
 
-La 2.0 no cambia nada para quien la usa en una terminal: comandos, opciones, mensajes y códigos de salida siguen igual, y también la sesión y los archivos que subiste (la caché se rehace una vez, sola). Cambia la salida JSON, para programas: una sola forma para todos los comandos (el esquema 2), escrita a medida que avanza. Si un script o una app lee `--json` o `--json-lines`, lee esta página. El formato completo está en [docs/SCHEMA.md](docs/SCHEMA.md). La 1.x sigue recibiendo arreglos en la rama `1.x`.
+La 2.0 cambia poco para quien la usa en una terminal: comandos, opciones, mensajes y códigos de salida siguen igual (solo `-j` pasa a 4 por defecto), y también la sesión y los archivos que subiste (la caché se rehace una vez, sola). Cambia la salida JSON, para programas: una sola forma para todos los comandos (el esquema 2), escrita a medida que avanza. Si un script o una app lee `--json` o `--json-lines`, lee esta página. El formato completo está en [docs/SCHEMA.md](docs/SCHEMA.md). La 1.x sigue recibiendo arreglos en la rama `1.x`.
 
 ## Resumen
 
@@ -21,6 +21,7 @@ La 2.0 no cambia nada para quien la usa en una terminal: comandos, opciones, men
 | [Errores](#errores) | Un texto por archivo fallido; el error de la ejecución en lugar de su resultado | Un objeto por archivo fallido (`code`, `message`, `retryable`, `status`, `sapi_code`); el error de la ejecución después de sus elementos | Leer `error.message`; mirar `error` en el objeto |
 | [Eventos](#eventos) | `start`, `file`, `summary`, `error`, eventos del zip | `start`, `item`, `end` (siempre el último), `phase`; `retry` con una sola forma | Renombrar los eventos que lees |
 | [Cancelar](#cancelar) | Ctrl-C cortaba sin salida; responder que no salía con `0` o `2` | `cancelled`, código `130`, y la salida se cierra | Tratar `130` como cancelado |
+| [Archivos a la vez](#archivos-a-la-vez) | `-j 2` en `upload-dir` y `download-dir`; `upload` de uno en uno | `-j 4`, y `upload` tiene `-j` | Los items de `upload` llegan según acaba cada archivo: emparéjalos por `local` |
 | [Quitado](#quitado) | `--skip-existing`, `fix-jpeg`, `ls -s uploaded`, `login --phone` | Ya no existen (código `2`) | Usar `--on-conflict skip`, `fix`, `-s added` |
 | [Salida bonita](#una-forma-para-todos-los-comandos) | `--json` iba sangrado | Compacto | Pásalo por `jq` |
 
@@ -104,6 +105,10 @@ El error de la ejecución mantiene sus campos (`code`, `message`, `retryable`, `
 ## Cancelar
 
 Ctrl-C o SIGTERM terminan ahora la ejecución con `cancelled`: el objeto JSON (o el evento `end`) se cierra con ese error, y el código de salida es `130`. Responder que no a una confirmación (`rm -r`, `trash rm`, `trash empty`, salir en un conflicto de subida) también cancela: código `130`, donde la 1.x salía con `0` (con `aborted: true`) o `2`.
+
+## Archivos a la vez
+
+`upload-dir` y `download-dir` transfieren 4 archivos a la vez por defecto (2 en la 1.x), y `upload` también tiene `-j` (4 por defecto; antes iba de uno en uno). Los items de `upload` llegan en el orden en que acaban los archivos, no en el que se dieron: emparéjalos por `local`. Con `-j 1` vuelven el orden y el ritmo de antes. `upload` sigue yendo de uno en uno cuando dos archivos tendrían el mismo nombre en la nube y, en una terminal, cuando la carpeta ya tiene uno de sus nombres (para preguntar).
 
 ## Quitado
 

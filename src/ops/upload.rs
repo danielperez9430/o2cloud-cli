@@ -2982,7 +2982,8 @@ pub async fn upload_file(
         }
     }
 
-    let bar = crate::ui::start("Uploading", 1, size);
+    // A bar of its own, unless sent with others (`-j`: theirs).
+    let bar = (opts.jobs <= 1).then(|| crate::ui::start("Uploading", 1, size));
     // Where the file is here, absolute: its item's `local`.
     let abs = std::path::absolute(local_path).unwrap_or(local_path.to_path_buf());
     let key = serde_json::json!({ "local": super::plain_path(abs).display().to_string() });
@@ -3033,6 +3034,12 @@ pub async fn upload_file(
         "Already uploaded"
     } else {
         "Uploaded successfully"
+    };
+    // With others at once (`-j`), which file it was.
+    let done = if opts.jobs > 1 {
+        format!("{}: {}", local_path.display(), done)
+    } else {
+        done.to_string()
     };
     match uploaded.ids.as_slice() {
         [id] => crate::info!("✓ {} (id: {})", done, id),

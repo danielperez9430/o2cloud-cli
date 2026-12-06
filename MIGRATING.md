@@ -7,7 +7,7 @@
 
 # Migrating from 1.x to 2.0
 
-2.0 changes nothing for people at a terminal: commands, options, messages and exit codes stay as they were, and so do the session and the files you uploaded (the cache is rebuilt once, by itself). It changes the JSON output, for programs: one shape for every command (schema 2), written as it goes. If a script or an app reads `--json` or `--json-lines`, read this page. The full format is in [docs/SCHEMA.md](docs/SCHEMA.md). 1.x keeps getting fixes on the `1.x` branch.
+2.0 changes little for people at a terminal: commands, options, messages and exit codes stay as they were (only `-j` is 4 by default), and so do the session and the files you uploaded (the cache is rebuilt once, by itself). It changes the JSON output, for programs: one shape for every command (schema 2), written as it goes. If a script or an app reads `--json` or `--json-lines`, read this page. The full format is in [docs/SCHEMA.md](docs/SCHEMA.md). 1.x keeps getting fixes on the `1.x` branch.
 
 ## Summary
 
@@ -21,6 +21,7 @@
 | [Errors](#errors) | A string per failed file; a run's error in place of its result | An object per failed file (`code`, `message`, `retryable`, `status`, `sapi_code`); the run's error after its items | Read `error.message`; check `error` in the object |
 | [Events](#events) | `start`, `file`, `summary`, `error`, zip events | `start`, `item`, `end` (always last), `phase`; `retry` has one shape | Rename the events you read |
 | [Cancelling](#cancelling) | Ctrl-C ended the run with no output; answering no exited `0` or `2` | `cancelled`, exit `130`, and the output is closed | Treat `130` as cancelled |
+| [Files at once](#files-at-once) | `-j 2` for `upload-dir` and `download-dir`; `upload` one by one | `-j 4`, and `upload` has `-j` | Items of `upload` come as each file ends: match them by `local` |
 | [Removed](#removed) | `--skip-existing`, `fix-jpeg`, `ls -s uploaded`, `login --phone` | Gone (exit `2`) | Use `--on-conflict skip`, `fix`, `-s added` |
 | [Pretty output](#one-shape-for-every-command) | `--json` was indented | Compact | Pipe it through `jq` |
 
@@ -104,6 +105,10 @@ The run's error keeps its fields (`code`, `message`, `retryable`, `exit_code`, `
 ## Cancelling
 
 Ctrl-C or SIGTERM now ends the run with `cancelled`: the JSON object (or the `end` event) is closed with that error, and the exit code is `130`. Answering no to a confirmation (`rm -r`, `trash rm`, `trash empty`, Quit at an upload conflict) is a cancel too: exit `130`, where 1.x exited `0` (with `aborted: true`) or `2`.
+
+## Files at once
+
+`upload-dir` and `download-dir` transfer 4 files at a time by default (2 in 1.x), and plain `upload` now has `-j` too (4 by default; it sent one after another). The items of `upload` come in the order the files end, not the order given: match them by `local`. `-j 1` gives back the old order and pace. `upload` still goes one by one when two files would have the same name in the cloud, and at a terminal when the folder already has one of their names (to ask about it).
 
 ## Removed
 

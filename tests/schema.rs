@@ -67,13 +67,12 @@ async fn a_run_that_fails_halfway_gives_its_items_and_the_error() {
     );
     let items = v["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
-    assert_eq!(
-        (items[0]["name"].as_str(), items[0]["action"].as_str()),
-        (Some("a.txt"), Some("uploaded"))
-    );
-    assert_eq!(items[0]["ids"], json!([555]));
+    // In the order they end (several go at once): found by name.
+    let named = |n: &str| items.iter().find(|i| i["name"] == n).unwrap();
+    assert_eq!(named("a.txt")["action"], "uploaded");
+    assert_eq!(named("a.txt")["ids"], json!([555]));
     // The failed file's error: an object, with what the server said.
-    let failed = &items[1];
+    let failed = named("b.txt");
     assert_eq!(failed["action"], "failed");
     assert_eq!(failed["error"]["status"], 400);
     assert_eq!(failed["error"]["sapi_code"], "COM-1001");
@@ -677,6 +676,14 @@ async fn what_delete_would_trash_has_its_cloud_path() {
     assert_eq!(gone["name"], "old.txt");
     assert_eq!(gone["ids"], json!([21]));
     assert_eq!(v["summary"]["deleted"], 1);
+    // A small account: listed whole (one page), not folder by folder.
+    let by_folder = o2
+        .requests()
+        .await
+        .into_iter()
+        .filter(|r| r.contains("folderid="))
+        .count();
+    assert_eq!(by_folder, 0);
 }
 
 #[tokio::test]
@@ -774,4 +781,488 @@ async fn a_file_beyond_the_limits_is_one_of_the_files() {
     assert_eq!(bad["rel"], "😀.txt");
     assert_eq!(bad["error"]["code"], "invalid");
     assert_eq!(v["items"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn upload_sends_several_at_once() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([])).await;
+    o2.changes().await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/upload"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "555"}))
+                .set_delay(std::time::Duration::from_millis(800)),
+        )
+        .mount(&o2.server)
+        .await;
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        write(&o2.local(), name, b"abc");
+    }
+    let run = |jobs: &str| {
+        let t = std::time::Instant::now();
+        let out = o2
+            .cmd()
+            .args([
+                "upload", "a.txt", "b.txt", "c.txt", "/Fotos", "-j", jobs, "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let v = json_out(&out);
+        let mut names: Vec<String> = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                assert_eq!(i["action"], "uploaded", "{i}");
+                i["name"].as_str().unwrap().to_string()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(v["summary"]["uploaded"], 3);
+        t.elapsed()
+    };
+    // Three at once: about one upload's time, not three.
+    let together = run("3");
+    assert!(
+        together < std::time::Duration::from_millis(2000),
+        "{together:?}"
+    );
+    let one_by_one = run("1");
+    assert!(
+        one_by_one >= std::time::Duration::from_millis(2400),
+        "{one_by_one:?}"
+    );
+}
+
+#[tokio::test]
+async fn upload_dir_creates_a_level_of_folders_at_once() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([])).await;
+    o2.changes().await;
+    // Each folder its own ID, each creation half a second.
+    // Each inside the one before it: x inside a, the rest inside top.
+    for (name, id, parent) in [
+        ("top", 100, FOTOS),
+        ("a", 101, 100),
+        ("b", 102, 100),
+        ("c", 103, 100),
+        ("x", 104, 101),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/sapi/media/folder"))
+            .and(query_param("action", "save"))
+            .and(body_string_contains(format!("\"name\":\"{name}\"")))
+            .and(body_string_contains(format!("\"parentid\":{parent}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": id}))
+                    .set_delay(std::time::Duration::from_millis(500)),
+            )
+            .expect(1)
+            .mount(&o2.server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/sapi/upload"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "555"})))
+        .mount(&o2.server)
+        .await;
+    let top = o2.local().join("top");
+    for d in ["a/x", "b", "c"] {
+        std::fs::create_dir_all(top.join(d)).unwrap();
+    }
+    write(&top.join("a/x"), "deep.txt", b"abc");
+    write(&top.join("c"), "c.txt", b"c");
+    let t = std::time::Instant::now();
+    let out = o2
+        .cmd()
+        .args(["upload-dir", "top", "-f", "/Fotos", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    // Three levels: top, then a, b and c together, then x.
+    let took = t.elapsed();
+    assert!(took < std::time::Duration::from_millis(2300), "{took:?}");
+    let v = json_out(&out);
+    let folder_of = |rel: &str| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["rel"] == rel)
+            .unwrap_or_else(|| panic!("{v}"))["folderid"]
+            .clone()
+    };
+    assert_eq!(folder_of("a/x/deep.txt"), 104);
+    assert_eq!(folder_of("c/c.txt"), 103);
+    assert_eq!(v["summary"]["new_folders"], 5);
+}
+
+#[tokio::test]
+async fn delete_lists_only_the_mirrored_folders_of_a_big_account() {
+    let o2 = O2::start().await;
+    o2.folders(&[
+        (ROOT, "/", 0),
+        (FOTOS, "Fotos", ROOT),
+        (3, "pics", FOTOS),
+        (5, "sub", 3),
+        (4, "other", ROOT),
+    ])
+    .await;
+    // Each of the mirrored folders listed by itself (two requests, where
+    // the account takes three pages): only that listing has old.txt.
+    for (folder, media) in [
+        (
+            3,
+            json!([
+                {"id": "20", "name": "b.txt", "folder": 3, "size": 2, "date": 1u64},
+                {"id": "21", "name": "old.txt", "folder": 3, "size": 5, "date": 1u64}
+            ]),
+        ),
+        (
+            5,
+            json!([{"id": "22", "name": "c.txt", "folder": 5, "size": 1, "date": 1u64}]),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/sapi/media"))
+            .and(query_param("action", "get"))
+            .and(query_param("folderid", folder.to_string()))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data": {"media": media}})),
+            )
+            .expect(1)
+            .mount(&o2.server)
+            .await;
+    }
+    let mut all: Vec<Value> = (0..2500)
+        .map(|i| json!({"id": (1000 + i).to_string(), "name": format!("f{i}.txt"), "folder": 4, "size": 1, "date": 1u64}))
+        .collect();
+    all.push(json!({"id": "20", "name": "b.txt", "folder": 3, "size": 2, "date": 1u64}));
+    all.push(json!({"id": "22", "name": "c.txt", "folder": 5, "size": 1, "date": 1u64}));
+    o2.media(Value::Array(all)).await;
+    o2.changes().await;
+    let dir = o2.local().join("pics");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    write(&dir, "b.txt", b"bb");
+    write(&dir.join("sub"), "c.txt", b"c");
+    let out = o2
+        .cmd()
+        .args([
+            "upload-dir",
+            "pics",
+            "-f",
+            "/Fotos",
+            "--update",
+            "--delete",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    let gone: Vec<&Value> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["action"] == "deleted")
+        .map(|i| &i["path"])
+        .collect();
+    assert_eq!(gone, [&json!("/Fotos/pics/old.txt")], "{v}");
+}
+
+/// A real `upload-dir --delete` of `pics` on an account of 2,500 files,
+/// where `changed` changed a moment before the plan, and with `lagging`
+/// a file of `gone` not yet in that folder's own listing; its output.
+async fn mirror_with_a_change(changed: u64, lagging: bool) -> Value {
+    let o2 = O2::start().await;
+    o2.folders(&[
+        (ROOT, "/", 0),
+        (FOTOS, "Fotos", ROOT),
+        (3, "pics", FOTOS),
+        (6, "gone", 3),
+        (4, "other", ROOT),
+    ])
+    .await;
+    for (folder, media) in [
+        (
+            3,
+            json!([
+                {"id": "20", "name": "b.txt", "folder": 3, "size": 2, "date": 1u64},
+                {"id": "21", "name": "old.txt", "folder": 3, "size": 5, "date": 1u64}
+            ]),
+        ),
+        (
+            6,
+            json!([{"id": "23", "name": "g.txt", "folder": 6, "size": 1, "date": 1u64}]),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/sapi/media"))
+            .and(query_param("action", "get"))
+            .and(query_param("folderid", folder.to_string()))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data": {"media": media}})),
+            )
+            .mount(&o2.server)
+            .await;
+    }
+    let mut all: Vec<Value> = (0..2500)
+        .map(|i| json!({"id": (1000 + i).to_string(), "name": format!("f{i}.txt"), "folder": 4, "size": 1, "date": 1u64}))
+        .collect();
+    all.push(json!({"id": "20", "name": "b.txt", "folder": 3, "size": 2, "date": 1u64}));
+    all.push(json!({"id": "21", "name": "old.txt", "folder": 3, "size": 5, "date": 1u64}));
+    all.push(json!({"id": "23", "name": "g.txt", "folder": 6, "size": 1, "date": 1u64}));
+    if lagging {
+        all.push(json!({"id": "24", "name": "new.txt", "folder": 6, "size": 1, "date": 1u64}));
+    }
+    o2.media(Value::Array(all)).await;
+    // A file of another folder changed a moment before the plan: it isn't
+    // in the mirrored folders' listing, but the cache knows where it is,
+    // so it's no reason to keep `gone`.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    Mock::given(method("GET"))
+        .and(path("/sapi/profile/changes"))
+        .respond_with(move |req: &wiremock::Request| {
+            let from: u64 = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "from")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap_or(0);
+            let data = if from > 0 && from < now - 1000 {
+                json!({"picture": {"U": [changed]}})
+            } else {
+                json!({})
+            };
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"requesttime": now, "responsetime": now, "data": data}))
+        })
+        .mount(&o2.server)
+        .await;
+    for (p, action) in [
+        ("/sapi/media/file", "delete"),
+        ("/sapi/media/folder", "softdelete"),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(p))
+            .and(query_param("action", action))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"success": "ok"})))
+            .mount(&o2.server)
+            .await;
+    }
+    let dir = o2.local().join("pics");
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, "b.txt", b"bb");
+    let out = o2
+        .cmd()
+        .args([
+            "upload-dir",
+            "pics",
+            "-f",
+            "/Fotos",
+            "--update",
+            "--delete",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v = json_out(&out);
+    assert!(
+        out.status.code() == Some(0) || out.status.code() == Some(6),
+        "{}\n{v}",
+        stderr(&out)
+    );
+    let by_folder = o2
+        .requests()
+        .await
+        .into_iter()
+        .filter(|r| r.contains("folderid="))
+        .count();
+    // The first plan on the mirrored folders' listings, the one that
+    // deletes on the whole account's.
+    assert_eq!(by_folder, 2);
+    v
+}
+
+fn deleted_paths(v: &Value) -> Vec<String> {
+    let mut gone: Vec<String> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["action"] == "deleted")
+        .map(|i| i["path"].as_str().unwrap().to_string())
+        .collect();
+    gone.sort();
+    gone
+}
+
+#[tokio::test]
+async fn delete_for_real_on_the_mirrored_folders_of_a_big_account() {
+    // A file of another folder changed: no reason to keep `gone`.
+    let v = mirror_with_a_change(1000, false).await;
+    assert_eq!(
+        deleted_paths(&v),
+        ["/Fotos/pics/gone", "/Fotos/pics/old.txt"],
+        "{v}"
+    );
+    assert_eq!(v["summary"]["delete_withheld"], json!([]), "{v}");
+}
+
+#[tokio::test]
+async fn delete_keeps_a_folder_its_own_listing_shows_short() {
+    // `gone` has a file its own listing doesn't show yet: the plan that
+    // deletes (on the whole account) sees it, and the folder stays.
+    let v = mirror_with_a_change(1000, true).await;
+    assert_eq!(deleted_paths(&v), ["/Fotos/pics/old.txt"], "{v}");
+    assert_ne!(v["summary"]["delete_withheld"], json!([]), "{v}");
+}
+
+#[tokio::test]
+async fn upload_of_two_files_of_one_name_goes_one_by_one() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([])).await;
+    o2.changes().await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/upload"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "555"})))
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    for d in ["d1", "d2"] {
+        std::fs::create_dir_all(o2.local().join(d)).unwrap();
+        write(&o2.local().join(d), "x.txt", b"abc");
+    }
+    let out = o2
+        .cmd()
+        .args([
+            "upload", "d1/x.txt", "d2/x.txt", "/Fotos", "-j", "4", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    // The second sees the first, just uploaded: the same, so skipped.
+    assert_eq!(v["summary"]["uploaded"], 1, "{v}");
+    assert_eq!(v["summary"]["skipped"], 1, "{v}");
+}
+
+#[tokio::test]
+async fn upload_at_once_stops_starting_files_when_the_session_expires() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([])).await;
+    o2.changes().await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/upload"))
+        .respond_with(ResponseTemplate::new(401).set_delay(std::time::Duration::from_millis(300)))
+        .mount(&o2.server)
+        .await;
+    let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"];
+    for name in names {
+        write(&o2.local(), name, b"abc");
+    }
+    let mut args = vec!["upload"];
+    args.extend(names);
+    args.extend(["/Fotos", "-j", "2", "--json"]);
+    let out = o2.cmd().args(&args).output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let v = json_out(&out);
+    assert_eq!(v["items"].as_array().unwrap().len(), 6, "{v}");
+    // The first two went; the others weren't started.
+    let sent = o2
+        .requests()
+        .await
+        .into_iter()
+        .filter(|r| r.contains("/sapi/upload"))
+        .count();
+    assert!(sent <= 3, "{sent}");
+}
+
+#[tokio::test]
+async fn upload_of_names_that_meet_in_the_cloud_goes_one_by_one() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([])).await;
+    o2.changes().await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/upload"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "555"}))
+                .set_delay(std::time::Duration::from_millis(600)),
+        )
+        .mount(&o2.server)
+        .await;
+    // O2 Cloud stores `"a.txt"` as `a.txt`.
+    write(&o2.local(), "a.txt", b"abc");
+    write(&o2.local(), "\"a.txt\"", b"abcd");
+    let t = std::time::Instant::now();
+    let out = o2
+        .cmd()
+        .args([
+            "upload",
+            "a.txt",
+            "\"a.txt\"",
+            "/Fotos",
+            "-j",
+            "4",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let took = t.elapsed();
+    assert!(out.status.code().is_some(), "{}", stderr(&out));
+    assert!(took >= std::time::Duration::from_millis(1200), "{took:?}");
+}
+
+#[tokio::test]
+async fn a_level_of_folders_stops_at_its_first_error() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([])).await;
+    o2.changes().await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .and(query_param("action", "save"))
+        .and(body_string_contains("\"name\":\"top\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 100})))
+        .mount(&o2.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .and(query_param("action", "save"))
+        .respond_with(ResponseTemplate::new(401).set_delay(std::time::Duration::from_millis(200)))
+        .mount(&o2.server)
+        .await;
+    let top = o2.local().join("top");
+    for i in 0..10 {
+        std::fs::create_dir_all(top.join(format!("d{i}"))).unwrap();
+        write(&top.join(format!("d{i}")), "f.txt", b"f");
+    }
+    let out = o2
+        .cmd()
+        .args(["upload-dir", "top", "-f", "/Fotos", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    // `top`, then at most the 4 of the first go: the other 6 never sent.
+    let made = o2
+        .requests()
+        .await
+        .into_iter()
+        .filter(|r| r.contains("action=save") && r.contains("/sapi/media/folder"))
+        .count();
+    assert!(made <= 5, "{made}");
 }
