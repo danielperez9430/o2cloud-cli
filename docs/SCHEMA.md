@@ -94,8 +94,12 @@ For commands that act on files, how many there were (`files`), a count for each 
 | `du` | each folder shown, biggest first, its subfolders after it: `ids`, `name`, `path`, `folderid`, `size`, `files` and `folders` (under it), `depth` | `path`, `bytes`, `files`, `folders` (under it), `folder_limit` (`used`, `max`, `account`, `trash`: folders the trash lists, null if it couldn't be listed, `at_least`: they may hold more) |
 | `media` | files, with `type`, `url`, `thumbnail`, `preview`, `location`, `duration`; music adds `title`, `artist`, `album`, `track`, `genre` | `files`, `bytes`, `media` |
 | `thumbnails` | `file`: `ids`, `type`, `thumbnail`, `preview` | `requested`, `found` |
-| `labels` | `label`: `ids`, `name`, `label_kind`, `origin`, `count`, `date`, `cover`, `location`, `thumbnail`, `items` | `labels` |
+| `labels` | `label`: `ids`, `name`, `label_kind`, `origin`, `count`, `date`, `cover`, `location`, `thumbnail`, `preview`, `face`, `items` | `labels` |
 | `labels <label>` | its files | `files`, `bytes`, `label` (the label) |
+| `labels rename` | — | `renamed` (its ID), `label` (as it is now) |
+| `labels merge` | — | `merged` (the IDs that went), `label` (the one they went into) |
+| `labels add`, `labels remove` | — | `added` / `removed` (file IDs), `label` |
+| `labels cover` | — | `cover` (the file ID), `label` |
 | `shares` | `link`: `ids`, `url`, `uses`, `folderid`, `path`, `name` | `links` |
 | `share` | one `link`, `action` `shared`, with `url`, `path`, `target_kind` and `target_ids` | |
 | `unshare` | each `link` removed, `action` `unshared` | |

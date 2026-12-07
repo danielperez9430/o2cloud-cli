@@ -156,6 +156,57 @@ enum TrashAction {
     },
 }
 
+/// What `labels` changes, as O2 Cloud's website does. A label is its ID
+/// or its name; file IDs are those `o2cloud labels <label>` lists.
+#[derive(Subcommand)]
+enum LabelAction {
+    /// Name a person, or rename one of the account's albums
+    Rename {
+        /// The label's ID or name
+        label: String,
+        /// Its new name
+        name: String,
+    },
+
+    /// Join people face recognition took for different ones: their photos
+    /// go to the one --into, and they go (only people; O2 has no way back)
+    Merge {
+        /// The people to join into the other, by ID or name
+        #[arg(required = true, num_args = 1..)]
+        labels: Vec<String>,
+        /// The person they are, by ID or name
+        #[arg(long)]
+        into: String,
+    },
+
+    /// Add photos and videos to a label (put back what `remove` took out,
+    /// or add to an album)
+    Add {
+        /// The label's ID or name
+        label: String,
+        /// The photos and videos to add (IDs as `ls --json` gives them)
+        #[arg(required = true, num_args = 1..)]
+        ids: Vec<u64>,
+    },
+
+    /// Take photos and videos out of a label; they stay in their folders
+    Remove {
+        /// The label's ID or name
+        label: String,
+        /// The photos and videos to take out of it
+        #[arg(required = true, num_args = 1..)]
+        ids: Vec<u64>,
+    },
+
+    /// Make one of a label's photos its cover
+    Cover {
+        /// The label's ID or name
+        label: String,
+        /// The photo or video
+        id: u64,
+    },
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Log in to O2 Cloud (opens a login window)
@@ -559,7 +610,11 @@ enum Commands {
     /// List the albums and what O2 Cloud groups by itself (moments, places,
     /// and people once face recognition is turned on in its website); with
     /// a label's ID or name, its photos and videos
+    #[command(args_conflicts_with_subcommands = true)]
     Labels {
+        #[command(subcommand)]
+        action: Option<LabelAction>,
+
         /// A label's ID or name, to list its photos and videos
         label: Option<String>,
 
@@ -1386,11 +1441,30 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             }
         }
 
-        Commands::Labels { label, kind } => {
+        Commands::Labels {
+            action,
+            label,
+            kind,
+        } => {
             let (client, auth) = require_client_and_auth().await?;
-            match label {
-                Some(label) => ops::show_label(&client, &auth, &label, json).await?,
-                None => ops::list_labels(&client, &auth, kind, json).await?,
+            match (action, label) {
+                (Some(LabelAction::Rename { label, name }), _) => {
+                    ops::rename_label(&client, &auth, &label, &name, json).await?
+                }
+                (Some(LabelAction::Merge { labels, into }), _) => {
+                    ops::merge_labels(&client, &auth, &labels, &into, json).await?
+                }
+                (Some(LabelAction::Add { label, ids }), _) => {
+                    ops::add_to_label(&client, &auth, &label, &ids, json).await?
+                }
+                (Some(LabelAction::Remove { label, ids }), _) => {
+                    ops::remove_from_label(&client, &auth, &label, &ids, json).await?
+                }
+                (Some(LabelAction::Cover { label, id }), _) => {
+                    ops::set_label_cover(&client, &auth, &label, id, json).await?
+                }
+                (None, Some(label)) => ops::show_label(&client, &auth, &label, json).await?,
+                (None, None) => ops::list_labels(&client, &auth, kind, json).await?,
             }
         }
 

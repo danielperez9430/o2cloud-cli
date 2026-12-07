@@ -78,11 +78,43 @@ pub(crate) fn details_json(details: &MediaDetails) -> serde_json::Value {
 
 /// A label for `--json`. `cover` is what O2 knows of its cover photo: the
 /// label's location and thumbnail come from it.
-fn label_json(label: &Label, cover: Option<&MediaDetails>) -> serde_json::Value {
-    let location = cover.and_then(MediaDetails::location);
-    let thumbnail = cover
-        .and_then(|c| c.thumbnail_and_preview().0)
-        .map(|t| t.absolute_url());
+/// Where a person's face is in its cover, in fractions of the picture
+/// (0 to 1 from its top left), to show the face cut out of it; null for
+/// other labels.
+fn face_json(label: &Label) -> serde_json::Value {
+    let Some(face) = label.cover.as_ref().and_then(|c| c.boundary.as_ref()) else {
+        return serde_json::Value::Null;
+    };
+    let fraction = |percent: f64| (percent / 100.0).clamp(0.0, 1.0);
+    let (left, top) = (fraction(face.upperleft.x), fraction(face.upperleft.y));
+    let (right, bottom) = (fraction(face.lowerright.x), fraction(face.lowerright.y));
+    if right <= left || bottom <= top {
+        return serde_json::Value::Null;
+    }
+    let round = |v: f64| (v * 10_000.0).round() / 10_000.0;
+    serde_json::json!({
+        "x": round(left),
+        "y": round(top),
+        "w": round(right - left),
+        "h": round(bottom - top),
+    })
+}
+
+/// A label as `labels --json` gives it; `cover` is the photo its
+/// pictures come from (its cover, or its first photo) and what O2 knows
+/// of it.
+fn label_json(label: &Label, cover: Option<(u64, &MediaDetails)>) -> serde_json::Value {
+    let details = cover.map(|(_, d)| d);
+    let location = details.and_then(MediaDetails::location);
+    let (thumbnail, preview) = details
+        .map(|d| d.thumbnail_and_preview())
+        .unwrap_or((None, None));
+    // The face box is in the photo O2 drew it on: none over another one.
+    let face_photo = label.cover.as_ref().and_then(|c| c.id).or(label.coverid);
+    let face = match cover {
+        Some((photo, _)) if Some(photo) == face_photo => face_json(label),
+        _ => serde_json::Value::Null,
+    };
     serde_json::json!({
         "kind": "label",
         "ids": [label.id],
@@ -92,8 +124,10 @@ fn label_json(label: &Label, cover: Option<&MediaDetails>) -> serde_json::Value 
         "count": label.items.len(),
         "date": format_date_iso(label.date),
         "cover": label.coverid,
+        "face": face,
         "location": location_json(location),
-        "thumbnail": thumbnail,
+        "thumbnail": thumbnail.map(|t| t.absolute_url()),
+        "preview": preview.map(|t| t.absolute_url()),
         "items": label.items,
     })
 }
@@ -104,7 +138,7 @@ async fn covers(
     client: &O2Client,
     auth: &AuthConfig,
     labels: &[Label],
-) -> Result<HashMap<u64, MediaDetails>, O2Error> {
+) -> Result<HashMap<u64, (u64, MediaDetails)>, O2Error> {
     let mut photos: Vec<u64> = labels
         .iter()
         .flat_map(|l| l.coverid.into_iter().chain(l.items.first().copied()))
@@ -120,9 +154,10 @@ async fn covers(
     Ok(labels
         .iter()
         .filter_map(|l| {
-            let cover = l.coverid.and_then(|id| details_of_photo.get(&id));
-            let first = l.items.first().and_then(|id| details_of_photo.get(id));
-            Some((l.id, cover.or(first)?.clone()))
+            let found = |id: u64| details_of_photo.get(&id).map(|d| (id, d.clone()));
+            let cover = l.coverid.and_then(found);
+            let first = || l.items.first().copied().and_then(found);
+            Some((l.id, cover.or_else(first)?))
         })
         .collect())
 }
@@ -150,7 +185,8 @@ pub async fn list_labels(
             }
         };
         for l in &labels {
-            crate::output::item(&label_json(l, covers.get(&l.id)));
+            let cover = covers.get(&l.id).map(|(id, d)| (*id, d));
+            crate::output::item(&label_json(l, cover));
         }
         crate::output::summary(serde_json::json!({ "labels": labels.len() }));
         return Ok(());
@@ -196,6 +232,11 @@ pub async fn find_label(
     target: &str,
 ) -> Result<Label, O2Error> {
     let labels = client.get_labels(LabelKind::All.origins(), auth).await?;
+    pick_label(&labels, target)
+}
+
+/// The label of `labels` that `target` names (see `find_label`).
+fn pick_label(labels: &[Label], target: &str) -> Result<Label, O2Error> {
     if let Ok(id) = target.parse::<u64>() {
         if let Some(label) = labels.iter().find(|l| l.id == id) {
             return Ok(label.clone());
@@ -271,7 +312,7 @@ pub async fn show_label(
         let by_id = |id: Option<u64>| media.iter().find(|(m, _)| Some(m.id) == id);
         let cover = by_id(label.coverid)
             .or_else(|| by_id(label.items.first().copied()))
-            .map(|(_, d)| d);
+            .map(|(m, d)| (m.id, d));
         crate::output::summary(serde_json::json!({
             "files": media.len(),
             "bytes": bytes,
@@ -303,6 +344,267 @@ pub async fn show_label(
         "\n  {} file(s), {} in total",
         media.len(),
         format_size(total)
+    );
+    Ok(())
+}
+
+/// The most a label's name can be, in characters (as O2's website).
+const MAX_LABEL_NAME: usize = 100;
+
+/// A label's new name: spaces at its ends and runs of them go; not too
+/// long. Empty only for a person (it goes back to having none).
+fn label_name(name: &str, person: bool) -> Result<String, O2Error> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() && !person {
+        return Err(O2Error::Invalid("the name is empty".into()));
+    }
+    if name.chars().count() > MAX_LABEL_NAME {
+        return Err(O2Error::Invalid(format!(
+            "a name can be at most {MAX_LABEL_NAME} characters"
+        )));
+    }
+    Ok(name)
+}
+
+/// Only a person (face recognition's): O2 joins only those.
+fn require_person(label: &Label) -> Result<(), O2Error> {
+    if kind_of(label) == "person" {
+        Ok(())
+    } else {
+        Err(O2Error::Invalid(format!(
+            "{} is a {}, not a person: only people can be merged",
+            label.id,
+            kind_of(label)
+        )))
+    }
+}
+
+/// `ids` are all photos or videos of `label`, and some.
+fn require_items(label: &Label, ids: &[u64]) -> Result<(), O2Error> {
+    if ids.is_empty() {
+        return Err(O2Error::Invalid("no file IDs given".into()));
+    }
+    let missing: Vec<String> = ids
+        .iter()
+        .filter(|id| !label.items.contains(id))
+        .map(u64::to_string)
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(O2Error::NotFound(format!(
+            "not in label {}: {}. `o2cloud labels {}` lists its files",
+            label.id,
+            missing.join(", "),
+            label.id
+        )))
+    }
+}
+
+/// `merge`'s body: the people to join, `into` among them, all different.
+fn merge_body(people: &[Label], into: &Label) -> Result<serde_json::Value, O2Error> {
+    let mut ids: Vec<u64> = people
+        .iter()
+        .map(|l| l.id)
+        .filter(|id| *id != into.id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Err(O2Error::Invalid(
+            "nothing to merge: give one person besides --into".into(),
+        ));
+    }
+    for label in people.iter().chain([into]) {
+        require_person(label)?;
+    }
+    ids.push(into.id);
+    Ok(serde_json::json!({ "labelids": ids, "to": into.id }))
+}
+
+/// The label `id` as it is now, as `labels --json` shows it (without its
+/// cover's thumbnail).
+async fn label_now(
+    client: &O2Client,
+    auth: &AuthConfig,
+    id: u64,
+) -> Result<serde_json::Value, O2Error> {
+    let label = find_label(client, auth, &id.to_string()).await?;
+    Ok(label_json(&label, None))
+}
+
+/// What a change to labels says: its summary in JSON, a line otherwise.
+fn report(json: bool, summary: serde_json::Value, line: String) {
+    if json {
+        crate::output::summary(summary);
+    } else {
+        println!("{line}");
+    }
+}
+
+/// Rename a label: a person, or an album of the account.
+pub async fn rename_label(
+    client: &O2Client,
+    auth: &AuthConfig,
+    target: &str,
+    name: &str,
+    json: bool,
+) -> Result<(), O2Error> {
+    let label = find_label(client, auth, target).await?;
+    let name = label_name(name, kind_of(&label) == "person")?;
+    // No name: null, as O2 has it for a person it didn't name.
+    let value = if name.is_empty() {
+        serde_json::Value::Null
+    } else {
+        name.clone().into()
+    };
+    let mut data = serde_json::json!({ "labelid": label.id, "name": value });
+    // An album says it is one, as the website does.
+    if label.origin.as_deref() == Some("omh") {
+        data["origin"] = "omh".into();
+    }
+    client.label_action("save", data, auth).await?;
+    report(
+        json,
+        serde_json::json!({ "renamed": label.id, "label": label_now(client, auth, label.id).await? }),
+        format!(
+            "Renamed {} '{}' to '{}'",
+            label.id,
+            label.name.as_deref().unwrap_or("-"),
+            name
+        ),
+    );
+    Ok(())
+}
+
+/// Join people O2 Cloud took for different ones into `into`: their photos
+/// go to it, and they go.
+pub async fn merge_labels(
+    client: &O2Client,
+    auth: &AuthConfig,
+    targets: &[String],
+    into: &str,
+    json: bool,
+) -> Result<(), O2Error> {
+    let labels = client.get_labels(LabelKind::All.origins(), auth).await?;
+    let into = pick_label(&labels, into)?;
+    let people = targets
+        .iter()
+        .map(|target| pick_label(&labels, target))
+        .collect::<Result<Vec<_>, _>>()?;
+    let body = merge_body(&people, &into)?;
+    client.label_action("merge", body.clone(), auth).await?;
+    let merged: Vec<u64> = body["labelids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_u64())
+        .filter(|id| *id != into.id)
+        .collect();
+    report(
+        json,
+        serde_json::json!({ "merged": merged, "label": label_now(client, auth, into.id).await? }),
+        format!(
+            "Merged {} into {}",
+            merged
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            into.id
+        ),
+    );
+    Ok(())
+}
+
+/// Add photos to a label: those not in it yet.
+pub async fn add_to_label(
+    client: &O2Client,
+    auth: &AuthConfig,
+    target: &str,
+    ids: &[u64],
+    json: bool,
+) -> Result<(), O2Error> {
+    let label = find_label(client, auth, target).await?;
+    let new = not_in(&label, ids)?;
+    if !new.is_empty() {
+        client
+            .label_action(
+                "add-item",
+                serde_json::json!({ "items": new, "labelid": label.id }),
+                auth,
+            )
+            .await?;
+    }
+    report(
+        json,
+        serde_json::json!({ "added": new, "label": label_now(client, auth, label.id).await.ok() }),
+        format!("Added {} file(s) to {}", new.len(), label.id),
+    );
+    Ok(())
+}
+
+/// The `ids` not in `label` yet, each once; some must be given.
+fn not_in(label: &Label, ids: &[u64]) -> Result<Vec<u64>, O2Error> {
+    if ids.is_empty() {
+        return Err(O2Error::Invalid("no file IDs given".into()));
+    }
+    let mut new: Vec<u64> = ids
+        .iter()
+        .copied()
+        .filter(|id| !label.items.contains(id))
+        .collect();
+    new.sort_unstable();
+    new.dedup();
+    Ok(new)
+}
+
+/// Take photos out of a label (they stay in their folders).
+pub async fn remove_from_label(
+    client: &O2Client,
+    auth: &AuthConfig,
+    target: &str,
+    ids: &[u64],
+    json: bool,
+) -> Result<(), O2Error> {
+    let label = find_label(client, auth, target).await?;
+    require_items(&label, ids)?;
+    client
+        .label_action(
+            "remove-item",
+            serde_json::json!({ "items": ids, "labelid": label.id }),
+            auth,
+        )
+        .await?;
+    report(
+        json,
+        serde_json::json!({ "removed": ids, "label": label_now(client, auth, label.id).await.ok() }),
+        format!("Took {} file(s) out of {}", ids.len(), label.id),
+    );
+    Ok(())
+}
+
+/// Make one of a label's photos its cover.
+pub async fn set_label_cover(
+    client: &O2Client,
+    auth: &AuthConfig,
+    target: &str,
+    id: u64,
+    json: bool,
+) -> Result<(), O2Error> {
+    let label = find_label(client, auth, target).await?;
+    require_items(&label, &[id])?;
+    client
+        .label_action(
+            "set-cover",
+            serde_json::json!({ "labelid": label.id, "coverid": id }),
+            auth,
+        )
+        .await?;
+    report(
+        json,
+        serde_json::json!({ "cover": id, "label": label_now(client, auth, label.id).await? }),
+        format!("{} is now the cover of {}", id, label.id),
     );
     Ok(())
 }
@@ -386,6 +688,83 @@ mod tests {
     }
 
     use super::*;
+
+    fn labeled(json: serde_json::Value) -> Label {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn says_where_the_face_is() {
+        let person = labeled(serde_json::json!({
+            "labelid": 1, "origin": "face", "items": [5],
+            "cover": {"id": 5, "boundary": {
+                "upperleft": {"x": 37.082, "y": 19.167},
+                "lowerright": {"x": 40.482, "y": 27.037}}}
+        }));
+        assert_eq!(
+            face_json(&person),
+            serde_json::json!({"x": 0.3708, "y": 0.1917, "w": 0.034, "h": 0.0787})
+        );
+        // No box, or a box with no size: none.
+        assert!(face_json(&labeled(
+            serde_json::json!({"labelid": 2, "origin": "geolocalized"})
+        ))
+        .is_null());
+        let flat = labeled(serde_json::json!({
+            "labelid": 3, "cover": {"boundary": {
+                "upperleft": {"x": 10.0, "y": 10.0}, "lowerright": {"x": 10.0, "y": 20.0}}}
+        }));
+        assert!(face_json(&flat).is_null());
+        // A box past the picture is cut to it.
+        let past = labeled(serde_json::json!({
+            "labelid": 4, "cover": {"boundary": {
+                "upperleft": {"x": -5.0, "y": 90.0}, "lowerright": {"x": 20.0, "y": 130.0}}}
+        }));
+        assert_eq!(
+            face_json(&past),
+            serde_json::json!({"x": 0.0, "y": 0.9, "w": 0.2, "h": 0.1})
+        );
+    }
+
+    #[test]
+    fn checks_a_new_name() {
+        assert_eq!(label_name("  Ana   García ", false).unwrap(), "Ana García");
+        assert!(label_name("   ", false).is_err());
+        // A person can go back to having none.
+        assert_eq!(label_name("", true).unwrap(), "");
+        assert!(label_name(&"a".repeat(MAX_LABEL_NAME + 1), true).is_err());
+        assert!(label_name(&"a".repeat(MAX_LABEL_NAME), false).is_ok());
+    }
+
+    #[test]
+    fn merges_only_people_into_one() {
+        let person = |id| labeled(serde_json::json!({"labelid": id, "origin": "face"}));
+        let into = person(1);
+        assert_eq!(
+            merge_body(&[person(3), person(2), person(3), person(1)], &into).unwrap(),
+            serde_json::json!({"labelids": [2, 3, 1], "to": 1})
+        );
+        // Nothing besides --into.
+        assert!(merge_body(&[person(1)], &into).is_err());
+        // Not a person, on either side.
+        let place = labeled(serde_json::json!({"labelid": 9, "origin": "geolocalized"}));
+        assert!(merge_body(std::slice::from_ref(&place), &into).is_err());
+        assert!(merge_body(&[person(2)], &place).is_err());
+    }
+
+    #[test]
+    fn checks_the_files_of_a_label() {
+        let label = labeled(serde_json::json!({"labelid": 1, "items": [10, 11]}));
+        assert!(require_items(&label, &[10, 11]).is_ok());
+        assert!(
+            matches!(require_items(&label, &[10, 12]), Err(O2Error::NotFound(m)) if m.contains("12"))
+        );
+        assert!(require_items(&label, &[]).is_err());
+        // Adding: only those not in it, once each.
+        assert_eq!(not_in(&label, &[12, 10, 12, 13]).unwrap(), vec![12, 13]);
+        assert_eq!(not_in(&label, &[10]).unwrap(), Vec::<u64>::new());
+        assert!(not_in(&label, &[]).is_err());
+    }
 
     fn label(origin: &str) -> Label {
         serde_json::from_value(serde_json::json!({

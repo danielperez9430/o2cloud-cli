@@ -2,6 +2,21 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.1.0] — 2026-12-07
+
+### Added
+- `labels rename <label> <name>` names a person face recognition found
+  (or renames an album) in O2 Cloud, as its website does; an empty name
+  takes a person's away.
+- `labels merge <people>… --into <person>` joins people it took for
+  different ones. O2 has no way back: its "That's someone else" isn't
+  offered by its website and the API refuses it (LAB-1021).
+- `labels add`, `labels remove` and `labels cover`: put photos in a label
+  or take them out (they stay in their folders), and pick its cover.
+- `labels --json` gives a person's `face`: where it is in its cover, to
+  show the face rather than the whole photo; and every label's `preview`,
+  its cover at about 1440 px, to cut it out of.
+
 ## [2.0.1] — 2026-12-06
 
 ### Fixed
