@@ -2,7 +2,7 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
-## [Unreleased]
+## [2.1.0] — 2026-12-07
 
 ### Added
 - `labels rename <label> <name>` names a person face recognition found
