@@ -2,6 +2,16 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.2.1] — 2026-12-07
+
+### Security
+- `serde_json` 1.0.157, for RUSTSEC-2026-0650: a JSON nested deep enough
+  could overflow the stack while it was read, and the CLI reads O2's
+  answers with it. (RUSTSEC-2026-0649, also fixed there, is in a part the
+  CLI doesn't use.)
+- `sha2` 0.11.3 and `zip` 9.9.0: hashes on big-endian ARM fixed; nothing
+  else changes.
+
 ## [2.2.0] — 2026-12-07
 
 ### Added
