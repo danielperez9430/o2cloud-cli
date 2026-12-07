@@ -2,6 +2,26 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.2.0] — 2026-12-07
+
+### Added
+- `shares` lists links to files too, as O2 Cloud's website does (`share
+  <file>` makes them): how many files each has, its first one and its
+  thumbnail. `unshare <link ID>` removes them, and `share <file>` now says
+  its link's ID too.
+
+### Changed
+- `shares --json`: every item has `target_kind` (`folder` or `file`);
+  those of links to files have `count`, `created`, `name`, `cover` and
+  `thumbnail` instead of `uses`, `folderid` and `path`. The summary has
+  `folders` and `files` besides `links`. `unshare` items have
+  `target_kind` too.
+- `shares` as text: the last column is `SHARED` (it was `FOLDER`), and with
+  nothing shared it says "Nothing shared." (it was "No shared folders.").
+- `unshare <file>` says a file's link is removed by its ID (see `shares`).
+- An ID that is a link to files' and also a shared folder's or a link to a
+  folder's is refused: nothing is removed.
+
 ## [2.1.0] — 2026-12-07
 
 ### Added

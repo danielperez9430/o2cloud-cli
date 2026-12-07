@@ -71,7 +71,7 @@ One meaning per name, in every command:
 | `local` | the local path, absolute |
 | `rel` | the path relative to the directory transferred, with `/` (directory commands) |
 | `size` | bytes |
-| `date`, `added`, `modified`, `deleted`, `expires` | ISO 8601 UTC (`2024-05-01T10:00:00Z`) |
+| `date`, `added`, `modified`, `deleted`, `expires`, `created` | ISO 8601 UTC (`2024-05-01T10:00:00Z`) |
 | `type` | `picture`, `video`, `audio`, `file` |
 | `error` | an error object (above) |
 
@@ -100,9 +100,9 @@ For commands that act on files, how many there were (`files`), a count for each 
 | `labels merge` | — | `merged` (the IDs that went), `label` (the one they went into) |
 | `labels add`, `labels remove` | — | `added` / `removed` (file IDs), `label` |
 | `labels cover` | — | `cover` (the file ID), `label` |
-| `shares` | `link`: `ids`, `url`, `uses`, `folderid`, `path`, `name` | `links` |
+| `shares` | `link`: `ids`, `url`, `target_kind` (`folder` or `file`, as `share` says); a folder's, `uses`, `folderid`, `path`, `name`; one to files, `count`, `created`, `name` and `cover` (the name and ID of its first file; null if it is gone) and `thumbnail`. Each kind has only its own keys | `links`, `folders`, `files` (0 when none) |
 | `share` | one `link`, `action` `shared`, with `url`, `path`, `target_kind` and `target_ids` | |
-| `unshare` | each `link` removed, `action` `unshared` | |
+| `unshare` | each `link` removed, `action` `unshared`, with `target_kind` | |
 | `mkdir` | each folder of the path, `action` `created`/`exists` | `created` |
 | `cp` | the copy, `action` `copied`, with `source_ids` | |
 | `mv`, `rename` | the item where it is now, `action` `moved`/`renamed`, with `from` (`path`, `name`); `skipped` (`reason` `same`) if it already was | |

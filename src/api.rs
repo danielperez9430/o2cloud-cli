@@ -464,11 +464,12 @@ fn creates_something(req: &reqwest::Request) -> bool {
         .any(|(k, v)| k == "action" && (v == "save" || v == "copy"))
 }
 
-/// Whether a request only reads (`action=get`), so repeating it is safe.
+/// Whether a request only reads (`get`, `get-storage-space`,
+/// `list-media-sets`), so repeating it is safe.
 fn only_reads(req: &reqwest::Request) -> bool {
-    req.url()
-        .query_pairs()
-        .any(|(k, v)| k == "action" && (v == "get" || v == "get-storage-space"))
+    req.url().query_pairs().any(|(k, v)| {
+        k == "action" && (v == "get" || v == "get-storage-space" || v == "list-media-sets")
+    })
 }
 
 /// Whether to try a request again after `status`: when busy (see
@@ -3184,6 +3185,61 @@ impl O2Client {
         parse_json(&raw, "share file response")
     }
 
+    /// List the account's links to files (`share <file>` makes them: a
+    /// "media set" each), as O2's website lists them.
+    ///
+    /// `GET /sapi/media/set?action=list-media-sets`
+    pub async fn list_file_links(&self, auth: &AuthConfig) -> Result<Vec<FileLink>, O2Error> {
+        #[derive(Deserialize)]
+        struct LinkList {
+            #[serde(default)]
+            links: Vec<FileLink>,
+        }
+        let url = format!("{}/sapi/media/set", base_url());
+        let req = self.client.get(&url).timeout(REQUEST_TIMEOUT).query(&[
+            ("action", "list-media-sets"),
+            ("validationkey", &auth.validationkey),
+        ]);
+        let resp = self.send_sapi(req, auth).await?;
+        let status = resp.status();
+        let raw_body = resp.text().await?;
+        if !status.is_success() {
+            return Err(status_error(
+                status,
+                &raw_body,
+                format!(
+                    "List shared files failed (status {}): {}",
+                    status,
+                    truncate_utf8(&raw_body, 300)
+                ),
+            ));
+        }
+        if let Some(err) = sapi_error(&raw_body) {
+            return Err(O2Error::api_sapi(
+                &err,
+                format!("List shared files failed: {}", err),
+            ));
+        }
+        // With none, O2 may leave `data` out.
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            data: Option<LinkList>,
+        }
+        let resp: Body = parse_json(&raw_body, "shared files")?;
+        Ok(resp.data.map(|d| d.links).unwrap_or_default())
+    }
+
+    /// Delete links to files by their ID.
+    ///
+    /// `POST /sapi/media/set?action=delete` with `{"data":{"ids":[<id>, ...]}}`
+    pub async fn delete_file_links(&self, ids: &[u64], auth: &AuthConfig) -> Result<(), O2Error> {
+        let body = serde_json::json!({ "data": { "ids": ids } });
+        self.sapi_post_json("/sapi/media/set", "delete", &body, auth, "Unshare files")
+            .await?;
+        Ok(())
+    }
+
     /// List the account's public folder links.
     ///
     /// `POST /sapi/link?action=get` with `{"data":{}}`
@@ -4431,6 +4487,32 @@ pub struct SharedLink {
     pub url: String,
 }
 
+/// A public link to files, as listed by `/sapi/media/set?action=list-media-sets`.
+#[derive(Debug, Deserialize)]
+pub struct FileLink {
+    #[serde(deserialize_with = "deserialize_id")]
+    pub id: u64,
+    #[serde(default)]
+    pub url: String,
+    /// When it was made, in milliseconds.
+    #[serde(default, deserialize_with = "deserialize_lenient_timestamp")]
+    pub creationdate: Option<u64>,
+    #[serde(default)]
+    pub numberofmedia: Option<u64>,
+    #[serde(default)]
+    pub cover: Option<FileLinkCover>,
+}
+
+/// The file a link to files shows first.
+#[derive(Debug, Deserialize)]
+pub struct FileLinkCover {
+    /// None when its file is gone.
+    #[serde(default, deserialize_with = "deserialize_optional_id")]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
 /// A public folder link, as listed by `/sapi/link?action=get`.
 #[derive(Debug, Deserialize)]
 pub struct PublicLink {
@@ -5117,6 +5199,13 @@ mod tests {
         assert!(creates_something(&req("copy")));
         assert!(!creates_something(&req("get")));
         assert!(!creates_something(&req("softdelete")));
+        // Reads: safe to ask again after a server error.
+        for action in ["get", "get-storage-space", "list-media-sets"] {
+            assert!(only_reads(&req(action)), "{action}");
+        }
+        for action in ["delete", "save", "softdelete"] {
+            assert!(!only_reads(&req(action)), "{action}");
+        }
 
         let (busy, unavailable) = (
             reqwest::StatusCode::TOO_MANY_REQUESTS,

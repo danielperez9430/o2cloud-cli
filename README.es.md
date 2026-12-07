@@ -140,8 +140,8 @@ $ o2cloud upload-dir ./vacaciones --folder 12345678
 | 📥 `download-dir <carpeta>` | Descarga una carpeta, o `/` para la cuenta entera (`-o <dir>`, `-j`, `--ext`, `--label`, `--update`, `--update --delete` para hacer espejo, `--dry-run`) |
 | 🗑️ `rm <archivo o carpeta>…` | Mueve a la papelera (`-r` para carpetas, `-y` para no pedir confirmación) |
 | 🔗 `share <archivo o carpeta>` | Crea un enlace público y muestra su URL |
-| 📋 `shares` | Lista las carpetas compartidas |
-| 🚫 `unshare <carpeta>` | Quita el enlace público de una carpeta |
+| 📋 `shares` | Lista lo compartido: carpetas y archivos |
+| 🚫 `unshare <carpeta o ID de enlace>` | Quita el enlace público de una carpeta, o cualquier enlace por el ID que muestra `shares` |
 | 📁 `mkdir <carpeta>` | Crea una carpeta (`-p` para crear también las que falten por encima) |
 | 📦 `mv <archivo o carpeta> <carpeta>` | Mueve un archivo o carpeta a otra carpeta |
 | 📑 `cp <archivo> <carpeta>` | Copia un archivo en el servidor (`--name` para darle otro nombre) |
@@ -268,8 +268,9 @@ https://cloud.o2online.es/share/f/EXAMPLE-TOKEN
   (link 100001; remove it with `o2cloud unshare 100001`)
 
 $ o2cloud shares
-LINK ID     USES  URL                                            FOLDER
+LINK ID     USES  URL                                            SHARED
 100001         3  https://cloud.o2online.es/share/f/EXAMPLE-TOKEN  /Fotos/2024/
+5282331        -  https://cloud.o2online.es/share/EXAMPLE-TOKEN    beach.jpg (+2 more)
 
 $ o2cloud unshare /Fotos/2024
 ✓ /Fotos/2024/ is no longer shared
@@ -523,7 +524,7 @@ Usa los IDs en los scripts: una subida nueva tarda hasta un minuto en aparecer e
 - `cp`: la copia, `action: "copied"`, con `source_ids`.
 - `mv`, `rename`: el archivo o carpeta donde está ahora, `action` `moved` o `renamed` (`skipped` si ya estaba así), con `from` (`path`, `name`).
 - `rm`: cada objetivo, `action` `deleted` (a la papelera) o `failed` (con `target`, tal como se dio, `error`, y `kind: null`: no se sabe qué era).
-- `share`: el enlace, `kind: "link"`, `ids` (lo que acepta `unshare`), `url`, `path`, `target_kind` y `target_ids`. `unshare`: cada enlace quitado. `shares`: un elemento por enlace: `ids`, `url`, `uses`, `folderid`, `path` y `name`.
+- `share`: el enlace, `kind: "link"`, `ids` (lo que acepta `unshare`), `url`, `path`, `target_kind` y `target_ids`. `unshare`: cada enlace quitado. `shares`: un elemento por enlace: `ids`, `url` y `target_kind` (`folder` o `file`); el de una carpeta, `uses`, `folderid`, `path` y `name`; el de archivos, `count`, `created`, el `name` y el ID (`cover`) de su primer archivo, y `thumbnail`.
 - `quota`: solo el resumen: `quota`, `used`, `free`, `trash` (`used` también lo cuenta), en bytes, `nolimit`, y `limits`, tal como los da O2 Cloud (`null` si no): `trash_expiry_minutes` (cuánto guarda las cosas la papelera), `folder_move_items` y `folder_delete_items` (el máximo de elementos que admite mover o borrar una carpeta) y `max_upload_mb`.
 - `trash list` (o `trash`): un elemento por cosa en la papelera: `kind` (`folder`, `file`, o `unknown` para algo que esta versión no sabe tratar), `ids`, `name`, `type` (`null` para una carpeta), `size` (`null` para una carpeta), `deleted` (cuándo se mandó allí), `expires` (cuándo la borra O2 Cloud para siempre, `null` si no se sabe) y `origin`. El resumen lleva `folders`, `files`, `trash_size` (bytes, de `quota`: incluye lo que hay dentro de las carpetas, así que no es la suma de `size`), `trash_expiry_minutes` y `truncated` (`true` si el listado se cortó antes de tiempo). O2 Cloud no dice dónde estaba cada cosa.
 - `trash restore`: cada uno, `restored` (con el nombre que tiene ahora, `o2t (1)` para una carpeta renombrada, `folderid` y `path`) o `failed`; el resumen lleva `verified` (la papelera se listó después para comprobarlo) y `warnings`. Un ID que no está en la papelera hace que no haga nada (código 3); si fallan algunos, código 6.
