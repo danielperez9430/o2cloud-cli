@@ -19,7 +19,9 @@ async fn labels(o2: &O2) {
                 {"labelid": 1, "name": null, "origin": "face", "items": [10, 11], "coverid": 10,
                  "cover": {"id": 10, "boundary": {
                      "upperleft": {"x": 20.0, "y": 10.0}, "lowerright": {"x": 30.0, "y": 25.0}}}},
-                {"labelid": 2, "name": null, "origin": "face", "items": [12]},
+                {"labelid": 2, "name": null, "origin": "face", "items": [12],
+                 "cover": {"id": 99, "boundary": {
+                     "upperleft": {"x": 1.0, "y": 1.0}, "lowerright": {"x": 2.0, "y": 2.0}}}},
                 {"labelid": 3, "name": "Vigo", "origin": "geolocalized", "items": [10]},
                 {"labelid": 4, "name": "Verano", "origin": "omh", "items": [11]}
             ]}
@@ -61,7 +63,15 @@ async fn people_come_with_their_face() {
     labels(&o2).await;
     Mock::given(method("POST"))
         .and(path("/sapi/media"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"media": []}})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data": {"media": [
+                {"id": "10", "name": "a.jpg", "mediatype": "picture", "thumbnails": [
+                    {"w": 320, "h": 240, "url": "/t/10/s"},
+                    {"w": 1440, "h": 1080, "url": "/t/10/l"}]},
+                {"id": "12", "name": "b.jpg", "mediatype": "picture", "thumbnails": [
+                    {"w": 320, "h": 240, "url": "/t/12/s"}]}
+            ]}})),
+        )
         .mount(&o2.server)
         .await;
     let out = o2
@@ -71,11 +81,24 @@ async fn people_come_with_their_face() {
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     let v = json_out(&out);
+    let person = |id: u64| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["ids"][0] == id)
+            .unwrap()
+            .clone()
+    };
     assert_eq!(
-        v["items"][0]["face"],
+        person(1)["face"],
         json!({"x": 0.2, "y": 0.1, "w": 0.1, "h": 0.15})
     );
-    assert_eq!(v["items"][1]["face"], Value::Null);
+    // The large picture, to cut the face out of.
+    let preview = person(1)["preview"].as_str().unwrap().to_string();
+    assert!(preview.ends_with("/t/10/l"), "{preview}");
+    // Its face is in photo 99, not the one shown (12): no box.
+    assert_eq!(person(2)["face"], Value::Null);
 }
 
 #[tokio::test]

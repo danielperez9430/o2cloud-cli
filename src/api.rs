@@ -4038,6 +4038,9 @@ pub struct Label {
 /// A person's cover: the photo, and the box around the face in it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct LabelCover {
+    /// The photo the face is in.
+    #[serde(default)]
+    pub id: Option<u64>,
     #[serde(default)]
     pub boundary: Option<FaceBox>,
 }

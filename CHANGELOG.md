@@ -14,7 +14,8 @@ All notable changes to o2cloud-cli will be documented in this file.
 - `labels add`, `labels remove` and `labels cover`: put photos in a label
   or take them out (they stay in their folders), and pick its cover.
 - `labels --json` gives a person's `face`: where it is in its cover, to
-  show the face rather than the whole photo.
+  show the face rather than the whole photo; and every label's `preview`,
+  its cover at about 1440 px, to cut it out of.
 
 ## [2.0.1] — 2026-12-06
 

@@ -100,11 +100,21 @@ fn face_json(label: &Label) -> serde_json::Value {
     })
 }
 
-fn label_json(label: &Label, cover: Option<&MediaDetails>) -> serde_json::Value {
-    let location = cover.and_then(MediaDetails::location);
-    let thumbnail = cover
-        .and_then(|c| c.thumbnail_and_preview().0)
-        .map(|t| t.absolute_url());
+/// A label as `labels --json` gives it; `cover` is the photo its
+/// pictures come from (its cover, or its first photo) and what O2 knows
+/// of it.
+fn label_json(label: &Label, cover: Option<(u64, &MediaDetails)>) -> serde_json::Value {
+    let details = cover.map(|(_, d)| d);
+    let location = details.and_then(MediaDetails::location);
+    let (thumbnail, preview) = details
+        .map(|d| d.thumbnail_and_preview())
+        .unwrap_or((None, None));
+    // The face box is in the photo O2 drew it on: none over another one.
+    let face_photo = label.cover.as_ref().and_then(|c| c.id).or(label.coverid);
+    let face = match cover {
+        Some((photo, _)) if Some(photo) == face_photo => face_json(label),
+        _ => serde_json::Value::Null,
+    };
     serde_json::json!({
         "kind": "label",
         "ids": [label.id],
@@ -114,9 +124,10 @@ fn label_json(label: &Label, cover: Option<&MediaDetails>) -> serde_json::Value 
         "count": label.items.len(),
         "date": format_date_iso(label.date),
         "cover": label.coverid,
-        "face": face_json(label),
+        "face": face,
         "location": location_json(location),
-        "thumbnail": thumbnail,
+        "thumbnail": thumbnail.map(|t| t.absolute_url()),
+        "preview": preview.map(|t| t.absolute_url()),
         "items": label.items,
     })
 }
@@ -127,7 +138,7 @@ async fn covers(
     client: &O2Client,
     auth: &AuthConfig,
     labels: &[Label],
-) -> Result<HashMap<u64, MediaDetails>, O2Error> {
+) -> Result<HashMap<u64, (u64, MediaDetails)>, O2Error> {
     let mut photos: Vec<u64> = labels
         .iter()
         .flat_map(|l| l.coverid.into_iter().chain(l.items.first().copied()))
@@ -143,9 +154,10 @@ async fn covers(
     Ok(labels
         .iter()
         .filter_map(|l| {
-            let cover = l.coverid.and_then(|id| details_of_photo.get(&id));
-            let first = l.items.first().and_then(|id| details_of_photo.get(id));
-            Some((l.id, cover.or(first)?.clone()))
+            let found = |id: u64| details_of_photo.get(&id).map(|d| (id, d.clone()));
+            let cover = l.coverid.and_then(found);
+            let first = || l.items.first().copied().and_then(found);
+            Some((l.id, cover.or_else(first)?))
         })
         .collect())
 }
@@ -173,7 +185,8 @@ pub async fn list_labels(
             }
         };
         for l in &labels {
-            crate::output::item(&label_json(l, covers.get(&l.id)));
+            let cover = covers.get(&l.id).map(|(id, d)| (*id, d));
+            crate::output::item(&label_json(l, cover));
         }
         crate::output::summary(serde_json::json!({ "labels": labels.len() }));
         return Ok(());
@@ -299,7 +312,7 @@ pub async fn show_label(
         let by_id = |id: Option<u64>| media.iter().find(|(m, _)| Some(m.id) == id);
         let cover = by_id(label.coverid)
             .or_else(|| by_id(label.items.first().copied()))
-            .map(|(_, d)| d);
+            .map(|(m, d)| (m.id, d));
         crate::output::summary(serde_json::json!({
             "files": media.len(),
             "bytes": bytes,
