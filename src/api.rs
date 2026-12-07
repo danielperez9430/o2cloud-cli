@@ -2324,6 +2324,30 @@ impl O2Client {
         }
     }
 
+    /// Change a label as O2 Cloud's website does: `POST
+    /// /sapi/label?action=<action>` with `{"data": data}`, its answer's
+    /// `data`. `save` renames (`{labelid, name}`), `merge` joins people
+    /// (`{labelids, to}`), `unmerge` takes photos out to a person of their
+    /// own (`{itemids, from}`, refused with LAB-1021: not used), `remove-item` takes them out
+    /// (`{items, labelid}`), `set-cover` picks the cover (`{labelid,
+    /// coverid}`).
+    pub async fn label_action(
+        &self,
+        action: &str,
+        data: serde_json::Value,
+        auth: &AuthConfig,
+    ) -> Result<serde_json::Value, O2Error> {
+        let body = serde_json::json!({ "data": data });
+        let what = format!("Label {action}");
+        let raw = self
+            .sapi_post_json("/sapi/label", action, &body, auth, &what)
+            .await?;
+        Ok(serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .map(|v| v["data"].clone())
+            .unwrap_or(serde_json::Value::Null))
+    }
+
     /// The download URL of one file, asked for by ID. A file uploaded a
     /// moment ago can be listed without a `url` until SAPI has validated
     /// it; this asks again until it has one.
@@ -4006,6 +4030,29 @@ pub struct Label {
     /// The photo shown as its cover.
     #[serde(default)]
     pub coverid: Option<u64>,
+    /// A person's cover with where the face is in it.
+    #[serde(default)]
+    pub cover: Option<LabelCover>,
+}
+
+/// A person's cover: the photo, and the box around the face in it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LabelCover {
+    #[serde(default)]
+    pub boundary: Option<FaceBox>,
+}
+
+/// Where a face is, in percent of the picture from its top left.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FaceBox {
+    pub upperleft: Point,
+    pub lowerright: Point,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
 }
 
 /// What O2 knows of a photo or video besides its file: its kind, its EXIF
