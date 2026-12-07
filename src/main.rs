@@ -518,12 +518,12 @@ enum Commands {
         target: String,
     },
 
-    /// List shared folders (public links)
+    /// List public links: to folders, and to files
     Shares {},
 
-    /// Remove the public link of a folder
+    /// Remove the public link of a folder, or any link by its ID
     Unshare {
-        /// Folder ID or path, or a link ID from `o2cloud shares`
+        /// Folder ID or path, or a link ID from `o2cloud shares` (to a folder or to files)
         target: String,
     },
 

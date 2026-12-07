@@ -140,8 +140,8 @@ $ o2cloud upload-dir ./holidays --folder 12345678
 | 📥 `download-dir <folder>` | Download a folder, or `/` for the whole account (`-o <dir>`, `-j`, `--ext`, `--label`, `--update`, `--update --delete` to mirror, `--dry-run`) |
 | 🗑️ `rm <file or folder>…` | Move to the trash (`-r` for folders, `-y` to skip confirmation) |
 | 🔗 `share <file or folder>` | Create a public link and print its URL |
-| 📋 `shares` | List shared folders |
-| 🚫 `unshare <folder>` | Remove a folder's public link |
+| 📋 `shares` | List what is shared: folders and files |
+| 🚫 `unshare <folder or link ID>` | Remove a folder's public link, or any link by the ID `shares` shows |
 | 📁 `mkdir <folder>` | Create a folder (`-p` to create missing parents too) |
 | 📦 `mv <file or folder> <folder>` | Move a file or folder to another folder |
 | 📑 `cp <file> <folder>` | Copy a file on the server (`--name` to name the copy) |
@@ -268,8 +268,9 @@ https://cloud.o2online.es/share/f/EXAMPLE-TOKEN
   (link 100001; remove it with `o2cloud unshare 100001`)
 
 $ o2cloud shares
-LINK ID     USES  URL                                            FOLDER
+LINK ID     USES  URL                                            SHARED
 100001         3  https://cloud.o2online.es/share/f/EXAMPLE-TOKEN  /Photos/2024/
+5282331        -  https://cloud.o2online.es/share/EXAMPLE-TOKEN    beach.jpg (+2 more)
 
 $ o2cloud unshare /Photos/2024
 ✓ /Photos/2024/ is no longer shared
@@ -523,7 +524,7 @@ Use the IDs in scripts: a new upload takes up to a minute to show up in `ls`, `f
 - `cp`: the copy, `action: "copied"`, with `source_ids`.
 - `mv`, `rename`: the file or folder where it is now, `action` `moved` or `renamed` (`skipped` if it was already so), with `from` (`path`, `name`).
 - `rm`: each target, `action` `deleted` (to the trash) or `failed` (with `target`, as given, `error`, and `kind: null`: what it was isn't known).
-- `share`: the link, `kind: "link"`, `ids` (what `unshare` takes), `url`, `path`, `target_kind` and `target_ids`. `unshare`: each link removed. `shares`: an item per link: `ids`, `url`, `uses`, `folderid`, `path` and `name`.
+- `share`: the link, `kind: "link"`, `ids` (what `unshare` takes), `url`, `path`, `target_kind` and `target_ids`. `unshare`: each link removed. `shares`: an item per link: `ids`, `url` and `target_kind` (`folder` or `file`); a folder's, `uses`, `folderid`, `path` and `name`; one to files, `count`, `created`, its first file's `name` and ID (`cover`), and `thumbnail`.
 - `quota`: the summary only: `quota`, `used`, `free`, `trash` (`used` counts it too), in bytes, `nolimit`, and `limits`, as O2 Cloud gives them (`null` if it doesn't): `trash_expiry_minutes` (how long the trash keeps things), `folder_move_items` and `folder_delete_items` (the most items a folder move or delete takes) and `max_upload_mb`.
 - `trash list` (or `trash`): an item per thing in the trash: `kind` (`folder`, `file`, or `unknown` for something this version can't handle), `ids`, `name`, `type` (`null` for a folder), `size` (`null` for a folder), `deleted` (when it was moved there), `expires` (when O2 Cloud deletes it for good, `null` if unknown) and `origin`. The summary has `folders`, `files`, `trash_size` (bytes, from `quota`: it includes what is inside trashed folders), `trash_expiry_minutes` and `truncated` (`true` if the listing stopped early). O2 Cloud doesn't say where an item was.
 - `trash restore`: each, `restored` (with the name it has now, `o2t (1)` for a renamed folder, `folderid` and `path`) or `failed`; the summary has `verified` (the trash was listed afterwards to check) and `warnings`. An ID not in the trash makes it do nothing (exit 3); some failing, exit 6.
