@@ -42,9 +42,30 @@ pub async fn download_file(
         media_for_target(client, auth, target, &folders, Needs::File).await?;
     let folder_name: HashMap<u64, String> =
         folders.iter().map(|f| (f.id, f.name.clone())).collect();
-    let by_id = target
-        .parse::<u64>()
-        .ok()
+    // `file:<id>`: that file only (`folder:<id>` is `download-dir`'s).
+    let typed = match typed_id(target) {
+        Some((IdKind::File, id)) => Some(id),
+        Some((IdKind::Folder, _)) => {
+            return Err(O2Error::Invalid(format!(
+                "'{}' is a folder: use `o2cloud download-dir`",
+                target
+            )))
+        }
+        Some((IdKind::Link, _)) => {
+            return Err(O2Error::Invalid(format!(
+                "'{}': give a file (its ID, file:<id> or path)",
+                target
+            )))
+        }
+        None => None,
+    };
+    if let Some(id) = typed {
+        if !media.iter().any(|m| m.id == id) {
+            return Err(no_such(IdKind::File, id));
+        }
+    }
+    let by_id = typed
+        .or_else(|| target.parse::<u64>().ok())
         .and_then(|id| media.iter().find(|m| m.id == id));
     // The file's name and the media items that hold it: one, or the
     // parts of a file uploaded in parts.

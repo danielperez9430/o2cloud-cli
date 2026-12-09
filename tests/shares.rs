@@ -309,3 +309,82 @@ async fn a_folder_by_its_path_never_asks_for_links_to_files() {
         .iter()
         .any(|r| r.contains("/sapi/media/set")));
 }
+
+#[tokio::test]
+async fn a_link_id_is_only_a_link() {
+    let o2 = O2::start().await;
+    // Folder 5 is shared (link 60), and a link to files has ID 71.
+    links(&o2, 60, 71).await;
+    deletions(&o2).await;
+    // No link 5: not the shared folder with that ID, and nothing removed
+    // (a plain `5` would unshare the folder, as before).
+    let out = o2.cmd().args(["unshare", "link:5"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stderr(&out).contains("no public link"), "{}", stderr(&out));
+    // A link gone since `shares` listed it: the same.
+    let out = o2.cmd().args(["unshare", "link:99"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(deleted(&o2, "/sapi/link").await.is_empty());
+    assert!(deleted(&o2, "/sapi/media/set").await.is_empty());
+
+    // Links that are there: each where it goes.
+    let out = o2
+        .cmd()
+        .args(["unshare", "link:71", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let item = &json_out(&out)["items"][0];
+    assert_eq!(item["ids"], json!([71]));
+    assert_eq!(item["target_kind"], "file");
+    let out = o2.cmd().args(["unshare", "link:60"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        deleted(&o2, "/sapi/media/set").await,
+        [json!({"data": {"ids": [71]}})]
+    );
+    assert_eq!(
+        deleted(&o2, "/sapi/link").await,
+        [json!({"data": {"ids": [60]}})]
+    );
+}
+
+#[tokio::test]
+async fn a_link_id_that_is_also_a_shared_folders_is_the_link() {
+    let o2 = O2::start().await;
+    // Folder 5 is shared, and a link to files has ID 5: `5` is refused,
+    // `link:5` is the link and `folder:5` the folder.
+    links(&o2, 60, 5).await;
+    deletions(&o2).await;
+    let out = o2.cmd().args(["unshare", "link:5"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        deleted(&o2, "/sapi/media/set").await,
+        [json!({"data": {"ids": [5]}})]
+    );
+    assert!(deleted(&o2, "/sapi/link").await.is_empty());
+    let out = o2
+        .cmd()
+        .args(["unshare", "folder:5", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json_out(&out)["items"][0]["target_kind"], "folder");
+    assert_eq!(
+        deleted(&o2, "/sapi/link").await,
+        [json!({"data": {"ids": [60]}})]
+    );
+}
+
+#[tokio::test]
+async fn a_file_id_is_no_link() {
+    let o2 = O2::start().await;
+    links(&o2, 60, 71).await;
+    deletions(&o2).await;
+    for target in ["file:71", "folder:71"] {
+        let out = o2.cmd().args(["unshare", target]).output().unwrap();
+        assert!(!out.status.success(), "{target}");
+    }
+    assert!(deleted(&o2, "/sapi/link").await.is_empty());
+    assert!(deleted(&o2, "/sapi/media/set").await.is_empty());
+}

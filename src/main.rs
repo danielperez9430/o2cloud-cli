@@ -426,7 +426,8 @@ enum Commands {
 
     /// Delete a file or folder (move to trash)
     Rm {
-        /// Files or folders: IDs or paths (e.g. 1234567890 /Photos/a.jpg)
+        /// Files or folders: IDs or paths (e.g. 1234567890 /Photos/a.jpg);
+        /// file:<id> or folder:<id> when a file and a folder share an ID
         #[arg(required = true, num_args = 1..)]
         targets: Vec<String>,
 
@@ -529,7 +530,8 @@ enum Commands {
 
     /// Create a public link to a file or folder and print its URL
     Share {
-        /// File/folder ID, path (e.g. /docs or /docs/a.txt), or unique file name
+        /// File/folder ID (or file:<id>, folder:<id>), path (e.g. /docs or
+        /// /docs/a.txt), or unique file name
         target: String,
     },
 
@@ -538,25 +540,28 @@ enum Commands {
 
     /// Remove the public link of a folder, or any link by its ID
     Unshare {
-        /// Folder ID or path, or a link ID from `o2cloud shares` (to a folder or to files)
+        /// A link ID from `o2cloud shares` (to a folder or to files), else a
+        /// folder ID or path; link:<id> is only a link (it fails if there is
+        /// none), folder:<id> only a folder
         target: String,
     },
 
     /// Move a file or folder into another folder
     Mv {
-        /// File/folder ID, path (e.g. /docs/a.txt or /docs), or unique file name
+        /// File/folder ID (or file:<id>, folder:<id>), path (e.g. /docs/a.txt
+        /// or /docs), or unique file name
         source: String,
 
-        /// Destination folder ID or path (e.g. /archive)
+        /// Destination folder ID (or folder:<id>) or path (e.g. /archive)
         destination: String,
     },
 
     /// Copy a file into a folder, on the server (nothing is downloaded)
     Cp {
-        /// File ID, path (e.g. /docs/a.txt), or unique file name
+        /// File ID (or file:<id>), path (e.g. /docs/a.txt), or unique file name
         source: String,
 
-        /// Destination folder ID or path (e.g. /archive)
+        /// Destination folder ID (or folder:<id>) or path (e.g. /archive)
         destination: String,
 
         /// Name for the copy (default: the same name)
@@ -566,7 +571,8 @@ enum Commands {
 
     /// Rename a file or folder
     Rename {
-        /// File/folder ID, path (e.g. /docs/a.txt or /docs), or unique file name
+        /// File/folder ID (or file:<id>, folder:<id>), path (e.g. /docs/a.txt
+        /// or /docs), or unique file name
         target: String,
 
         /// New name (just the name, not a path)
@@ -739,8 +745,8 @@ enum Commands {
 
     /// Download a file from O2 Cloud
     Download {
-        /// Media ID (shown in `o2cloud ls`), file path (e.g. /docs/a.txt),
-        /// or file name if it is unique
+        /// Media ID (shown in `o2cloud ls`, or file:<id>), file path (e.g.
+        /// /docs/a.txt), or file name if it is unique
         target: String,
 
         /// Where to save it: a file path, or a folder that exists to save

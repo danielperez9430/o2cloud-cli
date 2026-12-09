@@ -739,6 +739,19 @@ pub(super) fn resolve_folder(
         }
     };
 
+    // `folder:<id>`: that folder only, or nothing.
+    match super::typed_id(&path) {
+        Some((super::IdKind::Folder, id)) if folder_name.contains_key(&id) => return Ok(id),
+        Some((super::IdKind::Folder, id)) => return Err(super::no_such(super::IdKind::Folder, id)),
+        Some(_) => {
+            return Err(O2Error::Invalid(format!(
+                "'{}' isn't a folder: give a folder's ID, folder:<id> or path",
+                path
+            )))
+        }
+        None => {}
+    }
+
     // Numeric → direct folder ID; otherwise fall through and treat it as
     // a folder name, so folders like `2024` stay reachable.
     if let Ok(id) = path.parse::<u64>() {
