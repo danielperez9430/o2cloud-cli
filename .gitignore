@@ -4,3 +4,6 @@
 hello-world.txt
 .claude/
 bench-results.jsonl
+
+# Local analysis reports: may contain extracted app credentials — never commit
+/docs/reports/

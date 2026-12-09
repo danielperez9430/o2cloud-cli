@@ -157,7 +157,11 @@ async fn a_session_is_never_sent_to_the_other_service() {
 }
 
 #[tokio::test]
-async fn the_app_login_is_o2_clouds_only() {
+async fn the_app_login_works_for_movistar_too() {
+    // Movistar Cloud has its own mobile-app OAuth login, so `--service
+    // movistar login --oauth-client-id …` is no longer refused: it opens
+    // the login window (which a test run has none of, so it stops there),
+    // rather than failing with "only for O2 Cloud".
     let o2 = O2::start_with(None).await;
     let out = o2
         .cmd()
@@ -173,12 +177,14 @@ async fn the_app_login_is_o2_clouds_only() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("only for O2 Cloud"),
+        !stderr(&out).contains("only for O2 Cloud"),
         "{}",
         stderr(&out)
     );
+    // Got as far as the login window (and no token exchange was attempted).
+    assert!(stderr(&out).contains("login window"), "{}", stderr(&out));
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
     assert!(o2.server.received_requests().await.unwrap().is_empty());
 }
 

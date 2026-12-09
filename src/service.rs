@@ -86,6 +86,41 @@ impl Service {
             Service::Movistar => "https://micloud.movistar.es/ui/html/oauth.html",
         }
     }
+
+    /// Telefónica's OpenID Connect authorize endpoint of this service's
+    /// mobile-app login (`auth::login_native`). Each service's app has its
+    /// own OAuth client id/secret, which the user supplies; these are only
+    /// the endpoints and flags, taken from the app's own configuration.
+    pub fn oidc_authorize_url(self) -> &'static str {
+        match self {
+            Service::O2 => {
+                "https://apiseg.telefonica.es/openid/connect/auth/oauth/v2/o2/cus/authorize"
+            }
+            Service::Movistar => {
+                "https://apiseg.telefonica.es/openid/connect/cus/col/auth/oauth/v2/authorize"
+            }
+        }
+    }
+
+    /// Its OIDC token endpoint, where the authorization code is exchanged.
+    pub fn oidc_token_url(self) -> &'static str {
+        match self {
+            Service::O2 => "https://apiseg.telefonica.es/openid/connect/auth/oauth/v2/o2/cus/token",
+            Service::Movistar => {
+                "https://apiseg.telefonica.es/openid/connect/cus/col/auth/oauth/v2/token"
+            }
+        }
+    }
+
+    /// The redirect URI registered for that OAuth client; the login window
+    /// is sent here with `?code=...&state=...` once the user logs in. It is
+    /// on the service's own cloud host.
+    pub fn oidc_redirect_uri(self) -> &'static str {
+        match self {
+            Service::O2 => "https://cloud.o2online.es/ui/html/clientoauth.html",
+            Service::Movistar => "https://micloud.movistar.es/ui/html/clientoauth.html",
+        }
+    }
 }
 
 /// The service of this run (`Service` as a number).
@@ -182,6 +217,29 @@ mod tests {
             "https://upload.micloud.movistar.es"
         );
         assert_eq!(Service::Movistar.login_page(), "https://t3.movistar.es/");
+    }
+
+    #[test]
+    fn each_service_has_its_own_oidc_config() {
+        // The authorize and token endpoints are Telefónica's; the redirect
+        // is the service's own cloud host.
+        for s in [Service::O2, Service::Movistar] {
+            for u in [s.oidc_authorize_url(), s.oidc_token_url()] {
+                assert!(u.starts_with("https://apiseg.telefonica.es/"), "{u}");
+            }
+            let base = url::Url::parse(s.base_url()).unwrap();
+            let redirect = url::Url::parse(s.oidc_redirect_uri()).unwrap();
+            assert_eq!(redirect.host_str(), base.host_str(), "{}", s.name());
+            assert!(s.oidc_redirect_uri().ends_with("/ui/html/clientoauth.html"));
+        }
+        // The two apps use different paths (both need PKCE, confirmed
+        // against the live authorize endpoint).
+        assert!(Service::O2.oidc_authorize_url().contains("/o2/cus/"));
+        assert!(Service::Movistar.oidc_authorize_url().contains("/cus/col/"));
+        assert_ne!(
+            Service::O2.oidc_authorize_url(),
+            Service::Movistar.oidc_authorize_url()
+        );
     }
 
     #[test]

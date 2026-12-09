@@ -114,27 +114,29 @@ pub async fn login_manual(jsessionid: &str, validationkey: &str) -> Result<AuthC
 /// is that the token exchange happens client-side and yields a renewable
 /// token.
 pub async fn login_native(client_id: &str, client_secret: &str) -> Result<AuthConfig, O2Error> {
-    // Its OAuth client and Telefónica endpoints are O2 Cloud's app's.
-    if crate::service::current() != crate::service::Service::O2 {
-        return Err(O2Error::Invalid(format!(
-            "the mobile-app login (--oauth-client-id) is only for O2 Cloud; log in to {} \
-             without it",
-            crate::service::current().name()
-        )));
-    }
+    // Both O2 Cloud and Movistar Cloud have a mobile-app OAuth login, each
+    // with its own client and Telefónica endpoints (`service::oidc_*`).
+    let service = crate::service::current();
     // The native flow identifies as the mobile app, so it uses an
     // app-style `ipad-omh-…` device ID (not the web client's `web-…`).
     let client = O2Client::new(&crate::api::generate_native_device_id())?;
 
-    // Build the Telefónica authorization URL (with our own PKCE) and open
-    // the login window to intercept the code.
-    let (authorize_url, verifier, _state) = client.build_oidc_authorize_url(client_id)?;
+    // Build the Telefónica authorization URL (PKCE for both services) and
+    // open the login window to intercept the code.
+    let (authorize_url, verifier, state) = client.build_oidc_authorize_url(client_id)?;
     eprintln!(
         "→ Opening login window (app login: the session renews itself without SMS; \
          enter your phone number there)..."
     );
-    let (code, _state) =
-        webview::intercept_oauth_code_sync(&authorize_url, "O2 Cloud — Iniciar sesión (app)")?;
+    let title = format!("{} — Iniciar sesión (app)", service.name());
+    let (code, got_state) = webview::intercept_oauth_code_sync(&authorize_url, &title)?;
+    // The `state` guards against a response from another flow (CSRF): it
+    // must come back unchanged.
+    if got_state != state {
+        return Err(O2Error::Auth(
+            "the login response's state didn't match the request; try again".into(),
+        ));
+    }
     eprintln!("✓ Authorization code received");
 
     eprintln!("→ Exchanging token and logging in...");
