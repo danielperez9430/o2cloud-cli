@@ -182,9 +182,20 @@ async fn the_app_login_works_for_movistar_too() {
         "{}",
         stderr(&out)
     );
-    // Got as far as the login window (and no token exchange was attempted).
-    assert!(stderr(&out).contains("login window"), "{}", stderr(&out));
-    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    // Got as far as the login window, and no token exchange was attempted:
+    // a build with one stops there (no display in a test run, exit 4); a
+    // build without one says so instead.
+    if cfg!(feature = "login-window") {
+        assert!(stderr(&out).contains("login window"), "{}", stderr(&out));
+        assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    } else {
+        assert!(
+            stderr(&out).contains("this build of o2cloud has no login window"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!out.status.success(), "{}", stderr(&out));
+    }
     assert!(o2.server.received_requests().await.unwrap().is_empty());
 }
 
