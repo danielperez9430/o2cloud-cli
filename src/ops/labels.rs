@@ -193,9 +193,12 @@ pub async fn list_labels(
     }
     if labels.is_empty() {
         if kind == LabelKind::People {
+            let service = crate::service::current();
             eprintln!(
-                "No people. O2 Cloud groups faces only once face recognition is turned on \
-                 in its website (cloud.o2online.es), and it takes a while after that."
+                "No people. {} groups faces only once face recognition is turned on \
+                 in its website ({}), and it takes a while after that.",
+                service.name(),
+                service.base_url().trim_start_matches("https://")
             );
         } else {
             eprintln!("No labels.");

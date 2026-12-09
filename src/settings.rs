@@ -4,6 +4,7 @@
 //! jobs = 6                # -j, for uploads and downloads
 //! bwlimit = "10M"         # --bwlimit
 //! on_conflict = "skip"    # --on-conflict
+//! service = "o2"          # --service: o2 or movistar
 //!
 //! [profiles.work]         # with --profile work (or O2CLOUD_PROFILE=work)
 //! bwlimit = "2M"
@@ -27,6 +28,7 @@ pub struct Settings {
     /// Bytes a second; 0 for no limit.
     pub bwlimit: Option<u64>,
     pub on_conflict: Option<OnConflict>,
+    pub service: Option<crate::service::Service>,
 }
 
 /// A table of the file, as written.
@@ -36,6 +38,7 @@ struct Table {
     jobs: Option<u16>,
     bwlimit: Option<toml::Value>,
     on_conflict: Option<String>,
+    service: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -88,6 +91,7 @@ fn parse(text: &str, profile: Option<&str>) -> Result<Settings, String> {
                 jobs: p.jobs.or(out.jobs),
                 bwlimit: p.bwlimit.or(out.bwlimit),
                 on_conflict: p.on_conflict.or(out.on_conflict),
+                service: p.service.or(out.service),
             };
         }
     }
@@ -120,10 +124,16 @@ fn table(t: &Table) -> Result<Settings, String> {
             })
         })
         .transpose()?;
+    let service = t
+        .service
+        .as_deref()
+        .map(crate::service::parse)
+        .transpose()?;
     Ok(Settings {
         jobs: t.jobs,
         bwlimit,
         on_conflict,
+        service,
     })
 }
 
@@ -152,6 +162,9 @@ mod tests {
         [profiles.slow]
         jobs = 1
         bwlimit = 0
+
+        [profiles.movistar]
+        service = "movistar"
     "#;
 
     #[test]
@@ -167,6 +180,16 @@ mod tests {
         assert_eq!(work.on_conflict, Some(OnConflict::Overwrite));
         let slow = parse(FILE, Some("slow")).unwrap();
         assert_eq!((slow.jobs, slow.bwlimit), (Some(1), Some(0)));
+        // The service: by profile, none at the top (as given, or the session's).
+        assert_eq!(top.service, None);
+        assert_eq!(
+            parse(FILE, Some("movistar")).unwrap().service,
+            Some(crate::service::Service::Movistar)
+        );
+        assert_eq!(
+            parse("service = \"o2\"", Some("p")).unwrap().service,
+            Some(crate::service::Service::O2)
+        );
         // A profile not in the file: the top's.
         assert_eq!(parse(FILE, Some("other")).unwrap(), top);
         assert_eq!(parse("", None).unwrap(), Settings::default());
@@ -181,6 +204,7 @@ mod tests {
         assert!(err("bwlimit = \"fast\"").contains("bwlimit"));
         assert!(err("bwlimit = 1.5").contains("\"10M\""));
         assert!(err("on_conflict = \"maybe\"").contains("one of"));
+        assert!(err("service = \"vodafone\"").contains("o2 or movistar"));
         assert!(err("[profiles.p]\njobs = 20").contains("[profiles.p]"));
         assert!(err("[profiles.p]\nnope = 1").contains("nope"));
     }

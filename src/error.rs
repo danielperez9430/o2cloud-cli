@@ -350,6 +350,7 @@ mod tests {
                 id: "CANARY-OID-0006".into(),
                 secret: "CANARY-OSEC-0007".into(),
             }),
+            service: Default::default(),
         };
         crate::redact::register_auth(&auth);
         let all = "CANARY-VK-0001 CANARY-JS-0002 CANARY-AT-0003 CANARY-ET-0004 34600111222 \

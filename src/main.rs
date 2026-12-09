@@ -12,6 +12,7 @@ mod output;
 mod redact;
 mod report;
 mod secrets;
+mod service;
 mod settings;
 mod testing;
 mod throttle;
@@ -76,6 +77,20 @@ struct Cli {
     /// `o2cloud --profile <NAME> login`
     #[arg(long, global = true, value_name = "NAME", env = "O2CLOUD_PROFILE")]
     profile: Option<String>,
+
+    /// The cloud to use: o2 (O2 Cloud) or movistar (Movistar Cloud,
+    /// experimental). By default, the one the session was made for (O2
+    /// Cloud before any login), or `service` in config.toml. Log in to it
+    /// with `o2cloud --service movistar login`; with --profile, each
+    /// account keeps its own session
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        value_name = "SERVICE",
+        env = "O2CLOUD_SERVICE"
+    )]
+    service: Option<service::Service>,
 }
 
 /// Options shared by the upload commands.
@@ -792,6 +807,7 @@ async fn require_client_and_auth() -> Result<(api::O2Client, config::AuthConfig)
                     device_id: client.device_id().to_string(),
                     logged_in_at: config::now_unix(),
                     oauth_client: auth.oauth_client.clone(),
+                    service: auth.service,
                 };
                 if let Err(e) = config::save_auth(&new_auth) {
                     eprintln!("Failed to save refreshed auth: {}", e);
@@ -894,6 +910,9 @@ async fn login_like(old: &config::AuthConfig) -> Result<config::AuthConfig, O2Er
 async fn run(cli: Cli) -> Result<(), O2Error> {
     config::set_profile(cli.profile.clone().filter(|p| !p.is_empty()))?;
     settings::load(config::profile().as_deref())?;
+    if let Some(chosen) = cli.service.or(settings::get().service) {
+        service::choose(chosen);
+    }
     if let Some(rate) = cli.bwlimit.or(settings::get().bwlimit) {
         throttle::set(rate);
     }
@@ -955,7 +974,10 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                         ),
                         Err(e) => (
                             "unknown",
-                            format!("unknown — couldn't reach O2 Cloud ({e})"),
+                            format!(
+                                "unknown — couldn't reach {} ({e})",
+                                service::current().name()
+                            ),
                         ),
                     },
                     Err(e) => ("unknown", format!("unknown ({e})")),
@@ -975,6 +997,9 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                     println!("  Since: {}", util::format_unix_utc(cfg.logged_in_at));
                 }
                 println!("  Session: {}", session);
+                if !cfg.service.is_o2() {
+                    println!("  Service: {}", cfg.service.name());
+                }
                 if let Some(p) = config::profile() {
                     println!("  Profile: {}", p);
                 }
@@ -1731,6 +1756,8 @@ fn capabilities() -> serde_json::Value {
         "profiles",
         // download-dir --update --delete.
         "local_mirror",
+        // --service: O2 Cloud or Movistar Cloud (experimental).
+        "services",
     ]
     .into_iter()
     // Both open the login window: not in a build without it (an
@@ -1768,6 +1795,8 @@ fn account_item(cfg: &config::AuthConfig, action: Option<&str>) -> serde_json::V
         // Where the session is kept: the system's keychain or auth.json.
         "stored": config::stored_in(),
         "profile": config::profile(),
+        // `o2` or `movistar` (2.3).
+        "service": cfg.service.id(),
     });
     if let (Some(item), serde_json::Value::Object(rest)) = (item.as_object_mut(), rest) {
         item.extend(rest);

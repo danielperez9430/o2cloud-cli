@@ -163,9 +163,20 @@ pub fn enabled() -> bool {
 }
 
 /// `<cache dir>/o2cli/<name>`; with a profile, in `profiles/<profile>/`
-/// there: each account its own.
+/// there: each account its own. Movistar Cloud's, in `movistar/` inside:
+/// a profile that changes service never reads the other's files.
 fn file(name: &str) -> Option<PathBuf> {
-    crate::testing::cache_dir().map(|d| crate::config::with_profile(d.join("o2cli")).join(name))
+    file_in(crate::service::current(), name)
+}
+
+fn file_in(service: crate::service::Service, name: &str) -> Option<PathBuf> {
+    crate::testing::cache_dir().map(|d| {
+        let dir = crate::config::with_profile(d.join("o2cli"));
+        match service {
+            crate::service::Service::O2 => dir.join(name),
+            crate::service::Service::Movistar => dir.join("movistar").join(name),
+        }
+    })
 }
 
 const STATE: &str = "media-cache.json";
@@ -437,8 +448,10 @@ struct Recent {
 }
 
 /// `<cache dir>/o2cli/recent-uploads.json`
+const RECENT: &str = "recent-uploads.json";
+
 fn recent_path() -> Option<PathBuf> {
-    file("recent-uploads.json")
+    file(RECENT)
 }
 
 fn load_recent(now: u64) -> Vec<Recent> {
@@ -490,6 +503,13 @@ pub fn recent_in(account: &str, folder_id: u64) -> Vec<(u64, CachedItem)> {
 /// Delete the cache, if there is one.
 pub fn clear() -> std::io::Result<()> {
     *memo() = None;
+    // Both services': a logout doesn't know which one the files are of.
+    let o2 = clear_in(crate::service::Service::O2);
+    clear_in(crate::service::Service::Movistar).and(o2)
+}
+
+fn clear_in(service: crate::service::Service) -> std::io::Result<()> {
+    let file = |name: &str| file_in(service, name);
     let gone = |p: Option<PathBuf>| match p.map(std::fs::remove_file) {
         Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -503,7 +523,7 @@ pub fn clear() -> std::io::Result<()> {
             }
         }
     }
-    let recent = gone(recent_path());
+    let recent = gone(file(RECENT));
     let list = gone(file(LIST));
     gone(file(STATE)).and(list).and(recent)
 }

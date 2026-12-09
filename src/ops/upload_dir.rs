@@ -1284,10 +1284,11 @@ pub async fn upload_dir(
     }
     if deleted + deleted_folders > 0 {
         crate::info!(
-            "🗑 Moved {} file(s) and {} folder(s) no longer in {} to O2 Cloud's trash",
+            "🗑 Moved {} file(s) and {} folder(s) no longer in {} to {}'s trash",
             deleted,
             deleted_folders,
-            local_dir.display()
+            local_dir.display(),
+            crate::service::current().name()
         );
     }
     if delete_failed > 0 {

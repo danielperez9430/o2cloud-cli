@@ -30,6 +30,10 @@ pub struct AuthConfig {
     /// instead of falling back to the web one. Only that login sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_client: Option<OAuthClient>,
+    /// The service it was made for (none written: O2 Cloud, as every
+    /// session before 2.3).
+    #[serde(default, skip_serializing_if = "crate::service::Service::is_o2")]
+    pub service: crate::service::Service,
 }
 
 /// The mobile app's OAuth client id and secret, which the user supplies.
@@ -476,6 +480,9 @@ fn read_auth_file(dir: &std::path::Path) -> Result<serde_json::Value, O2Error> {
 pub fn load_auth() -> Result<AuthConfig, O2Error> {
     let store = crate::secrets::system();
     let config = load_auth_in(&config_dir()?, store.as_deref(), crate::secrets::wanted())?;
+    // The run is for its service, unless another one was chosen: then it
+    // isn't sent anywhere.
+    crate::service::adopt(config.service)?;
     // From here on, these never show in a message or log.
     crate::redact::register_auth(&config);
     Ok(config)
@@ -656,6 +663,7 @@ mod tests {
             device_id: String::new(),
             logged_in_at: 0,
             oauth_client: None,
+            service: Default::default(),
         }
     }
 
