@@ -974,7 +974,10 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                         ),
                         Err(e) => (
                             "unknown",
-                            format!("unknown — couldn't reach O2 Cloud ({e})"),
+                            format!(
+                                "unknown — couldn't reach {} ({e})",
+                                service::current().name()
+                            ),
                         ),
                     },
                     Err(e) => ("unknown", format!("unknown ({e})")),
@@ -994,6 +997,9 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                     println!("  Since: {}", util::format_unix_utc(cfg.logged_in_at));
                 }
                 println!("  Session: {}", session);
+                if !cfg.service.is_o2() {
+                    println!("  Service: {}", cfg.service.name());
+                }
                 if let Some(p) = config::profile() {
                     println!("  Profile: {}", p);
                 }

@@ -1286,9 +1286,12 @@ impl O2Client {
             _ => Err(O2Error::Auth(format!(
                 "Login failed (status {}): {}",
                 status,
-                sapi_error(&raw_body)
-                    .map(|e| e.text)
-                    .unwrap_or_else(|| "no session returned by O2 Cloud".into())
+                sapi_error(&raw_body).map(|e| e.text).unwrap_or_else(|| {
+                    format!(
+                        "no session returned by {}",
+                        crate::service::current().name()
+                    )
+                })
             ))),
         }
     }

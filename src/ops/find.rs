@@ -531,10 +531,11 @@ pub async fn du(
         Err(_) => "; the trash couldn't be listed, and its folders count too".to_string(),
     };
     println!(
-        "Folders: {}{} of the {} O2 Cloud allows ({} in the account{}).",
+        "Folders: {}{} of the {} {} allows ({} in the account{}).",
         if at_least { "at least " } else { "" },
         live + trashed,
         crate::api::MAX_FOLDERS,
+        crate::service::current().name(),
         live,
         trash_note
     );

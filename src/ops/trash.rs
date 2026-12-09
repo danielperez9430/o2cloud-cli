@@ -242,7 +242,8 @@ pub async fn list_trash(client: &O2Client, auth: &AuthConfig, json: bool) -> Res
     );
     if let Some(minutes) = expiry {
         println!(
-            "  O2 Cloud deletes them for good {} days after they're moved here.",
+            "  {} deletes them for good {} days after they're moved here.",
+            crate::service::current().name(),
             minutes / (60 * 24)
         );
     }
