@@ -29,6 +29,11 @@ pub const REAL_HOSTS: &[&str] = &[
     "o2online.es",
     "www.o2online.es",
     "apiseg.telefonica.es",
+    "micloud.movistar.es",
+    "upload.micloud.movistar.es",
+    "t3.movistar.es",
+    "movistar.es",
+    "www.movistar.es",
 ];
 
 #[cfg(any(debug_assertions, feature = "bench"))]

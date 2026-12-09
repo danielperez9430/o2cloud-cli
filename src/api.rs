@@ -7,23 +7,35 @@ use serde::{Deserialize, Serialize};
 use crate::config::AuthConfig;
 use crate::error::O2Error;
 
-/// Base URL for the O2 Cloud SAPI (Synchronoss API).
-const BASE_URL: &str = "https://cloud.o2online.es";
 /// Telefónica's OAuth authorization endpoint, where the login redirects.
 const AUTHORIZE_URL_PREFIX: &str = "https://apiseg.telefonica.es/";
-/// Separate host for binary uploads.
-const UPLOAD_URL: &str = "https://upload.cloud.o2online.es";
 
 /// `url` (one of the consts here), or the same path on the test server
 /// (see `crate::testing`).
 fn real_or_test(url: &'static str) -> std::borrow::Cow<'static, str> {
     crate::testing::url(url)
 }
+/// The SAPI and website of the service in use (see `crate::service`).
 fn base_url() -> std::borrow::Cow<'static, str> {
-    real_or_test(BASE_URL)
+    real_or_test(crate::service::current().base_url())
 }
+/// Its separate host for binary uploads.
 fn upload_url() -> std::borrow::Cow<'static, str> {
-    real_or_test(UPLOAD_URL)
+    real_or_test(crate::service::current().upload_url())
+}
+/// `Origin` sent by its web client. Applied per request to the web-style
+/// calls only (session bootstrap, the web login exchange and SAPI calls
+/// on a web session). It is deliberately *not* a default header: the
+/// native app sends no `Origin`, and a default can't be removed for a
+/// single request, so leaving it default would leak `Origin` into the
+/// native token login (`/token` at Telefónica and `/sapi/login/oauth`)
+/// and the token-based SAPI calls, which breaks them.
+fn web_origin() -> &'static str {
+    crate::service::current().base_url()
+}
+/// `referer` of a page of its website at `path` (`/` for the home page).
+fn referer(path: &str) -> String {
+    format!("{}{}", crate::service::current().base_url(), path)
 }
 
 /// Telefónica OpenID Connect endpoints used by the optional token-login
@@ -41,15 +53,6 @@ const OIDC_REDIRECT_URI: &str = "https://cloud.o2online.es/ui/html/clientoauth.h
 /// a browser UA gets the HTML page instead. Used for the token login and
 /// for SAPI calls that carry the `oauth` token.
 const APP_USER_AGENT: &str = "omh ios client 4.0.1";
-
-/// `Origin` sent by the web client. Applied per request to the web-style
-/// calls only (session bootstrap, the web login exchange and SAPI calls
-/// on a web session). It is deliberately *not* a default header: the
-/// native app sends no `Origin`, and a default can't be removed for a
-/// single request, so leaving it default would leak `Origin` into the
-/// native token login (`/token` at Telefónica and `/sapi/login/oauth`)
-/// and the token-based SAPI calls, which breaks them.
-const WEB_ORIGIN: &str = "https://cloud.o2online.es";
 
 /// Per-request timeout applied to metadata/listing/login calls — never
 /// to the raw upload/download of file bytes, which can legitimately take
@@ -877,7 +880,7 @@ impl O2Client {
         // here. The browser `User-Agent` is a safe default: the native
         // calls override it cleanly with `APP_USER_AGENT` (reqwest keeps
         // the per-request value and does not duplicate it). `Origin` is
-        // *not* a default — see `WEB_ORIGIN` — because the native app
+        // *not* a default — see `web_origin` — because the native app
         // sends none and a default header can't be dropped per request.
         let mut headers = header::HeaderMap::new();
         headers.insert(
@@ -962,8 +965,8 @@ impl O2Client {
             .get(&url)
             .timeout(REQUEST_TIMEOUT)
             .header("x-deviceid", &self.device_id)
-            .header(header::ORIGIN, WEB_ORIGIN)
-            .header("referer", "https://cloud.o2online.es/")
+            .header(header::ORIGIN, web_origin())
+            .header("referer", referer("/"))
             .header("sec-fetch-site", "same-origin")
             .header("sec-fetch-mode", "cors")
             .header("sec-fetch-dest", "empty")
@@ -1043,8 +1046,8 @@ impl O2Client {
         builder
             .timeout(REQUEST_TIMEOUT)
             .header("x-deviceid", &self.device_id)
-            .header(header::ORIGIN, WEB_ORIGIN)
-            .header("referer", format!("https://cloud.o2online.es{}", path))
+            .header(header::ORIGIN, web_origin())
+            .header("referer", referer(path))
             .header("sec-fetch-site", "same-origin")
             .header("sec-fetch-mode", "cors")
             .header("sec-fetch-dest", "empty")
@@ -1082,7 +1085,7 @@ impl O2Client {
             Some(h) => builder
                 .header(header::USER_AGENT, APP_USER_AGENT)
                 .header("authorization", h),
-            None => builder.header(header::ORIGIN, WEB_ORIGIN),
+            None => builder.header(header::ORIGIN, web_origin()),
         }
     }
 
@@ -1217,8 +1220,8 @@ impl O2Client {
             .get(&url)
             .timeout(REQUEST_TIMEOUT)
             .query(&[("platform", "web"), ("deviceid", &self.device_id)])
-            .header(header::ORIGIN, WEB_ORIGIN)
-            .header("referer", "https://cloud.o2online.es/")
+            .header(header::ORIGIN, web_origin())
+            .header("referer", referer("/"))
             .send_traced()
             .await?;
 
@@ -1263,8 +1266,8 @@ impl O2Client {
             .get(&url)
             .timeout(REQUEST_TIMEOUT)
             .query(&[("code", code), ("state", state)])
-            .header(header::ORIGIN, WEB_ORIGIN)
-            .header("referer", "https://t3.o2online.es/")
+            .header(header::ORIGIN, web_origin())
+            .header("referer", crate::service::current().login_page())
             .send_traced()
             .await?;
 
@@ -3081,7 +3084,7 @@ impl O2Client {
             .client
             .post(url)
             .query(&[("action", "save"), ("validationkey", &auth.validationkey)])
-            .header("referer", "https://cloud.o2online.es/")
+            .header("referer", referer("/"))
             .multipart(form);
         if size == 0 {
             progress.finish();

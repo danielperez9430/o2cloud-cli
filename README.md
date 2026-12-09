@@ -626,6 +626,27 @@ An option on the command line wins over the profile's, and the profile's over th
 
 </details>
 
+<details>
+<summary>🧪 Movistar Cloud (experimental)</summary>
+
+Movistar Cloud (`micloud.movistar.es`) is the same platform as O2 Cloud on its own servers, with its own accounts. `--service movistar` (or `O2CLOUD_SERVICE=movistar`, or `service = "movistar"` in `config.toml`) uses it:
+
+```sh
+o2cloud --service movistar login     # Movistar's login page, in the login window
+o2cloud ls                           # then, the session's service
+```
+
+Without `--service`, a run uses the service its session was made for (O2 Cloud before any login). A session is never sent to the other service: a run for one with the other's session says to log in. To use both, give each its profile:
+
+```toml
+[profiles.movistar]
+service = "movistar"
+```
+
+and `o2cloud --profile movistar login`. Each service keeps its own cache. The mobile-app login (`--oauth-client-id`) is O2 Cloud's only. **Not yet tried against a real Movistar Cloud account**: if you have one, tell us in an issue how it goes.
+
+</details>
+
 ## ⚙️ How it works
 
 O2 Cloud runs on **Synchronoss OneMediaHub**. `o2cloud` talks to the same API as the O2 Cloud website, and by default logs in the same way: Telefónica's OAuth2 / OpenID Connect login, with PKCE handled by the O2 Cloud server, so the default login needs no client secret. You type your phone number and SMS code in the login window, never in the terminal.

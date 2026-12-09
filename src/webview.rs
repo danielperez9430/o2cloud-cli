@@ -7,14 +7,10 @@ use url::Url;
 
 use crate::error::O2Error;
 
-/// Where Telefónica sends the browser back after login, with `code` and
-/// `state` (or `error`) query parameters.
-const LOGIN_REDIRECT_URL: &str = "https://cloud.o2online.es/sapi/login/oauth";
-/// Redirect target of the mobile-app OAuth flow (manual token login):
-/// `clientoauth.html?code=...&state=...`.
+/// Redirect target of the mobile-app OAuth flow (manual token login, O2
+/// Cloud only): `clientoauth.html?code=...&state=...`. Where the web login
+/// comes back, and where it fails, are the service's (`crate::service`).
 const NATIVE_REDIRECT_URL: &str = "https://cloud.o2online.es/ui/html/clientoauth.html";
-/// Where O2 Cloud sends the browser when the OAuth flow fails.
-const LOGIN_ERROR_URL: &str = "https://cloud.o2online.es/ui/html/oauth.html";
 
 #[cfg(feature = "login-window")]
 mod window;
@@ -110,10 +106,11 @@ fn guarded<T>(open: impl FnOnce() -> Result<T, O2Error>) -> Result<T, O2Error> {
 /// Decide what to do with a navigation: `None` lets it through; `Some`
 /// means the login finished, successfully (`code`, `state`) or not.
 pub(crate) fn classify_redirect(url: &str) -> Option<Result<(String, String), String>> {
-    if url.starts_with(LOGIN_ERROR_URL) {
-        return Some(Err("Login was rejected by O2 Cloud".into()));
+    let service = crate::service::current();
+    if url.starts_with(service.login_error_url()) {
+        return Some(Err(format!("Login was rejected by {}", service.name())));
     }
-    if !url.starts_with(LOGIN_REDIRECT_URL) && !url.starts_with(NATIVE_REDIRECT_URL) {
+    if !url.starts_with(service.login_redirect_url()) && !url.starts_with(NATIVE_REDIRECT_URL) {
         return None;
     }
     if let Some((code, state)) = extract_oauth_params(url) {

@@ -2,6 +2,19 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- Movistar Cloud, experimental: `--service movistar` (or
+  `O2CLOUD_SERVICE`, or `service = "movistar"` in config.toml, at the top
+  or in a profile). It is the same platform as O2 Cloud on its own hosts
+  (`micloud.movistar.es`), and logs in through Telefónica's own page for
+  it. Not yet tried with a real account.
+- A session remembers its service, and a run without `--service` uses
+  it; one is never sent to the other service. Each service has its own
+  cache. `status` and `login --json` say `service`, and `capabilities`
+  lists `services`.
+
 ## [2.2.1] — 2026-12-07
 
 ### Security

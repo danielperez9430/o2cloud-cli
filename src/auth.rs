@@ -27,12 +27,14 @@ pub async fn login() -> Result<AuthConfig, O2Error> {
     let authorize_url = client.start_oauth_login().await?;
 
     // Step 3 – WebView OAuth2 (must run on main thread for macOS/Cocoa)
+    let service = crate::service::current();
     eprintln!(
-        "→ Opening login window (web login: the session ends after a while without use; \
-         enter your phone number there)..."
+        "→ Opening login window for {} (web login: the session ends after a while without \
+         use; log in there as on its website)...",
+        service.name()
     );
-    let (code, state) =
-        webview::intercept_oauth_code_sync(&authorize_url, "O2 Cloud — Iniciar sesión (web)")?;
+    let title = format!("{} — Iniciar sesión (web)", service.name());
+    let (code, state) = webview::intercept_oauth_code_sync(&authorize_url, &title)?;
     eprintln!("✓ Authorization code received");
 
     // Step 4 – Complete the login
@@ -49,6 +51,7 @@ pub async fn login() -> Result<AuthConfig, O2Error> {
         device_id: client.device_id().to_string(),
         logged_in_at: config::now_unix(),
         oauth_client: None,
+        service: crate::service::current(),
     };
     // Only used for display, so a failure here doesn't fail the login.
     if let Ok(Some(msisdn)) = client.get_profile_msisdn(&config).await {
@@ -63,8 +66,8 @@ pub async fn login() -> Result<AuthConfig, O2Error> {
 
 /// Log in with the `JSESSIONID` and `validationkey` cookies of a browser
 /// session, for machines where the login window can't open (a server or
-/// an SSH session with no graphical display). The cookies are checked against O2 Cloud before
-/// they are saved.
+/// an SSH session with no graphical display). The cookies are checked against the service
+/// before they are saved.
 pub async fn login_manual(jsessionid: &str, validationkey: &str) -> Result<AuthConfig, O2Error> {
     let jsessionid = clean_cookie_value("--jsessionid", jsessionid)?;
     let validationkey = clean_cookie_value("--validationkey", validationkey)?;
@@ -80,15 +83,16 @@ pub async fn login_manual(jsessionid: &str, validationkey: &str) -> Result<AuthC
         device_id: client.device_id().to_string(),
         logged_in_at: config::now_unix(),
         oauth_client: None,
+        service: crate::service::current(),
     };
 
     eprintln!("→ Checking session...");
     if !client.is_session_valid(&config).await? {
-        return Err(O2Error::Auth(
-            "O2 Cloud rejected the session cookies; copy fresh JSESSIONID and \
-             validationkey values from a logged-in browser"
-                .into(),
-        ));
+        return Err(O2Error::Auth(format!(
+            "{} rejected the session cookies; copy fresh JSESSIONID and validationkey \
+             values from a logged-in browser",
+            crate::service::current().name()
+        )));
     }
     // Only used for display, so a failure here doesn't fail the login.
     if let Ok(Some(msisdn)) = client.get_profile_msisdn(&config).await {
@@ -110,6 +114,14 @@ pub async fn login_manual(jsessionid: &str, validationkey: &str) -> Result<AuthC
 /// is that the token exchange happens client-side and yields a renewable
 /// token.
 pub async fn login_native(client_id: &str, client_secret: &str) -> Result<AuthConfig, O2Error> {
+    // Its OAuth client and Telefónica endpoints are O2 Cloud's app's.
+    if crate::service::current() != crate::service::Service::O2 {
+        return Err(O2Error::Invalid(format!(
+            "the mobile-app login (--oauth-client-id) is only for O2 Cloud; log in to {} \
+             without it",
+            crate::service::current().name()
+        )));
+    }
     // The native flow identifies as the mobile app, so it uses an
     // app-style `ipad-omh-…` device ID (not the web client's `web-…`).
     let client = O2Client::new(&crate::api::generate_native_device_id())?;
@@ -143,6 +155,7 @@ pub async fn login_native(client_id: &str, client_secret: &str) -> Result<AuthCo
             id: client_id.to_string(),
             secret: client_secret.to_string(),
         }),
+        service: crate::service::current(),
     };
     // Only used for display, so a failure here doesn't fail the login.
     if let Ok(Some(msisdn)) = client.get_profile_msisdn(&config).await {
