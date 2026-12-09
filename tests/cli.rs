@@ -1190,3 +1190,29 @@ async fn a_conflict_is_counted_once() {
     assert_eq!(v["summary"]["conflict"], 1, "{v}");
     assert_eq!(v["summary"]["failed"], 0, "{v}");
 }
+
+#[tokio::test]
+async fn a_tmp_name_refused_is_said_so() {
+    // MED-1000 for a `.tmp` name: the server refuses the name, it isn't
+    // a damaged file.
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([])).await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/upload"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "error": {"code": "MED-1000", "message": "Invalid media"}
+        })))
+        .mount(&o2.server)
+        .await;
+    write(&o2.local(), "notes.tmp", b"draft");
+    let out = o2
+        .cmd()
+        .args(["upload", "notes.tmp", "-f", "Fotos", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let all = stderr(&out) + &String::from_utf8_lossy(&out.stdout);
+    assert!(all.contains("ends in .tmp"), "{all}");
+    assert!(!all.contains("damaged"), "{all}");
+}

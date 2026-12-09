@@ -2,6 +2,17 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.4.1] — 2026-12-09
+
+### Fixed
+- An upload refused for its name said the file might be damaged: a name
+  ending in `.tmp` (`MED-1000`) and one starting with a dot (`COM-1011`)
+  now say that the service doesn't take such names.
+- `MED-1048` (Movistar Cloud limits an account's upload size for a while
+  after a lot of uploading) says so; and an upload to Movistar Cloud that
+  stalls before it was all sent says that it may be that limit, as
+  Movistar stops reading rather than refusing.
+
 ## [2.4.0] — 2026-12-09
 
 ### Changed
