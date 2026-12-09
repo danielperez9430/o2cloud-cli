@@ -213,11 +213,12 @@ pub fn plan(
     if !clashes.is_empty() {
         clashes.sort();
         return Err(format!(
-            "O2 Cloud stores these names as one, or they differ only in how their accents \
+            "{cloud} stores these names as one, or they differ only in how their accents \
              are encoded (it drops emoji and similar characters, and takes off the quotes \
              around a name and a final dot), so --delete can't tell their copies apart: \
              {}. Rename them so they differ in more than that, then run again",
-            clashes.join("; ")
+            clashes.join("; "),
+            cloud = crate::service::name()
         ));
     }
     let mut children: HashMap<u64, Vec<&FolderEntry>> = HashMap::new();
@@ -334,8 +335,9 @@ impl Tree<'_> {
                     Ok(_) => {
                         return Some(Keep::Saying(format!(
                             "{}: kept, something of that name is on the local disk (a \
-                             link, another case, a name beyond O2 Cloud's limits)",
-                            path
+                             link, another case, a name beyond {cloud}'s limits)",
+                            path,
+                            cloud = crate::service::name()
                         )))
                     }
                 }
@@ -354,7 +356,7 @@ impl Tree<'_> {
             // say what it is. Kept, and said by its ID.
             if sub.name.is_empty() {
                 plan.kept.push(format!(
-                    "{}(a folder with no name, id {}): kept; O2 Cloud made it from a name of \
+                    "{}(a folder with no name, id {}): kept; {cloud} made it from a name of \
                      only emoji. Rename or delete it on the website, or `o2cloud rm -r {}`",
                     if rel.is_empty() {
                         String::new()
@@ -362,7 +364,8 @@ impl Tree<'_> {
                         format!("{}/", rel)
                     },
                     sub.id,
-                    sub.id
+                    sub.id,
+                    cloud = crate::service::name()
                 ));
                 continue;
             }

@@ -876,12 +876,14 @@ pub async fn empty(
         Ok(l) => left_from_before(&listing, l)
             .iter()
             .map(|i| {
+                let left = format!(
+                    "{}'s empty left it, and deleting it on its own didn't remove it",
+                    crate::service::name()
+                );
                 let why = reasons
                     .get(&(i.kind == TrashKind::Folder, i.id))
                     .map(String::as_str)
-                    .unwrap_or(
-                        "O2 Cloud's empty left it, and deleting it on its own didn't remove it",
-                    );
+                    .unwrap_or(&left);
                 failed_entry(i, why, None)
             })
             .collect(),
@@ -926,8 +928,9 @@ pub async fn empty(
         }
         if let Some(n) = purged.filter(|&n| n > 0) {
             crate::warn!(
-                "  ⚠ O2 Cloud's empty left {} item(s); they were deleted for good one by one",
-                n
+                "  ⚠ {cloud}'s empty left {} item(s); they were deleted for good one by one",
+                n,
+                cloud = crate::service::name()
             );
         }
         for e in &not_deleted {

@@ -350,9 +350,11 @@ pub async fn rename_item(
     let current_name = item.name.as_deref().unwrap_or("");
     if file_extension(current_name) != file_extension(new_name) {
         return Err(O2Error::Invalid(format!(
-            "O2 Cloud can't change a file's extension ('{}' → '{}'); \
+            "{cloud} can't change a file's extension ('{}' → '{}'); \
              download it and upload it under the new name instead",
-            current_name, new_name
+            current_name,
+            new_name,
+            cloud = crate::service::name()
         )));
     }
     let folder = from

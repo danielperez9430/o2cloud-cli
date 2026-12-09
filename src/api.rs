@@ -87,29 +87,30 @@ pub fn file_name_problem(name: &str) -> Option<String> {
     let stored = crate::util::o2_name(name);
     let stem = stored.rsplit_once('.').map_or(&*stored, |(stem, _)| stem);
     if stored != name && stem.trim().is_empty() {
-        return Some(
-            "O2 Cloud drops emoji and similar characters from names, and this one has \
-             nothing else before its extension: rename it first"
-                .to_string(),
-        );
+        return Some(format!(
+            "{} drops emoji and similar characters from names, and this one has \
+             nothing else before its extension: rename it first",
+            crate::service::name()
+        ));
     }
     // The quotes wrapping it, or a final dot, taken off: nothing left.
     if let Some(stored) = crate::util::o2_renamed(name, false) {
         let stem = stored.rsplit_once('.').map_or(&*stored, |(stem, _)| stem);
         if stem.trim().is_empty() {
-            return Some(
-                "O2 Cloud takes the quotes around a name and a final dot off it, and nothing \
-                 would be left of this one before its extension: rename it first"
-                    .to_string(),
-            );
+            return Some(format!(
+                "{} takes the quotes around a name and a final dot off it, and nothing \
+                 would be left of this one before its extension: rename it first",
+                crate::service::name()
+            ));
         }
     }
     (name.len() > MAX_FILE_NAME_BYTES).then(|| {
         format!(
-            "the name is {} bytes long; O2 Cloud takes file names of up to {} bytes \
+            "the name is {} bytes long; {cloud} takes file names of up to {} bytes \
              (UTF-8: fewer characters if they have accents or are from other alphabets)",
             name.len(),
-            MAX_FILE_NAME_BYTES
+            MAX_FILE_NAME_BYTES,
+            cloud = crate::service::name()
         )
     })
 }
@@ -119,24 +120,26 @@ pub fn folder_name_problem(name: &str) -> Option<String> {
     // Of nothing but emoji and the like: O2 Cloud would keep a folder
     // with no name at all (checked live).
     if crate::util::o2_name(name).trim().is_empty() && !name.trim().is_empty() {
-        return Some(
-            "O2 Cloud drops emoji and similar characters from names, and this one has \
-             nothing else: rename it first"
-                .to_string(),
-        );
+        return Some(format!(
+            "{} drops emoji and similar characters from names, and this one has \
+             nothing else: rename it first",
+            crate::service::name()
+        ));
     }
     if crate::util::o2_renamed(name, true).is_some_and(|s| s.trim().is_empty()) {
-        return Some(
-            "O2 Cloud takes the quotes around a name off it, and this one has nothing else: \
-             rename it first"
-                .to_string(),
-        );
+        return Some(format!(
+            "{} takes the quotes around a name off it, and this one has nothing else: \
+             rename it first",
+            crate::service::name()
+        ));
     }
     let chars = name.chars().count();
     (chars > MAX_FOLDER_NAME_CHARS).then(|| {
         format!(
-            "the name is {} characters long; O2 Cloud takes folder names of up to {}",
-            chars, MAX_FOLDER_NAME_CHARS
+            "the name is {} characters long; {cloud} takes folder names of up to {}",
+            chars,
+            MAX_FOLDER_NAME_CHARS,
+            cloud = crate::service::name()
         )
     })
 }
@@ -150,25 +153,28 @@ pub const MAX_FOLDERS: usize = 10_000;
 fn limit_hint(err: &SapiError) -> String {
     if err.is("FOL-1015") {
         format!(
-            " — O2 Cloud allows at most {} levels of folders below the root",
-            MAX_FOLDER_LEVEL
+            " — {cloud} allows at most {} levels of folders below the root",
+            MAX_FOLDER_LEVEL,
+            cloud = crate::service::name()
         )
     } else if err.is("COM-1010") {
         format!(
-            " — the name may be too long: O2 Cloud takes file names of up to {} bytes",
-            MAX_FILE_NAME_BYTES
+            " — the name may be too long: {cloud} takes file names of up to {} bytes",
+            MAX_FILE_NAME_BYTES,
+            cloud = crate::service::name()
         )
     } else if err.is("FOL-1035") {
         format!(
-            " — the account has as many folders as O2 Cloud allows ({}), \
+            " — the account has as many folders as {cloud} allows ({}), \
              counting those in the trash until they're deleted for good: \
              `o2cloud trash` lists them, `o2cloud trash empty` or `o2cloud trash rm <id>` frees them",
-            MAX_FOLDERS
-        )
+            MAX_FOLDERS, cloud = crate::service::name())
     } else if err.is("FOL-1036") {
-        " — too many items for one folder move or delete (O2 Cloud's limit is about 1,000; \
-         `o2cloud quota --json` shows it): do it in smaller parts"
-            .into()
+        format!(
+            " — too many items for one folder move or delete ({}'s limit is about 1,000; \
+             `o2cloud quota --json` shows it): do it in smaller parts",
+            crate::service::name()
+        )
     } else {
         String::new()
     }
@@ -187,7 +193,7 @@ fn rejection_hint(err: &SapiError) -> &'static str {
         " — the server couldn't read the file: it may be damaged or incomplete \
          (e.g. a leftover .tmp)"
     } else if err.is("COM-1010") {
-        " — the name may be too long: O2 Cloud takes file names of up to 255 bytes"
+        " — the name may be too long: the server takes file names of up to 255 bytes"
     } else {
         ""
     }
@@ -4110,9 +4116,10 @@ fn restore_files_body(items: &[&TrashItem]) -> Result<serde_json::Value, O2Error
         }
         let key = restore_key(item.mediatype.as_deref()).ok_or_else(|| {
             O2Error::Invalid(format!(
-                "{}: O2 Cloud's trash says it's a '{}', which this version can't restore",
+                "{}: {cloud}'s trash says it's a '{}', which this version can't restore",
                 item.id,
-                item.mediatype.as_deref().unwrap_or("?")
+                item.mediatype.as_deref().unwrap_or("?"),
+                cloud = crate::service::name()
             ))
         })?;
         groups.entry(key).or_default().push(item.id);

@@ -136,9 +136,10 @@ pub async fn upload_dir(
         }
         if top_level > crate::api::MAX_FOLDER_LEVEL {
             return Err(O2Error::Invalid(format!(
-                "can't upload {} there: O2 Cloud allows at most {} levels of folders below the root",
+                "can't upload {} there: {cloud} allows at most {} levels of folders below the root",
                 name,
-                crate::api::MAX_FOLDER_LEVEL
+                crate::api::MAX_FOLDER_LEVEL,
+                cloud = crate::service::name()
             )));
         }
     }
@@ -240,18 +241,20 @@ pub async fn upload_dir(
         }
         (Some(_), Some(name)) if crate::util::o2_renamed(name, true).is_some() => {
             return Err(O2Error::Invalid(format!(
-                "--delete: O2 Cloud would store {} as {}, so it would never find its copy; \
+                "--delete: {cloud} would store {} as {}, so it would never find its copy; \
                  rename the folder to {} first",
                 name,
                 crate::util::o2_renamed(name, true).unwrap_or_default(),
-                crate::util::o2_steady_name(name, true).unwrap_or_default()
+                crate::util::o2_steady_name(name, true).unwrap_or_default(),
+                cloud = crate::service::name()
             )))
         }
         (Some(_), Some(name)) if crate::util::o2_name(name) != name.as_str() => {
             return Err(O2Error::Invalid(format!(
-                "--delete: O2 Cloud would store {} without its emoji, so it could match \
+                "--delete: {cloud} would store {} without its emoji, so it could match \
                  another folder; rename it first",
-                name
+                name,
+                cloud = crate::service::name()
             )))
         }
         (Some(_), Some(_)) if file_count == 0 => {
@@ -290,8 +293,9 @@ pub async fn upload_dir(
     }
     for path in &plan.kept_renamed {
         crate::warn!(
-            "  ⚠ --delete: {}: kept, O2 Cloud's copy of a local one whose name it changes",
-            path
+            "  ⚠ --delete: {}: kept, {cloud}'s copy of a local one whose name it changes",
+            path,
+            cloud = crate::service::name()
         );
     }
     if !plan.kept_renamed.is_empty() {
@@ -596,9 +600,8 @@ pub async fn upload_dir(
                     });
                     if file_meta_ok && is_empty_image(&name, size) {
                         crate::detail!(
-                            "  ∅ {} is empty: skipped (O2 Cloud rejects empty images)",
-                            local_path_in(local_dir, file_path)
-                        );
+                            "  ∅ {} is empty: skipped ({cloud} rejects empty images)",
+                            local_path_in(local_dir, file_path), cloud = crate::service::name());
                         result["empty"] = true.into();
                         if opts.dry_run {
                             result["dry_run"] = true.into();
@@ -977,7 +980,7 @@ pub async fn upload_dir(
         crate::events::emit("summary", summary);
         crate::info!(
             "Dry run: {} to upload, {} to update, {} to resume, {} unchanged, {} older locally, \
-             {}{} empty image(s), {} beyond O2 Cloud's limits; nothing was changed.",
+             {}{} empty image(s), {} beyond {cloud}'s limits; nothing was changed.",
             n("upload"),
             n("update"),
             n("resume"),
@@ -989,7 +992,8 @@ pub async fn upload_dir(
                 (_, c) => format!("{} of another size (conflicts: see --on-conflict), ", c),
             },
             empty_images,
-            beyond_limits.len()
+            beyond_limits.len(),
+            cloud = crate::service::name()
         );
         if let Some(why) = &mirror_withheld {
             crate::warn!("⚠ --delete: {}", why);
@@ -1023,8 +1027,9 @@ pub async fn upload_dir(
         } else if failed > 0 || conflicts > 0 || left_out > 0 {
             withheld.push(format!(
                 "nothing moved to the trash, as {} file(s) failed to upload, were conflicts or \
-                 were left out for O2 Cloud's limits; fix those and run again",
-                failed + conflicts + left_out
+                 were left out for {cloud}'s limits; fix those and run again",
+                failed + conflicts + left_out,
+                cloud = crate::service::name()
             ));
         } else {
             match replan(client, auth, local_dir, top).await {
@@ -1232,8 +1237,9 @@ pub async fn upload_dir(
     let too_big = rejected.iter().filter(|(_, is_dir, _)| !is_dir).count();
     if too_big > 0 {
         crate::warn!(
-            "⚠ {} file(s) not uploaded: beyond O2 Cloud's limits on names or folder depth",
-            too_big
+            "⚠ {} file(s) not uploaded: beyond {cloud}'s limits on names or folder depth",
+            too_big,
+            cloud = crate::service::name()
         );
     }
     if skipped_entries > 0 {
@@ -1274,9 +1280,10 @@ pub async fn upload_dir(
     }
     if empty_images > 0 {
         crate::info!(
-            "  ({} empty image(s) skipped: O2 Cloud rejects empty .{} files)",
+            "  ({} empty image(s) skipped: {cloud} rejects empty .{} files)",
             empty_images,
-            REJECTED_IF_EMPTY.join(", .")
+            REJECTED_IF_EMPTY.join(", ."),
+            cloud = crate::service::name()
         );
     }
     if failed > 0 {
@@ -1738,8 +1745,9 @@ pub(super) fn keep_within_o2_limits(
         let reason = crate::api::folder_name_problem(&name).or_else(|| {
             (root_level + rel > crate::api::MAX_FOLDER_LEVEL).then(|| {
                 format!(
-                    "O2 Cloud allows at most {} levels of folders below the root",
-                    crate::api::MAX_FOLDER_LEVEL
+                    "{cloud} allows at most {} levels of folders below the root",
+                    crate::api::MAX_FOLDER_LEVEL,
+                    cloud = crate::service::name()
                 )
             })
         });
