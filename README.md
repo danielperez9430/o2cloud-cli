@@ -651,7 +651,7 @@ On macOS and Linux these files are readable only by your user (`0600`). `o2cloud
 
 Community projects that use o2cloud-cli:
 
-- **[o2cloud-app](https://github.com/dcarnicer/o2cloud-app)** by [dcarnicer](https://github.com/dcarnicer): an unofficial desktop client for O2 Cloud / Movistar Cloud, built with Tauri on top of this CLI. It has folder views with thumbnails and previews, downloads of whole folders, and music by album.
+- **[Cúmulo](https://github.com/dcarnicer/o2cloud-app)** (formerly o2cloud-app) by [dcarnicer](https://github.com/dcarnicer): an unofficial desktop client for O2 Cloud, built with Tauri on top of this CLI. It has folder views with thumbnails and previews, downloads of whole folders, and music by album.
 
 Building something on it? The JSON output ([docs/SCHEMA.md](docs/SCHEMA.md)) and the exit codes (see [For scripts and apps](#-for-scripts-and-apps)) are meant for apps. Open an issue or a pull request to have it listed here.
 

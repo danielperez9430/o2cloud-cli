@@ -651,7 +651,7 @@ En macOS y Linux estos archivos solo los puede leer tu usuario (`0600`). `o2clou
 
 Proyectos de la comunidad que usan o2cloud-cli:
 
-- **[o2cloud-app](https://github.com/dcarnicer/o2cloud-app)**, de [dcarnicer](https://github.com/dcarnicer): un cliente de escritorio no oficial para O2 Cloud / Movistar Cloud, hecho con Tauri sobre este CLI. Tiene vistas de carpetas con miniaturas y vista previa, descarga de carpetas enteras y música por álbum.
+- **[Cúmulo](https://github.com/dcarnicer/o2cloud-app)** (antes o2cloud-app), de [dcarnicer](https://github.com/dcarnicer): un cliente de escritorio no oficial para O2 Cloud, hecho con Tauri sobre este CLI. Tiene vistas de carpetas con miniaturas y vista previa, descarga de carpetas enteras y música por álbum.
 
 ¿Estás haciendo algo con él? La salida JSON ([docs/SCHEMA.md](docs/SCHEMA.md)) y los códigos de salida (mira [Para scripts y apps](#-para-scripts-y-apps)) están pensados para apps. Abre una issue o una pull request para que aparezca aquí.
 
