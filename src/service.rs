@@ -118,6 +118,12 @@ pub fn name() -> &'static str {
     current().name()
 }
 
+/// The service chosen for this run (`--service`, `O2CLOUD_SERVICE`,
+/// config.toml), if one was.
+pub fn chosen() -> Option<Service> {
+    CHOSEN.load(Ordering::Relaxed).then(current)
+}
+
 /// The service chosen for this run, before any session is read.
 pub fn choose(service: Service) {
     CURRENT.store(to_u8(service), Ordering::Relaxed);

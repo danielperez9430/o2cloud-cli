@@ -88,6 +88,11 @@ impl O2 {
     /// `o2cloud args` started (as `cmd` sets it up) and left running,
     /// its stdout and stderr piped: to signal it.
     pub fn spawn(&self, args: &[&str]) -> std::process::Child {
+        self.spawn_with_env(args, &[])
+    }
+
+    /// `spawn`, with these variables too.
+    pub fn spawn_with_env(&self, args: &[&str], vars: &[(&str, &str)]) -> std::process::Child {
         let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("o2cloud"));
         cmd.env_clear();
         for var in ["PATH", "SYSTEMROOT", "TEMP", "TMP"] {
@@ -103,11 +108,71 @@ impl O2 {
             .env("XDG_CONFIG_HOME", self.dir.path().join("xdg-config"))
             .env("XDG_CACHE_HOME", self.dir.path().join("xdg-cache"))
             .current_dir(self.local())
+            .envs(vars.iter().copied())
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         cmd.spawn().unwrap()
+    }
+
+    /// `o2cloud <args>` at a terminal (a pseudo-terminal made by `script`),
+    /// with `input` typed in; `redirect` is shell redirections for it (e.g.
+    /// `2>err.txt`). Its exit code, or None if it didn't end within 20 s.
+    /// Unix only, where `script` is.
+    #[cfg(unix)]
+    pub fn at_terminal(&self, args: &str, redirect: &str, input: &str) -> Option<i32> {
+        let bin = assert_cmd::cargo::cargo_bin("o2cloud");
+        let code = self.dir.path().join("exit-code");
+        let _ = std::fs::remove_file(&code);
+        let inner = format!(
+            "'{}' {} {}; echo $? > '{}'",
+            bin.display(),
+            args,
+            redirect,
+            code.display()
+        );
+        let mut cmd = std::process::Command::new("script");
+        if cfg!(target_os = "macos") {
+            cmd.args(["-q", "/dev/null", "sh", "-c", &inner]);
+        } else {
+            cmd.args(["-qec", &format!("sh -c \"{}\"", inner), "/dev/null"]);
+        }
+        cmd.env_clear();
+        for var in ["PATH", "TERM"] {
+            if let Some(v) = std::env::var_os(var) {
+                cmd.env(var, v);
+            }
+        }
+        cmd.env("O2CLOUD_TEST_SERVER", self.server.uri())
+            .env("O2CLOUD_TEST_DIR", self.dir.path())
+            .env("O2CLOUD_LOG_FILE", "0")
+            .env("NO_COLOR", "1")
+            .env("HOME", self.dir.path())
+            .current_dir(self.local())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            // Typed after the question shows.
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        let started = std::time::Instant::now();
+        loop {
+            if child.try_wait().ok()?.is_some() {
+                break;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(20) {
+                let _ = child.kill();
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::fs::read_to_string(&code).ok()?.trim().parse().ok()
     }
 
     /// The folder list (`/sapi/media/folder?action=get`): `(id, name,

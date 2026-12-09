@@ -380,8 +380,10 @@ pub(super) fn confirm_recursive_delete(
         return Ok(true);
     }
 
-    use std::io::IsTerminal;
-    if !std::io::stdin().is_terminal() {
+    // Someone to ask: stdin and stderr, where the question goes, both
+    // terminals (with stderr in a file, the question wouldn't be seen and
+    // the run would wait for an answer).
+    if !super::can_ask() {
         return Err(O2Error::Invalid(format!(
             "refusing to delete {}/ ({} file(s), {} subfolder(s)) without a TTY; \
                  re-run with --yes (-y) to confirm non-interactively",

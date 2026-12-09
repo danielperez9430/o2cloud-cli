@@ -759,7 +759,8 @@ mod tests {
         let (nfd, nfc) = ("canci\u{f3}n.bin", "cancio\u{301}n.bin");
         let mut existing = ExistingFiles::new();
         existing.add(1, nfc.into(), 5, 10);
-        existing.add(1, format!("{}.001", nfc), 3, 11);
+        // A part of this CLI's size (`part_size` below).
+        existing.add(1, format!("{}.001", nfc), 100, 11);
         let mdates = HashMap::new();
         let name = existing.spelling(Some(1), nfd, false);
         assert_eq!(name, nfc);
@@ -1123,6 +1124,61 @@ mod tests {
         assert_eq!(kind("root.txt"), "file 103");
         assert_eq!(kind("dup.txt"), "error"); // ambiguous
         assert_eq!(kind("/nope"), "error");
+    }
+
+    #[test]
+    fn test_resolve_item_takes_names_as_they_are() {
+        let f = |id, name: &str, parentid| crate::api::FolderEntry {
+            id,
+            name: name.into(),
+            parentid,
+        };
+        let folders = vec![
+            f(1, "/", 0),
+            f(2, "Fotos", 1),
+            f(3, "Viaje", 2),
+            f(4, "Docs", 1),
+            f(5, "DOCS", 1),
+            f(6, "README", 1),
+        ];
+        let folder_name: HashMap<u64, String> =
+            folders.iter().map(|f| (f.id, f.name.clone())).collect();
+        let media: Vec<crate::api::MediaItem> = vec![serde_json::from_value(
+            serde_json::json!({"id": 100, "name": "readme", "folder": 1, "size": 3}),
+        )
+        .unwrap()];
+        let kind = |t: &str| match resolve_item(t, &folders, &folder_name, &media) {
+            Ok(Item::Folder(id)) => format!("folder {id}"),
+            Ok(Item::File(m)) => format!("file {}", m.id),
+            Ok(Item::Parts(..)) => "parts".into(),
+            Err(e) => format!("error {} {}", e.code(), e),
+        };
+        // Exactly: found.
+        assert_eq!(kind("/Fotos/Viaje"), "folder 3");
+        // Another case: not deleted, shared or moved; the error says which.
+        let e = kind("/Fotos/viaje");
+        assert!(e.starts_with("error not_found"), "{e}");
+        assert!(e.contains("/Fotos/Viaje/"), "{e}");
+        // Two that differ only in case: which one isn't guessed.
+        assert_eq!(kind("/Docs"), "folder 4");
+        assert_eq!(kind("/DOCS"), "folder 5");
+        assert!(
+            kind("/docs").starts_with("error ambiguous"),
+            "{}",
+            kind("/docs")
+        );
+        // A file of that very name before a folder of another case.
+        assert_eq!(kind("readme"), "file 100");
+        assert_eq!(kind("README"), "folder 6");
+        // Listing still takes a single other-case match.
+        assert_eq!(
+            resolve_target(Some("/fotos/viaje".into()), &folders, &folder_name).unwrap(),
+            3
+        );
+        assert!(matches!(
+            resolve_target(Some("/docs".into()), &folders, &folder_name),
+            Err(O2Error::Ambiguous(_))
+        ));
     }
 
     #[test]
@@ -2449,6 +2505,12 @@ mod tests {
         existing.insert((1, "big.002".into()), vec![(100, 42)]);
         existing.insert((1, "big.003".into()), vec![(50, 43)]);
         existing.insert((1, "half.001".into()), vec![(100, 51)]);
+        // Someone's own volumes, of other sizes (7-Zip's), and a set
+        // that doesn't start at 001: not parts of a local `vol.7z`/`gap`.
+        existing.insert((1, "vol.7z.001".into()), vec![(30, 61)]);
+        existing.insert((1, "vol.7z.002".into()), vec![(30, 62)]);
+        existing.insert((1, "gap.002".into()), vec![(100, 71)]);
+        existing.insert((1, "gap.003".into()), vec![(100, 72)]);
         let t = 1_600_000_000_000u64;
         let none = HashSet::new();
         let mdates: HashMap<u64, u64> = [(11, t), (21, t), (22, t), (31, t), (41, t), (51, t)]
@@ -2468,6 +2530,11 @@ mod tests {
         };
 
         assert_eq!(d("new.txt", 10, t, true), Decision::New);
+        // Not this CLI's parts: a new file, whatever --update says; they
+        // are never replaced or trashed.
+        assert_eq!(d("vol.7z", 250, t + 60_000, true), Decision::New);
+        assert_eq!(d("vol.7z", 25, t - 60_000, true), Decision::New);
+        assert_eq!(d("gap", 250, t + 60_000, true), Decision::New);
         assert_eq!(
             decide("x", 1, t, None, &existing, &mdates, &none, &opts(true)),
             Decision::New

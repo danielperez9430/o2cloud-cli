@@ -87,7 +87,7 @@ pub async fn login_manual(jsessionid: &str, validationkey: &str) -> Result<AuthC
     };
 
     eprintln!("→ Checking session...");
-    if !client.is_session_valid(&config).await? {
+    if !client.accepts_session(&config).await? {
         return Err(O2Error::Auth(format!(
             "{} rejected the session cookies; copy fresh JSESSIONID and validationkey \
              values from a logged-in browser",

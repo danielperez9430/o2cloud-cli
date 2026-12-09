@@ -92,10 +92,9 @@ pub async fn faces(
                      names given to them)",
                     crate::service::current().name()
                 );
+                // Answered no: cancelled (exit 130), as every confirmation.
                 if !crate::ops::trash::confirm(&what, yes)? {
-                    return Err(O2Error::Invalid(
-                        "cancelled: face recognition is still on".into(),
-                    ));
+                    return Err(O2Error::Cancelled);
                 }
                 client.set_feature(FACES, false, auth).await?;
                 Some(true)

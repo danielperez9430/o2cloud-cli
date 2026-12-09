@@ -439,3 +439,12 @@ mod match_key_tests {
         assert_eq!(match_key(&composed(astral)), match_key(astral));
     }
 }
+
+/// The command line's arguments, the program's first, as text: one that
+/// isn't valid UTF-8 (a Latin-1 file name on Linux) is shown with `�`
+/// rather than stopping the run (`std::env::args` panics on it).
+pub fn args_lossy() -> Vec<String> {
+    std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
