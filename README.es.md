@@ -572,7 +572,7 @@ Las cookies se comprueban contra O2 Cloud antes de guardarlas. Trátalas como un
 ## 🧪 Avanzado: mantener la sesión sin SMS
 
 > [!WARNING]
-> **Avanzado, bajo tu responsabilidad.** Esto inicia sesión con el flujo OAuth de la **app del móvil** en vez del de la web. Necesita el **client id y el client secret** OAuth de la app (el CLI **no** los incluye: los pones tú) y hace que el CLI se identifique ante Telefónica como la app oficial. Depende de un flujo no documentado que puede dejar de funcionar si Telefónica lo cambia o rota las credenciales. El `login` por defecto de arriba es el soportado.
+> **Avanzado, bajo tu responsabilidad.** Esto inicia sesión con el flujo OAuth de la **app del móvil** en vez del de la web. Necesita el **client id y el client secret** OAuth de la app (el CLI **no** los incluye: los pones tú) y hace que el CLI se identifique ante Telefónica como la app oficial. Depende de un flujo no documentado que puede dejar de funcionar si Telefónica lo cambia o rota las credenciales. El `login` por defecto de arriba es el soportado. Tanto O2 Cloud como Movistar Cloud tienen este login (cada app tiene su propio client id/secret, endpoints de Telefónica y redirect; elige el servicio con `--service` antes de entrar).
 
 <details>
 <summary>Cómo usarlo</summary>
@@ -657,7 +657,7 @@ Solo si usas las dos cuentas en el mismo ordenador, dale a una un perfil para qu
 service = "movistar"
 ```
 
-y `o2cloud --profile movistar login`. El inicio de sesión de la app móvil (`--oauth-client-id`) es solo de O2 Cloud. Probado con una cuenta real de Movistar Cloud: la ventana de inicio de sesión con su página, subidas, descargas, mover, enlaces, la papelera y `faces`. Si lo usas, cuéntanos en una issue cómo va.
+y `o2cloud --profile movistar login`. El inicio de sesión de la app móvil (`--oauth-client-id`) vale también para Movistar Cloud, con el client id y el secret de la app de Movistar (ver [mantener la sesión sin SMS](#-avanzado-mantener-la-sesión-sin-sms)); su página de login carga con una cuenta real de Movistar, y el canje completo del token solo está probado con O2 por ahora. Probado con una cuenta real de Movistar Cloud: la ventana de inicio de sesión con su página, subidas, descargas, mover, enlaces, la papelera y `faces`. Si lo usas, cuéntanos en una issue cómo va.
 
 </details>
 

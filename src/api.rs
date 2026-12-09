@@ -38,17 +38,12 @@ fn referer(path: &str) -> String {
     format!("{}{}", crate::service::current().base_url(), path)
 }
 
-/// Telefónica OpenID Connect endpoints used by the optional token-login
-/// flow (the one the mobile app uses). This flow exchanges the code on
-/// the client side with an OAuth `client_id`/`client_secret`, which the
-/// user must supply; see `login_native`.
-const OIDC_AUTHORIZE_URL: &str =
-    "https://apiseg.telefonica.es/openid/connect/auth/oauth/v2/o2/cus/authorize";
-const OIDC_TOKEN_URL: &str =
-    "https://apiseg.telefonica.es/openid/connect/auth/oauth/v2/o2/cus/token";
-/// Redirect URI registered for that OAuth client; the browser is sent
-/// here with `?code=...&state=...` once the user logs in.
-const OIDC_REDIRECT_URI: &str = "https://cloud.o2online.es/ui/html/clientoauth.html";
+/// The OpenID Connect endpoints of the optional token-login flow (the
+/// one the mobile app uses) live in `crate::service`, per service: this
+/// flow exchanges the code on the client side with an OAuth
+/// `client_id`/`client_secret`, which the user must supply; see
+/// `login_native`.
+///
 /// User-Agent of the mobile client. SAPI serves the JSON API to this UA;
 /// a browser UA gets the HTML page instead. Used for the token login and
 /// for SAPI calls that carry the `oauth` token.
@@ -916,6 +911,33 @@ fn random_nonce() -> String {
     .to_uppercase()
 }
 
+/// The mobile-app OAuth authorize URL for `service`, plus the PKCE
+/// verifier to complete the flow. Both services' authorize endpoints
+/// require PKCE and accept a nonce (confirmed live); only the endpoint and
+/// redirect URI differ. Pure (bar the random state/verifier/nonce), so it
+/// is testable per service without touching the global current service.
+fn oidc_authorize_url_for(
+    service: crate::service::Service,
+    client_id: &str,
+) -> Result<(String, String, String), O2Error> {
+    let (verifier, challenge) = pkce_pair();
+    let state = hex_of(&random_bytes(7)); // 14 hex chars, as the app sends
+    let mut url = url::Url::parse(&real_or_test(service.oidc_authorize_url()))
+        .map_err(|e| O2Error::Auth(format!("bad authorize URL: {}", e)))?;
+    url.query_pairs_mut()
+        .append_pair("state", &state)
+        .append_pair("scope", "openid")
+        .append_pair("access_type", "offline")
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", service.oidc_redirect_uri())
+        .append_pair("response_type", "code")
+        .append_pair("acr_values", "2")
+        .append_pair("nonce", &random_nonce())
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256");
+    Ok((url.to_string(), verifier, state))
+}
+
 /// O2 Cloud API client.
 ///
 /// Holds a `reqwest::Client` with cookie storage enabled so that
@@ -1411,23 +1433,7 @@ impl O2Client {
         &self,
         client_id: &str,
     ) -> Result<(String, String, String), O2Error> {
-        let (verifier, challenge) = pkce_pair();
-        let state = hex_of(&random_bytes(7)); // 14 hex chars, as the app sends
-        let nonce = random_nonce();
-        let mut url = url::Url::parse(&real_or_test(OIDC_AUTHORIZE_URL))
-            .map_err(|e| O2Error::Auth(format!("bad authorize URL: {}", e)))?;
-        url.query_pairs_mut()
-            .append_pair("state", &state)
-            .append_pair("scope", "openid")
-            .append_pair("access_type", "offline")
-            .append_pair("client_id", client_id)
-            .append_pair("redirect_uri", OIDC_REDIRECT_URI)
-            .append_pair("response_type", "code")
-            .append_pair("acr_values", "2")
-            .append_pair("nonce", &nonce)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256");
-        Ok((url.to_string(), verifier, state))
+        oidc_authorize_url_for(crate::service::current(), client_id)
     }
 
     /// Complete the mobile-app OAuth flow: exchange the authorization code
@@ -1443,15 +1449,17 @@ impl O2Client {
         client_id: &str,
         client_secret: &str,
     ) -> Result<LoginResponse, O2Error> {
-        // 1. Exchange the code for OIDC tokens at Telefónica.
+        // 1. Exchange the code for OIDC tokens at Telefónica. The client
+        //    id/secret go in the body (not a header), as both apps do.
+        let service = crate::service::current();
         let token_resp = self
             .client
-            .post(real_or_test(OIDC_TOKEN_URL).as_ref())
+            .post(real_or_test(service.oidc_token_url()).as_ref())
             .timeout(REQUEST_TIMEOUT)
             .form(&[
                 ("grant_type", "authorization_code"),
                 ("code", code),
-                ("redirect_uri", OIDC_REDIRECT_URI),
+                ("redirect_uri", service.oidc_redirect_uri()),
                 ("client_id", client_id),
                 ("client_secret", client_secret),
                 ("code_verifier", code_verifier),
@@ -4815,6 +4823,47 @@ struct UploadResponse {
 
 #[cfg(test)]
 mod tests {
+    use crate::service::Service;
+
+    #[test]
+    fn oidc_authorize_url_is_built_per_service() {
+        let params = |url: &str| -> std::collections::HashMap<String, String> {
+            url::Url::parse(url)
+                .unwrap()
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect()
+        };
+
+        // O2: its own endpoint, PKCE and a nonce, and a verifier to keep.
+        let (url, verifier, state) =
+            super::oidc_authorize_url_for(Service::O2, "the-client").unwrap();
+        assert!(url.starts_with(Service::O2.oidc_authorize_url()));
+        let q = params(&url);
+        assert_eq!(q["client_id"], "the-client");
+        assert_eq!(q["redirect_uri"], Service::O2.oidc_redirect_uri());
+        assert_eq!(q["scope"], "openid");
+        assert_eq!(q["response_type"], "code");
+        assert_eq!(q["access_type"], "offline");
+        assert_eq!(q["acr_values"], "2");
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert!(q.contains_key("code_challenge") && q.contains_key("nonce"));
+        assert_eq!(q["state"], state);
+        assert_eq!(verifier.len(), 43); // base64url of 32 bytes, no padding
+
+        // Movistar: its own endpoint, and the same PKCE + nonce (its
+        // authorize endpoint requires PKCE, confirmed live).
+        let (url, verifier, _) =
+            super::oidc_authorize_url_for(Service::Movistar, "the-client").unwrap();
+        assert!(url.starts_with(Service::Movistar.oidc_authorize_url()));
+        let q = params(&url);
+        assert_eq!(q["redirect_uri"], Service::Movistar.oidc_redirect_uri());
+        assert_eq!(q["acr_values"], "2");
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert!(q.contains_key("code_challenge") && q.contains_key("nonce"));
+        assert_eq!(verifier.len(), 43);
+    }
+
     #[test]
     fn test_ascii_json() {
         let json = serde_json::json!({ "data": { "id": 5, "name": "ma\u{f1}ana \"\u{e9}\" \u{1F600}.txt" } })

@@ -572,7 +572,7 @@ The cookies are checked against O2 Cloud before they are saved. Treat them like 
 ## 🧪 Advanced: staying logged in without SMS
 
 > [!WARNING]
-> **Advanced, use at your own risk.** This logs in through the **mobile app's** OAuth flow instead of the web one. It needs the app's OAuth **client id and client secret** (the CLI does **not** ship them: you supply them) and makes the CLI identify to Telefónica as the official app. It relies on an undocumented flow that may stop working if Telefónica changes it or rotates the credentials. The default `login` above is the supported one.
+> **Advanced, use at your own risk.** This logs in through the **mobile app's** OAuth flow instead of the web one. It needs the app's OAuth **client id and client secret** (the CLI does **not** ship them: you supply them) and makes the CLI identify to Telefónica as the official app. It relies on an undocumented flow that may stop working if Telefónica changes it or rotates the credentials. The default `login` above is the supported one. Both O2 Cloud and Movistar Cloud have such a login (each app has its own client id/secret, Telefónica endpoints and redirect URI; pick the service with `--service` before logging in).
 
 <details>
 <summary>How to use it</summary>
@@ -657,7 +657,7 @@ Only if you use both accounts on the same computer, give one a profile (above) s
 service = "movistar"
 ```
 
-and `o2cloud --profile movistar login`. The mobile-app login (`--oauth-client-id`) is O2 Cloud's only. Tried against a real Movistar Cloud account: the login window with its page, uploads, downloads, moves, links, the trash and `faces`. If you use it, tell us in an issue how it goes.
+and `o2cloud --profile movistar login`. The mobile-app login (`--oauth-client-id`) works for Movistar Cloud too, with Movistar's app's own client id and secret (see [staying logged in without SMS](#-advanced-staying-logged-in-without-sms)); its login page loads against a real Movistar account, with the full token exchange tested only against O2 so far. Tried against a real Movistar Cloud account: the login window with its page, uploads, downloads, moves, links, the trash and `faces`. If you use it, tell us in an issue how it goes.
 
 </details>
 

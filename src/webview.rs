@@ -7,11 +7,10 @@ use url::Url;
 
 use crate::error::O2Error;
 
-/// Redirect target of the mobile-app OAuth flow (manual token login, O2
-/// Cloud only): `clientoauth.html?code=...&state=...`. Where the web login
-/// comes back, and where it fails, are the service's (`crate::service`).
-const NATIVE_REDIRECT_URL: &str = "https://cloud.o2online.es/ui/html/clientoauth.html";
-
+/// Redirect target of the mobile-app OAuth flow (app token login):
+/// `clientoauth.html?code=...&state=...` on the service's own cloud host
+/// (`service::oidc_redirect_uri`). Where the web login comes back, and
+/// where it fails, are also the service's (`crate::service`).
 #[cfg(feature = "login-window")]
 mod window;
 
@@ -110,7 +109,9 @@ pub(crate) fn classify_redirect(url: &str) -> Option<Result<(String, String), St
     if url.starts_with(service.login_error_url()) {
         return Some(Err(format!("Login was rejected by {}", service.name())));
     }
-    if !url.starts_with(service.login_redirect_url()) && !url.starts_with(NATIVE_REDIRECT_URL) {
+    if !url.starts_with(service.login_redirect_url())
+        && !url.starts_with(service.oidc_redirect_uri())
+    {
         return None;
     }
     if let Some((code, state)) = extract_oauth_params(url) {
@@ -151,6 +152,31 @@ fn extract_oauth_params(url_str: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_redirect_matches_each_services_clientoauth() {
+        use crate::service::{self, Service};
+        // The app-login redirect is on the service's own cloud host; the
+        // other service's must not be taken for it.
+        for s in [Service::Movistar, Service::O2] {
+            service::choose(s);
+            let ok = format!("{}?code=abc&state=xyz", s.oidc_redirect_uri());
+            assert_eq!(
+                classify_redirect(&ok),
+                Some(Ok(("abc".into(), "xyz".into()))),
+                "{}",
+                s.name()
+            );
+            let other = if s == Service::O2 {
+                Service::Movistar
+            } else {
+                Service::O2
+            };
+            let wrong = format!("{}?code=abc&state=xyz", other.oidc_redirect_uri());
+            assert_eq!(classify_redirect(&wrong), None, "{}", s.name());
+        }
+        service::choose(Service::O2); // back to the default for other tests
+    }
 
     #[test]
     fn test_guarded_login_window() {

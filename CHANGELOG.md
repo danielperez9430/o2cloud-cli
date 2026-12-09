@@ -2,6 +2,28 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.6.0] — 2026-12-10
+
+### Added
+- The mobile-app login (`--oauth-client-id` / `--oauth-client-secret`, the
+  session that renews itself without SMS) now works for **Movistar Cloud**
+  too, not only O2 Cloud. Each service's app has its own OAuth client,
+  Telefónica endpoints and redirect URI; pick the service with `--service`
+  before logging in. The CLI still ships no credentials — you supply your
+  app's own. Both authorize endpoints require PKCE (checked live), so the
+  flow is the same bar the endpoints. Verified end to end against a real O2
+  account; against a real Movistar account the login page loads, but the
+  token exchange and SAPI session are not confirmed yet.
+
+### Fixed
+- The login window on macOS aborted when it lost focus (Cmd+Tab away,
+  clicking the terminal): wry's `build` replaces the window's content
+  view, and the next time the window resigned key winit's delegate cast
+  that view to its own and panicked inside AppKit ("tried to access
+  uninitialized instance variable") — a panic that cannot unwind, so it
+  aborted. The WebView is now a child view, which leaves winit's content
+  view in place.
+
 ## [2.5.0] — 2026-12-09
 
 ### Added
