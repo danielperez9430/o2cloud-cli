@@ -253,6 +253,8 @@ pub(super) async fn media_for_target(
     match typed_id(target) {
         // That file, asked for by ID; not found, the listing (which waits
         // for a new upload).
+        // Too large to be an ID: nothing to ask for or wait for.
+        Some((IdKind::File, u64::MAX)) => return Ok(shallow(Vec::new())),
         Some((IdKind::File, id)) => {
             if let Some(item) = client.get_media_by_id(id, auth).await.ok().flatten() {
                 return Ok(shallow(vec![item]));

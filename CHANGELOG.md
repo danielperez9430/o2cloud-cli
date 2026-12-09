@@ -5,15 +5,21 @@ All notable changes to o2cloud-cli will be documented in this file.
 ## [2.5.0] — 2026-12-09
 
 ### Added
-- `file:<id>` and `folder:<id>` in `rm`, `mv`, `rename`, `cp`, `share`,
-  `unshare` and `download`, and wherever a folder is taken (`ls`,
-  destinations, `upload --folder`…), as `trash` already took them. A
+- `file:<id>` and `folder:<id>`, each where that kind is taken: `rm`,
+  `mv`, `rename`, `share` (either), `cp` and `download` (a file),
+  `unshare` and wherever a folder is taken (`ls`, destinations,
+  `upload --folder`…, also as a path's first part: `folder:12/a.txt`),
+  as `trash` already took them. A
   folder and a file can have the same ID, and a plain number is taken for
   the folder first: the prefix names only that kind, and fails (not
   found) if there is none, without trying names.
 - `unshare link:<id>`: only a link's ID (to a folder or to files), never
   the folder with that ID; a link that is gone is an error. A plain
   number still removes a link, or else the folder's links.
+
+### Changed
+- A bare `file:12`, `folder:12` or `link:12` is now that ID, no longer a
+  file or folder of that name, which is reached by its path (`/file:12`).
 
 ## [2.4.2] — 2026-12-09
 

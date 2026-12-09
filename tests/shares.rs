@@ -381,10 +381,16 @@ async fn a_file_id_is_no_link() {
     let o2 = O2::start().await;
     links(&o2, 60, 71).await;
     deletions(&o2).await;
-    for target in ["file:71", "folder:71"] {
-        let out = o2.cmd().args(["unshare", target]).output().unwrap();
-        assert!(!out.status.success(), "{target}");
-    }
+    // A file's link goes by the link's ID; no folder 71.
+    let out = o2.cmd().args(["unshare", "file:71"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let out = o2.cmd().args(["unshare", "folder:71"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stderr(&out).contains("no folder"), "{}", stderr(&out));
+    // Folder 1 (the root) is there, but not shared.
+    let out = o2.cmd().args(["unshare", "folder:1"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stderr(&out).contains("not shared"), "{}", stderr(&out));
     assert!(deleted(&o2, "/sapi/link").await.is_empty());
     assert!(deleted(&o2, "/sapi/media/set").await.is_empty());
 }

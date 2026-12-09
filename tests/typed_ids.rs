@@ -18,7 +18,8 @@ async fn account(o2: &O2) {
     o2.folders(&[(ROOT, "/", 0), (SAME, "Fotos", ROOT)]).await;
     o2.media(
         json!([{"id": SAME.to_string(), "name": "a.jpg", "folderid": SAME,
-                 "size": 3, "mediatype": "picture"},
+                 "size": 3, "mediatype": "picture",
+                 "url": format!("{}/dl/6", o2.server.uri())},
                 // Named like a typed ID: reached by its path only.
                 {"id": "6", "name": "file:77", "folderid": ROOT, "size": 3,
                  "url": format!("{}/dl/6", o2.server.uri())}]),
@@ -212,4 +213,50 @@ async fn mv_and_download_take_typed_ids() {
         .await
         .iter()
         .any(|r| r.contains("action=update") || r.contains("action=save")));
+}
+
+#[tokio::test]
+async fn typed_ids_reach_files_by_id_and_paths_by_folder() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    // The file with the folder's ID.
+    let saved = o2.local().join("a.jpg");
+    let out = o2
+        .cmd()
+        .args(["download", &format!("file:{SAME}"), "-o"])
+        .arg(&saved)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(saved.exists());
+    // A path from a folder given by its ID.
+    let out = o2
+        .cmd()
+        .args(["rm", &format!("folder:{SAME}/a.jpg"), "-y", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json_out(&out)["items"][0]["ids"], json!([SAME]));
+    assert_eq!(deletions(&o2).await, (1, 0));
+}
+
+#[tokio::test]
+async fn an_id_too_large_is_not_found_at_once() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    let out = o2
+        .cmd()
+        .args(["rm", "file:99999999999999999999999", "-y"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    // Neither asked for by ID nor waited for.
+    assert!(!o2
+        .server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.url.path() == "/sapi/media"));
+    assert_eq!(deletions(&o2).await, (0, 0));
 }
