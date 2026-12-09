@@ -1075,6 +1075,14 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
         } => report::debug_report(output, stdout, include_names)?,
 
         Commands::Logout => {
+            // `--service movistar logout` with an O2 Cloud session: not
+            // that session's service, so it stays. (A session that can't
+            // be read for another reason is still removed.)
+            if service::chosen().is_some() {
+                if let Err(e @ O2Error::Auth(_)) = config::load_auth() {
+                    return Err(e);
+                }
+            }
             config::clear_auth()?;
             // The run logs name the account's files too.
             if let Some(dir) = log::dir() {
@@ -1242,6 +1250,22 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             let (mut deleted, mut failed) = (0, 0);
             for target in &targets {
                 match ops::delete_target(&client, &auth, target, recursive, yes, &folders).await {
+                    // A folder only partly moved to the trash: a failure,
+                    // with what was done.
+                    Ok(item) if item["action"] == "failed" => {
+                        output::item(&item);
+                        failed += 1;
+                        let message = format!(
+                            "{}: {} file(s) and {} folder(s) went to the trash before it \
+                             failed ({})",
+                            target,
+                            item["trashed"]["files"],
+                            item["trashed"]["folders"],
+                            item["error"]["message"].as_str().unwrap_or("?")
+                        );
+                        crate::warn!("  ⚠ {}", redact::text(&message));
+                        first_error.get_or_insert(O2Error::Partial(message));
+                    }
                     Ok(item) => {
                         output::item(&item);
                         deleted += 1;
@@ -1889,6 +1913,30 @@ fn command_name(command: &Commands) -> String {
                 .any(|a| a == name.split(' ').next().unwrap_or(""))
     });
     let mut out = found.map(|c| c.get_name().to_string()).unwrap_or(name);
+    // With its subcommand, as SCHEMA.md says: `labels rename`, `faces off`.
+    let sub = match command {
+        Commands::Labels {
+            action: Some(action),
+            ..
+        } => Some(match action {
+            LabelAction::Rename { .. } => "rename",
+            LabelAction::Merge { .. } => "merge",
+            LabelAction::Add { .. } => "add",
+            LabelAction::Remove { .. } => "remove",
+            LabelAction::Cover { .. } => "cover",
+        }),
+        Commands::Faces {
+            action: Some(action),
+            ..
+        } => Some(match action {
+            ops::FacesAction::On => "on",
+            ops::FacesAction::Off => "off",
+        }),
+        _ => None,
+    };
+    if let Some(sub) = sub {
+        out = format!("{} {}", out, sub);
+    }
     if let Commands::Trash { action } = command {
         out = format!(
             "trash {}",

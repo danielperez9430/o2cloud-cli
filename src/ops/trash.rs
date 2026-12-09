@@ -842,12 +842,29 @@ pub async fn empty(
         "empty",
         serde_json::json!({ "folders": folders, "files": files, "trash_size": before }),
     );
-    client.empty_trash(auth).await?;
+    // A failed request (a timeout while the server goes on, a gateway's
+    // error) may still have emptied it: what is left says, as after any
+    // empty; only if that can't be seen either is the run its error.
+    let empty_failed = match client.empty_trash(auth).await {
+        Ok(()) => None,
+        Err(e @ (O2Error::SessionExpired | O2Error::NotLoggedIn | O2Error::Auth(_))) => {
+            return Err(e)
+        }
+        Err(e) => {
+            crate::info!("  (the empty request failed: {}; checking what is left)", e);
+            Some(e)
+        }
+    };
 
     // O2 Cloud's empty can leave some of what was there (seen: big parts,
     // after a large empty): those go one by one, as `trash rm` would.
     // Anything moved there meanwhile is left.
     let mut after = client.trash_items(auth).await;
+    if after.is_err() {
+        if let Some(e) = empty_failed {
+            return Err(e);
+        }
+    }
     let first_left = match &after {
         Ok(l) => left_from_before(&listing, l),
         Err(_) => Vec::new(),
@@ -1007,6 +1024,22 @@ async fn purge_left(
     let (folders, files): (Vec<&TrashItem>, Vec<&TrashItem>) = sendable
         .into_iter()
         .partition(|i| i.kind == TrashKind::Folder);
+    // What is still there, listed once (not once a chunk: thousands of
+    // leftovers made as many listings of the whole trash). Each chunk is
+    // still checked not to be in use (restored meanwhile) before it goes.
+    let still: std::collections::HashSet<(bool, u64)> = match client.trash_items(auth).await {
+        Ok(l) if !l.truncated => left_from_before(before, &l).iter().map(key).collect(),
+        Err(O2Error::SessionExpired) => return Err(O2Error::SessionExpired),
+        _ => {
+            for item in files.iter().chain(folders.iter()) {
+                reasons.insert(
+                    key(item),
+                    "the trash couldn't be listed to check it first".to_string(),
+                );
+            }
+            return Ok(reasons);
+        }
+    };
     for group in [&files, &folders] {
         for chunk in group.chunks(TRASH_CHUNK) {
             let fail = |reasons: &mut HashMap<_, _>, why: &str| {
@@ -1014,22 +1047,10 @@ async fn purge_left(
                     reasons.insert(key(item), why.to_string());
                 }
             };
-            let now = match client.trash_items(auth).await {
-                Ok(l) if !l.truncated => l,
-                Err(O2Error::SessionExpired) => return Err(O2Error::SessionExpired),
-                _ => {
-                    fail(
-                        &mut reasons,
-                        "the trash couldn't be listed to check it first",
-                    );
-                    continue;
-                }
-            };
-            let still = left_from_before(before, &now);
             let here: Vec<&TrashItem> = chunk
                 .iter()
                 .copied()
-                .filter(|i| still.iter().any(|s| key(s) == key(i)))
+                .filter(|i| still.contains(&key(i)))
                 .collect();
             let live = match in_use(client, auth, &here).await {
                 Ok(live) => live,

@@ -93,6 +93,7 @@ async fn turns_it_on_as_the_website_does() {
     properties(&o2).await;
     let out = o2.cmd().args(["faces", "on", "--json"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json_out(&out)["command"], "faces on");
     assert_eq!(summary(&out)["changed"], true);
     assert_eq!(summary(&out)["state"], "turning_on");
     let sent = changes(&o2).await;

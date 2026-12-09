@@ -266,7 +266,11 @@ pub async fn upload_files(
         serde_json::json!({
             "files": files.len(), "uploaded": count("uploaded"), "updated": count("updated"),
             "skipped": count("skipped") + count("differs"), "conflict": conflicts,
-            "failed": count("failed"),
+            // A conflict's entry says `failed` too: counted once, there.
+            "failed": entries
+                .iter()
+                .filter(|e| e["action"] == "failed" && e["error"]["code"] != "conflict")
+                .count(),
             "bytes": bytes,
         }),
     );

@@ -306,10 +306,11 @@ pub fn carry_pending(old: &MediaCache, new: &mut MediaCache, media: &[MediaItem]
         })
         .copied()
         .collect();
+    let pending = pending_ids(new);
     new.provisional = old
         .provisional
         .iter()
-        .filter(|p| new.pending.iter().any(|(id, _)| *id == p.id))
+        .filter(|p| pending.contains(&p.id))
         .cloned()
         .collect();
 }
@@ -399,11 +400,19 @@ pub fn pending_count(account: &str) -> usize {
 }
 
 fn unknown_pending(cache: &MediaCache) -> usize {
+    let provisional: std::collections::HashSet<u64> =
+        cache.provisional.iter().map(|p| p.id).collect();
     cache
         .pending
         .iter()
-        .filter(|(id, _)| !cache.provisional.iter().any(|p| p.id == *id))
+        .filter(|(id, _)| !provisional.contains(id))
         .count()
+}
+
+/// The IDs still waited for, to look up (thousands, after a big upload:
+/// a scan of the list for each would be quadratic).
+fn pending_ids(cache: &MediaCache) -> std::collections::HashSet<u64> {
+    cache.pending.iter().map(|(id, _)| *id).collect()
 }
 
 /// The IDs of files uploaded by this CLI that the server doesn't list yet.
@@ -412,9 +421,10 @@ pub fn provisional_ids(account: &str) -> Vec<u64> {
         return Vec::new();
     }
     load(account).map_or_else(Vec::new, |c| {
+        let pending = pending_ids(&c);
         c.provisional
             .iter()
-            .filter(|p| c.pending.iter().any(|(id, _)| *id == p.id))
+            .filter(|p| pending.contains(&p.id))
             .map(|p| p.id)
             .collect()
     })
@@ -427,9 +437,10 @@ pub fn provisional_in(account: &str, folder_id: u64) -> bool {
         return false;
     }
     load(account).is_some_and(|c| {
+        let pending = pending_ids(&c);
         c.provisional
             .iter()
-            .any(|p| p.folderid == Some(folder_id) && c.pending.iter().any(|(id, _)| *id == p.id))
+            .any(|p| p.folderid == Some(folder_id) && pending.contains(&p.id))
     })
 }
 
@@ -531,6 +542,26 @@ fn clear_in(service: crate::service::Service) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_many_pending_uploads_are_looked_up_quickly() {
+        // After a big upload, tens of thousands of files are waited for:
+        // each one looked up in a set, not by a scan of the list.
+        let n = 50_000u64;
+        let mut old = MediaCache::new("a", 0);
+        old.pending = (1..=n).map(|id| (id, 100)).collect();
+        old.provisional = (1..=n).map(item).collect();
+        let started = std::time::Instant::now();
+        let mut new = MediaCache::new("a", 0);
+        carry_pending(&old, &mut new, &[], 150);
+        assert_eq!(new.provisional.len() as u64, n);
+        assert_eq!(unknown_pending(&new), 0);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 
     fn item(id: u64) -> CachedItem {
         CachedItem {

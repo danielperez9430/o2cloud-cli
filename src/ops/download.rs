@@ -98,12 +98,19 @@ pub async fn download_file(
     // progress), with a hidden marker next to it saying which download
     // it is until it's complete: a cut download is resumed by running
     // the same command again, and anything else there is never touched.
+    // The marker names the file it was written for too (its inode, or
+    // where there are none its creation time): another file put there
+    // later, with the marker left behind, is never taken for the partial
+    // one and written over.
     let size = pieces.iter().map(|m| m.size).sum::<Option<u64>>();
     let marker = download_marker(&output_path);
-    let mark = serde_json::json!({ "ids": ids, "size": size }).to_string();
+    let mark = |file: Option<String>| {
+        serde_json::json!({ "ids": ids, "size": size, "file": file }).to_string()
+    };
     let resuming = if output_path.exists() {
+        let here = file_identity(&output_path);
         match std::fs::read_to_string(&marker) {
-            Ok(found) if found == mark => true,
+            Ok(found) if here.is_some() && found == mark(here) => true,
             _ => {
                 return Err(O2Error::Conflict(format!(
                     "Refusing to overwrite existing file: {}",
@@ -114,16 +121,22 @@ pub async fn download_file(
     } else {
         false
     };
-    crate::config::write_private(&marker, mark.as_bytes()).map_err(|e| {
-        O2Error::Io(std::io::Error::new(
-            e.kind(),
-            format!("{}: {}", marker.display(), e),
-        ))
-    })?;
     let mut file = if resuming {
         tokio::fs::File::from_std(download_dir::open_part(&output_path)?)
     } else {
-        crate::api::create_new_file(&output_path).await?
+        let file = crate::api::create_new_file(&output_path).await?;
+        // Written once the file is there: a marker never names nothing.
+        if let Err(e) =
+            crate::config::write_private(&marker, mark(file_identity(&output_path)).as_bytes())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&output_path);
+            return Err(O2Error::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {}", marker.display(), e),
+            )));
+        }
+        file
     };
     let have = file.metadata().await?.len();
     crate::output::start(Some(1), size);
@@ -348,6 +361,27 @@ pub(super) const PART_SHRINK_MAX: u64 = 64;
 /// The part size given in `O2CLOUD_PART_SIZE`, for tests: with it, files
 /// go up in parts of that size, and parts of that size are taken for the
 /// CLI's (see `made_by_cli`).
+/// What tells the file at `path` from another put there later: its
+/// device and inode (Unix), or its creation time elsewhere. None if it
+/// can't be read.
+pub(crate) fn file_identity(path: &std::path::Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{}:{}", meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let created = meta.created().ok()?;
+        let ns = created
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some(format!("created:{}", ns))
+    }
+}
+
 pub fn test_part_size() -> Option<u64> {
     std::env::var("O2CLOUD_PART_SIZE").ok()?.parse().ok()
 }

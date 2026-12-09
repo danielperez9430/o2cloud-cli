@@ -327,6 +327,7 @@ pub(super) async fn delete_folder_checked(
     media: &[crate::api::MediaItem],
     recursive: bool,
     assume_yes: bool,
+    done: &mut Trashed,
 ) -> Result<(), O2Error> {
     if is_root_folder(folder_id, folders) {
         return Err(O2Error::Invalid(
@@ -337,7 +338,7 @@ pub(super) async fn delete_folder_checked(
     if !confirm_recursive_delete(folder_id, &path, folders, media, recursive, assume_yes)? {
         return Err(O2Error::Cancelled);
     }
-    delete_folder(client, auth, folder_id, folders, media, recursive).await
+    delete_folder_counting(client, auth, folder_id, folders, media, recursive, done).await
 }
 
 /// Count all files and subfolders nested (at any depth) under `folder_id`.
@@ -402,6 +403,14 @@ pub(super) fn confirm_recursive_delete(
     Ok(input.trim().eq_ignore_ascii_case("y"))
 }
 
+/// What a delete moved to the trash so far: when it fails halfway, what
+/// was done is said rather than "nothing".
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(super) struct Trashed {
+    pub files: usize,
+    pub folders: usize,
+}
+
 pub(super) async fn delete_folder(
     client: &O2Client,
     auth: &AuthConfig,
@@ -409,6 +418,28 @@ pub(super) async fn delete_folder(
     folders: &[crate::api::FolderEntry],
     media: &[crate::api::MediaItem],
     recursive: bool,
+) -> Result<(), O2Error> {
+    delete_folder_counting(
+        client,
+        auth,
+        folder_id,
+        folders,
+        media,
+        recursive,
+        &mut Trashed::default(),
+    )
+    .await
+}
+
+/// `delete_folder`, adding to `done` what goes to the trash as it goes.
+pub(super) async fn delete_folder_counting(
+    client: &O2Client,
+    auth: &AuthConfig,
+    folder_id: u64,
+    folders: &[crate::api::FolderEntry],
+    media: &[crate::api::MediaItem],
+    recursive: bool,
+    done: &mut Trashed,
 ) -> Result<(), O2Error> {
     let name = folders
         .iter()
@@ -435,7 +466,10 @@ pub(super) async fn delete_folder(
 
     // Recursively delete child folders
     for child in &child_dirs {
-        Box::pin(delete_folder(client, auth, child.id, folders, media, true)).await?;
+        Box::pin(delete_folder_counting(
+            client, auth, child.id, folders, media, true, done,
+        ))
+        .await?;
     }
 
     let files: Vec<u64> = media
@@ -444,9 +478,11 @@ pub(super) async fn delete_folder(
         .map(|m| m.id)
         .collect();
     delete_files_batched(client, auth, &files).await?;
+    done.files += files.len();
 
     // Delete the folder itself
     client.delete_folder(folder_id, auth).await?;
+    done.folders += 1;
     crate::info!("✓ Deleted folder {}/ (id:{})", name, folder_id);
     Ok(())
 }
