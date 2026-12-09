@@ -1769,7 +1769,7 @@ pub(super) fn keep_within_o2_limits(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if let Some(reason) = crate::api::file_name_problem(&name) {
+            if let Some(reason) = crate::api::upload_name_problem(&name) {
                 rejected.push((path.clone(), false, reason));
                 return false;
             }

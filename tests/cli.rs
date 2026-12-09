@@ -1215,4 +1215,39 @@ async fn a_tmp_name_refused_is_said_so() {
     let all = stderr(&out) + &String::from_utf8_lossy(&out.stdout);
     assert!(all.contains("ends in .tmp"), "{all}");
     assert!(!all.contains("damaged"), "{all}");
+    // Known before sending (checked live): nothing was sent.
+    let sent = o2
+        .server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/sapi/upload")
+        .count();
+    assert_eq!(sent, 0);
+    // In a folder: left out, said why; the rest goes up.
+    let dir = o2.local().join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, "draft.TMP", b"x");
+    write(&dir, "a.txt", b"y");
+    Mock::given(method("POST"))
+        .and(path("/sapi/upload"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "700"})))
+        .with_priority(1)
+        .mount(&o2.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .and(query_param("action", "save"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 77})))
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args(["upload-dir", "work", "-f", "Fotos", "--json"])
+        .output()
+        .unwrap();
+    let v = json_out(&out);
+    assert_eq!(v["summary"]["beyond_limits"], 1, "{v}");
+    assert_eq!(v["summary"]["uploaded"], 1, "{v}");
 }
