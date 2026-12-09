@@ -2,7 +2,7 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
-## [Unreleased]
+## [2.3.1] — 2026-12-09
 
 ### Fixed
 - With Movistar Cloud, every message names it: the warnings about names
