@@ -649,7 +649,7 @@ Only if you use both accounts on the same computer, give one a profile (above) s
 service = "movistar"
 ```
 
-and `o2cloud --profile movistar login`. The mobile-app login (`--oauth-client-id`) is O2 Cloud's only. Tried against a real Movistar Cloud account: the login window with its page, uploads, downloads, moves, links, the trash and `faces`. Some rarer warnings still say O2 Cloud. If you use it, tell us in an issue how it goes.
+and `o2cloud --profile movistar login`. The mobile-app login (`--oauth-client-id`) is O2 Cloud's only. Tried against a real Movistar Cloud account: the login window with its page, uploads, downloads, moves, links, the trash and `faces`. If you use it, tell us in an issue how it goes.
 
 </details>
 

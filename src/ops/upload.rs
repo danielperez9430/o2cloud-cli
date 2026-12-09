@@ -732,7 +732,7 @@ pub(super) async fn trash_extra_part_copies(
         // Not listed yet (O2 Cloud's folder listing lags behind uploads):
         // nothing is trashed on a guess.
         crate::warn!(
-            "  ⚠ {}: some of its parts are in the folder twice (ids: {}), but O2 Cloud \
+            "  ⚠ {}: some of its parts are in the folder twice (ids: {}), but {cloud} \
              doesn't list them yet to check: left as they are. Running the command again \
              later moves the extra copies to the trash",
             name,
@@ -740,7 +740,8 @@ pub(super) async fn trash_extra_part_copies(
                 .iter()
                 .map(u64::to_string)
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            cloud = crate::service::name()
         );
         return Vec::new();
     }
@@ -977,11 +978,12 @@ pub(super) async fn trash_extra_file_copies(
     }
     if confirmed.is_empty() {
         crate::warn!(
-            "  ⚠ {}: it's in the folder more than once (ids: {}), but O2 Cloud doesn't list them \
+            "  ⚠ {}: it's in the folder more than once (ids: {}), but {cloud} doesn't list them \
              yet to check: left as they are. Running the command again later moves the extra \
              copies to the trash",
             name,
-            ids(extra)
+            ids(extra),
+            cloud = crate::service::name()
         );
         return Vec::new();
     }
@@ -1040,11 +1042,12 @@ pub(super) fn renamed_by_o2_warnings(
     {
         if let Some(stored) = crate::util::o2_renamed(&name, true) {
             crate::warn!(
-                "  ⚠ {}/: O2 Cloud keeps it as {}/, so each run makes a new copy of the folder; \
+                "  ⚠ {}/: {cloud} keeps it as {}/, so each run makes a new copy of the folder; \
                  rename it to {}",
                 name,
                 stored,
-                crate::util::o2_steady_name(&name, true).unwrap_or_default()
+                crate::util::o2_steady_name(&name, true).unwrap_or_default(),
+                cloud = crate::service::name()
             );
         }
     }
@@ -1062,11 +1065,12 @@ pub(super) fn renamed_by_o2_warnings(
         let shown = local_path_in(local_dir, path);
         if *is_dir {
             crate::warn!(
-                "  ⚠ {}/: O2 Cloud keeps it as {}/, so each run uploads it all again as a new \
+                "  ⚠ {}/: {cloud} keeps it as {}/, so each run uploads it all again as a new \
                  copy; rename it with `o2cloud fix --apply {}`",
                 shown,
                 stored,
-                crate::util::shell_arg(&local_dir.display().to_string())
+                crate::util::shell_arg(&local_dir.display().to_string()),
+                cloud = crate::service::name()
             );
         } else if std::fs::metadata(path).map_or(true, |m| m.len() <= part_size) {
             files.push((shown, stored));
@@ -1075,18 +1079,20 @@ pub(super) fn renamed_by_o2_warnings(
     // Each, as emoji are (#70), then what to do.
     for (shown, stored) in &files {
         crate::warn!(
-            "  ⚠ {}: O2 Cloud keeps it as {}, so it isn't found again",
+            "  ⚠ {}: {cloud} keeps it as {}, so it isn't found again",
             shown,
-            stored
+            stored,
+            cloud = crate::service::name()
         );
     }
     if !files.is_empty() {
         crate::warn!(
-            "  ⚠ {} file(s) have names O2 Cloud changes (the quotes around them, a final dot), \
-             so each run sends them again and O2 Cloud keeps another copy; rename them with \
+            "  ⚠ {} file(s) have names {cloud} changes (the quotes around them, a final dot), \
+             so each run sends them again and {cloud} keeps another copy; rename them with \
              `o2cloud fix --apply {}`",
             files.len(),
-            crate::util::shell_arg(&local_dir.display().to_string())
+            crate::util::shell_arg(&local_dir.display().to_string()),
+            cloud = crate::service::name()
         );
     }
 }
@@ -1104,8 +1110,10 @@ pub(super) fn stored_name_warning(name: &str) -> Option<String> {
     }
     (stored != name).then(|| {
         format!(
-            "  ⚠ {}: O2 Cloud drops emoji and similar characters from names; it is kept as {}",
-            name, stored
+            "  ⚠ {}: {cloud} drops emoji and similar characters from names; it is kept as {}",
+            name,
+            stored,
+            cloud = crate::service::name()
         )
     })
 }
@@ -1588,11 +1596,12 @@ pub(super) async fn await_landed(
     let since = std::sync::Mutex::new(first);
     let patience = landed_patience(want.size);
     crate::info!(
-        "  … O2 Cloud didn't answer for {} ({}), but it may have stored it: \
+        "  … {cloud} didn't answer for {} ({}), but it may have stored it: \
          waiting for it to show up (up to {} min)",
         want.name,
         crate::redact::text(&why.to_string()),
-        patience.as_secs().div_ceil(60)
+        patience.as_secs().div_ceil(60),
+        cloud = crate::service::name()
     );
     crate::events::emit(
         "waiting",
@@ -1633,11 +1642,12 @@ pub(super) async fn await_landed(
         }
         None => {
             crate::warn!(
-                "  ⚠ {} didn't show up in {} min. O2 Cloud may still be storing it: wait a \
+                "  ⚠ {} didn't show up in {} min. {cloud} may still be storing it: wait a \
                  while before running the command again, or it may be sent twice (the extra \
                  copy of a part goes to the trash on a later run)",
                 want.name,
-                patience.as_secs().div_ceil(60)
+                patience.as_secs().div_ceil(60),
+                cloud = crate::service::name()
             );
         }
     }
@@ -1704,10 +1714,11 @@ where
             {
                 if !said {
                     crate::info!(
-                        "  … O2 Cloud is still checking the copy of {} uploaded moments ago; \
+                        "  … {cloud} is still checking the copy of {} uploaded moments ago; \
                          waiting for it (up to {} s)",
                         name,
-                        patience.as_secs()
+                        patience.as_secs(),
+                        cloud = crate::service::name()
                     );
                     said = true;
                 }
@@ -2183,10 +2194,14 @@ pub(super) fn folder_limit_problem(live: usize, trashed: usize, new: usize) -> O
         String::new()
     };
     Some(format!(
-        "this needs {} new folder(s), but the account has {} folder(s){} and O2 Cloud allows \
+        "this needs {} new folder(s), but the account has {} folder(s){} and {cloud} allows \
          {} in all (FOL-1035): it would stop when it reached them. Upload fewer folders at a \
          time, or make room",
-        new, live, trash, max
+        new,
+        live,
+        trash,
+        max,
+        cloud = crate::service::name()
     ))
 }
 
@@ -2270,19 +2285,21 @@ pub(super) fn fix_names(entries: &[(PathBuf, bool)], given: &[PathBuf], apply: b
         let stored = crate::util::o2_renamed(&name, *is_dir).unwrap_or_default();
         if !is_dir && std::fs::metadata(path).is_ok_and(|m| m.len() > DEFAULT_PART_SIZE) {
             crate::detail!(
-                "  = {}: left as it is; it goes up in parts, whose names O2 Cloud keeps",
-                path.display()
+                "  = {}: left as it is; it goes up in parts, whose names {cloud} keeps",
+                path.display(),
+                cloud = crate::service::name()
             );
             continue;
         }
         out.found += 1;
         if given.contains(path) {
             crate::warn!(
-                "  ⚠ {}: O2 Cloud keeps it as {}, so it can't find it again; rename it yourself \
+                "  ⚠ {}: {cloud} keeps it as {}, so it can't find it again; rename it yourself \
                  to {} (what you give fix isn't renamed)",
                 path.display(),
                 stored,
-                steady
+                steady,
+                cloud = crate::service::name()
             );
             let mut entry = serde_json::json!({
                 "path": path.display().to_string(), "problem": "name", "stored_as": stored,
@@ -2374,10 +2391,11 @@ pub(super) fn fix_names(entries: &[(PathBuf, bool)], given: &[PathBuf], apply: b
                 entry["error"] = "nothing would be left of its name".into();
             }
             crate::warn!(
-                "  ⚠ {}{}: O2 Cloud takes the quotes around a name off, and nothing is left of \
+                "  ⚠ {}{}: {cloud} takes the quotes around a name off, and nothing is left of \
                  this one, so it can't upload it; rename it yourself",
                 path.display(),
-                slash
+                slash,
+                cloud = crate::service::name()
             );
             entry["fixed"] = false.into();
         } else if let Some(why) = refused {
@@ -2386,7 +2404,7 @@ pub(super) fn fix_names(entries: &[(PathBuf, bool)], given: &[PathBuf], apply: b
                 entry["error"] = why.clone().into();
             }
             crate::warn!(
-                "  ⚠ {}{}: O2 Cloud keeps it as {}{}, so it can't find it again; it can't be \
+                "  ⚠ {}{}: {cloud} keeps it as {}{}, so it can't find it again; it can't be \
                  renamed to {}{}: {}; rename it yourself",
                 path.display(),
                 slash,
@@ -2394,12 +2412,13 @@ pub(super) fn fix_names(entries: &[(PathBuf, bool)], given: &[PathBuf], apply: b
                 slash,
                 new_name,
                 slash,
-                why
+                why,
+                cloud = crate::service::name()
             );
             entry["fixed"] = false.into();
         } else if !apply {
             crate::info!(
-                "  • {}{}: O2 Cloud keeps it as {}{}, so it can't find it again and sends it \
+                "  • {}{}: {cloud} keeps it as {}{}, so it can't find it again and sends it \
                  each time{}; --apply renames it to {}{}",
                 path.display(),
                 slash,
@@ -2407,7 +2426,8 @@ pub(super) fn fix_names(entries: &[(PathBuf, bool)], given: &[PathBuf], apply: b
                 slash,
                 also,
                 new_name,
-                slash
+                slash,
+                cloud = crate::service::name()
             );
             entry["fixed"] = false.into();
         } else {
@@ -2538,9 +2558,10 @@ pub fn fix_jpeg(paths: &[PathBuf], apply: bool, json: bool) -> Result<(), O2Erro
                             );
                             if !m.is.shown_by_o2() {
                                 crate::info!(
-                                    "    (O2 Cloud keeps .{} files as plain files, without a \
+                                    "    ({cloud} keeps .{} files as plain files, without a \
                                      preview or player)",
-                                    m.is.extension()
+                                    m.is.extension(),
+                                    cloud = crate::service::name()
                                 );
                             }
                             entry["fixed"] = true.into();
@@ -2626,23 +2647,26 @@ pub fn fix_jpeg(paths: &[PathBuf], apply: bool, json: bool) -> Result<(), O2Erro
     crate::info!("Checked {} file(s).", files.len());
     if names.found > 0 && apply {
         crate::info!(
-            "✓ Renamed {} of {} whose names O2 Cloud changes (the quotes around them, a final \
+            "✓ Renamed {} of {} whose names {cloud} changes (the quotes around them, a final \
              dot).",
             names.renamed,
-            names.found
+            names.found,
+            cloud = crate::service::name()
         );
     } else if names.found > 0 {
         crate::info!(
-            "→ {} whose names O2 Cloud changes (the quotes around them, a final dot): it can't \
+            "→ {} whose names {cloud} changes (the quotes around them, a final dot): it can't \
              find them again, so upload-dir sends them each time and keeps a `name (1)` copy; \
              run again with --apply to rename them (their contents and dates don't change).",
-            names.found
+            names.found,
+            cloud = crate::service::name()
         );
     }
     if wrong_extension == 0 && mislabelled == 0 && damaged == 0 && names.found == 0 {
         crate::info!(
             "✓ All of them are what their extension says, and none has a colour profile \
-             O2 Cloud can't read."
+             {cloud} can't read.",
+            cloud = crate::service::name()
         );
     }
     if wrong_extension > 0 && apply {
@@ -2654,9 +2678,10 @@ pub fn fix_jpeg(paths: &[PathBuf], apply: bool, json: bool) -> Result<(), O2Erro
     } else if wrong_extension > 0 {
         crate::info!(
             "→ {} whose extension doesn't match what they are (the computer may open them \
-             with the wrong program or not at all, and O2 Cloud may reject them); run again \
+             with the wrong program or not at all, and {cloud} may reject them); run again \
              with --apply to rename them (the files themselves don't change).",
-            wrong_extension
+            wrong_extension,
+            cloud = crate::service::name()
         );
     }
     if mislabelled > 0 && apply {
@@ -2829,9 +2854,10 @@ pub async fn upload_file(
         .to_string();
     if is_empty_image(&name, size) {
         return Err(O2Error::Invalid(format!(
-            "{} is empty, and O2 Cloud rejects empty .{} images",
+            "{} is empty, and {cloud} rejects empty .{} images",
             name,
-            REJECTED_IF_EMPTY.join(", .")
+            REJECTED_IF_EMPTY.join(", ."),
+            cloud = crate::service::name()
         )));
     }
     // A name O2 Cloud changes: never found again by it (in parts, the
@@ -2839,11 +2865,12 @@ pub async fn upload_file(
     if size <= opts.part_size {
         if let Some(stored) = crate::util::o2_renamed(&name, false) {
             crate::warn!(
-                "  ⚠ {}: O2 Cloud keeps it as {}, so it won't find it again under its name and \
+                "  ⚠ {}: {cloud} keeps it as {}, so it won't find it again under its name and \
                  each upload makes a new copy; rename it to {} first",
                 name,
                 stored,
-                crate::util::o2_steady_name(&name, false).unwrap_or_default()
+                crate::util::o2_steady_name(&name, false).unwrap_or_default(),
+                cloud = crate::service::name()
             );
         }
     }

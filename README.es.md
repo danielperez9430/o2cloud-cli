@@ -649,7 +649,7 @@ Solo si usas las dos cuentas en el mismo ordenador, dale a una un perfil para qu
 service = "movistar"
 ```
 
-y `o2cloud --profile movistar login`. El inicio de sesión de la app móvil (`--oauth-client-id`) es solo de O2 Cloud. Probado con una cuenta real de Movistar Cloud: la ventana de inicio de sesión con su página, subidas, descargas, mover, enlaces, la papelera y `faces`. Algunos avisos poco habituales todavía dicen O2 Cloud. Si lo usas, cuéntanos en una issue cómo va.
+y `o2cloud --profile movistar login`. El inicio de sesión de la app móvil (`--oauth-client-id`) es solo de O2 Cloud. Probado con una cuenta real de Movistar Cloud: la ventana de inicio de sesión con su página, subidas, descargas, mover, enlaces, la papelera y `faces`. Si lo usas, cuéntanos en una issue cómo va.
 
 </details>
 

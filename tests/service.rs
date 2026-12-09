@@ -222,3 +222,16 @@ async fn status_and_capabilities_say_the_service() {
         .unwrap_or_default();
     assert!(features.contains(&json!("services")), "{v}");
 }
+
+#[tokio::test]
+async fn its_warnings_name_movistar_cloud() {
+    let o2 = O2::start_with(Some(session(Some("movistar")))).await;
+    account(&o2).await;
+    // A folder name of nothing but emoji: refused before anything is sent,
+    // and the message says which service drops them.
+    let out = o2.cmd().args(["mkdir", "/😀😀"]).output().unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("Movistar Cloud drops emoji"), "{err}");
+    assert!(!err.contains("O2 Cloud"), "{err}");
+}

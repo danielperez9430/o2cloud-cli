@@ -113,6 +113,11 @@ pub fn current() -> Service {
     from_u8(CURRENT.load(Ordering::Relaxed))
 }
 
+/// Its name, for messages: "O2 Cloud" or "Movistar Cloud".
+pub fn name() -> &'static str {
+    current().name()
+}
+
 /// The service chosen for this run, before any session is read.
 pub fn choose(service: Service) {
     CURRENT.store(to_u8(service), Ordering::Relaxed);

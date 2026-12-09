@@ -123,14 +123,16 @@ pub fn describe(problem: &ProfileProblem) -> String {
     match problem {
         ProfileProblem::Mislabelled { chunks } => format!(
             "its colour profile is split into {} chunks all labelled \"1 of 1\", which \
-             O2 Cloud can't read; `o2cloud fix-jpeg <file> --apply` relabels them \
+             {cloud} can't read; `o2cloud fix-jpeg <file> --apply` relabels them \
              without touching the image",
-            chunks
+            chunks,
+            cloud = crate::service::name()
         ),
         ProfileProblem::Broken { chunks } => format!(
-            "its colour profile ({} chunks) is damaged, which O2 Cloud can't read; \
+            "its colour profile ({} chunks) is damaged, which {cloud} can't read; \
              saving the photo again from an image editor should fix it",
-            chunks
+            chunks,
+            cloud = crate::service::name()
         ),
     }
 }

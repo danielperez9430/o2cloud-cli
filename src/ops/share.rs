@@ -219,13 +219,14 @@ pub async fn unshare(client: &O2Client, auth: &AuthConfig, target: &str) -> Resu
         if to_files && (to_folder || shared_folder) {
             return Err(O2Error::Invalid(format!(
                 "{} is the ID of a link to files and of {}; \
-                 remove it from the O2 Cloud website",
+                 remove it from the {cloud} website",
                 id,
                 if to_folder {
                     "a link to a folder"
                 } else {
                     "a shared folder"
-                }
+                },
+                cloud = crate::service::name()
             )));
         }
         if to_folder || to_files {

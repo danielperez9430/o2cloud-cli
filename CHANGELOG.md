@@ -2,6 +2,14 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- With Movistar Cloud, every message names it: the warnings about names
+  it changes, its limits, uploads it is still checking, the trash and the
+  rest said "O2 Cloud". Only the mobile-app login, O2 Cloud's alone,
+  still does.
+
 ## [2.3.0] — 2026-12-09
 
 ### Added
