@@ -11,6 +11,11 @@ use winit::{
     window::Window,
 };
 use wry::WebViewBuilder;
+#[cfg(target_os = "macos")]
+use wry::{
+    dpi::{LogicalPosition, LogicalSize},
+    Rect,
+};
 
 use super::classify_redirect;
 use crate::error::O2Error;
@@ -64,7 +69,7 @@ impl ApplicationHandler<AppEvent> for WebViewState {
             Err(e) => return self.fail(event_loop, format!("failed to create window: {e}")),
         };
 
-        let webview = WebViewBuilder::new()
+        let builder = WebViewBuilder::new()
             .with_url(&self.auth_url)
             .with_navigation_handler(move |url| match classify_redirect(&url) {
                 Some(result) => {
@@ -75,8 +80,28 @@ impl ApplicationHandler<AppEvent> for WebViewState {
                 }
                 // allow all other navigations
                 None => true,
-            })
-            .build(&window);
+            });
+        // macOS: `build` replaces the window's content view with wry's own
+        // parent view. The next time the window resigns key (Cmd+Tab away),
+        // winit's delegate casts that view back to its `WinitView` and
+        // panics with "tried to access uninitialized instance variable",
+        // inside AppKit: a panic that cannot unwind, so it aborts. Building
+        // it as a child leaves winit's content view in place (wry #1318,
+        // #1477). Give it the window's size at build time (wry's default
+        // child bounds are 200x200) and resize it by hand after, in
+        // `window_event`.
+        #[cfg(target_os = "macos")]
+        let webview = {
+            let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+            builder
+                .with_bounds(Rect {
+                    position: LogicalPosition::new(0.0, 0.0).into(),
+                    size: LogicalSize::new(size.width, size.height).into(),
+                })
+                .build_as_child(&window)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let webview = builder.build(&window);
         let webview = match webview {
             Ok(w) => w,
             Err(e) => return self.fail(event_loop, format!("failed to build webview: {e}")),
@@ -103,6 +128,20 @@ impl ApplicationHandler<AppEvent> for WebViewState {
         _window_id: winit::window::WindowId,
         event: WindowEvent,
     ) {
+        // A child WebView on macOS does not follow the window's size by
+        // itself (wry only resizes it on Windows); keep it filling the
+        // window.
+        #[cfg(target_os = "macos")]
+        if let WindowEvent::Resized(size) = event {
+            if let (Some(webview), Some(window)) = (&self.webview, &self.window) {
+                let size = size.to_logical::<f64>(window.scale_factor());
+                let _ = webview.set_bounds(Rect {
+                    position: LogicalPosition::new(0.0, 0.0).into(),
+                    size: LogicalSize::new(size.width, size.height).into(),
+                });
+            }
+            return;
+        }
         if let WindowEvent::CloseRequested = event {
             // User closed the window before completing authentication
             if let Some(tx) = self.tx.take() {
