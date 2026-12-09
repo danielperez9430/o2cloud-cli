@@ -623,7 +623,7 @@ enum Commands {
     },
 
     /// List the albums and what O2 Cloud groups by itself (moments, places,
-    /// and people once face recognition is turned on in its website); with
+    /// and people once face recognition is on: see `faces`); with
     /// a label's ID or name, its photos and videos
     #[command(args_conflicts_with_subcommands = true)]
     Labels {
@@ -670,6 +670,18 @@ enum Commands {
 
     /// Show storage used, free and in the trash
     Quota {},
+
+    /// Face recognition, which groups the photos by person (people in
+    /// `labels --kind people`): whether it is on, and `on` or `off` to
+    /// change it, as in the website's settings. Turning it off deletes the
+    /// people it found and their names
+    Faces {
+        #[arg(value_enum)]
+        action: Option<ops::FacesAction>,
+        /// Turn it off without asking (required without a terminal)
+        #[arg(short, long)]
+        yes: bool,
+    },
 
     /// Download a folder and everything in it (or with `/`, the whole
     /// account) into a local folder; files uploaded in parts are joined
@@ -1545,6 +1557,11 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             ops::show_quota(&client, &auth, json).await?;
         }
 
+        Commands::Faces { action, yes } => {
+            let (client, auth) = require_client_and_auth().await?;
+            ops::faces(&client, &auth, action, yes, json).await?;
+        }
+
         Commands::Download { target, output } => {
             let (client, auth) = require_client_and_auth().await?;
             let output_path = output.map(PathBuf::from);
@@ -1622,6 +1639,7 @@ async fn main() {
             | Commands::Completions { .. }
             | Commands::Status { .. }
             | Commands::Quota { .. }
+            | Commands::Faces { action: None, .. }
             | Commands::Trash {
                 action: None | Some(TrashAction::List),
                 ..

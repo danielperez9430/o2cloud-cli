@@ -15,6 +15,10 @@ All notable changes to o2cloud-cli will be documented in this file.
   it; one is never sent to the other service. Each service has its own
   cache. `status` and `login --json` say `service`, and `capabilities`
   lists `services`.
+- `faces` says whether face recognition (people) is on; `faces on` and
+  `faces off` turn it on or off, as the website's settings do. Turning it
+  off deletes the people it found and their names, as the website warns:
+  it asks first (`-y` without a terminal).
 
 ## [2.2.1] — 2026-12-07
 

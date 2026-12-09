@@ -87,6 +87,7 @@ For commands that act on files, how many there were (`files`), a count for each 
 |---|---|---|
 | `status` | one `account`: `logged_in`, `phone`, `since`, `session`, `renews_silently`, `login`, `stored` (`keychain` or `file`), `profile` (null for the default one), `service` (`o2` or `movistar`, 2.3) (`{"kind":"account","logged_in":false}` when not) | `storage` |
 | `login`, `logout` | one `account`, `action` `logged_in`/`logged_out`; `login`'s as `status`'s | |
+| `faces`, `faces on`, `faces off` | none | `feature` (`facerecognition`), `state` (`on`, `off`, `turning_on`, `not_offered`, or the service's own word), `status` (as the service gives it), and with `on`/`off`, `changed` |
 | `quota` | none | `quota`, `used`, `free`, `trash`, `nolimit`, `limits` |
 | `ls` | its folders, then its files: `kind`, `ids`, `name`, `path`, `folderid`, `size`, `date`, `added`; a folder has `files` (how many under it) | `path`, `folders`, `files`, `bytes`, `total` (matching, before `--limit`) |
 | `ls -a` | every file under the folder, as `ls` | `files` (shown), `bytes` and `total` (all that match, before `--limit`) |

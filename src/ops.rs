@@ -2,7 +2,7 @@
 //! group of commands: `list` (ls, find), `upload`, `upload_dir`,
 //! `upload_zip` (with `zipup`), `download`, `download_dir`, `delete`,
 //! `share`, `moves` (mv, rename), `manage` (cp, mkdir, quota), `media`,
-//! `labels`, `trash`, and `mirror` (what `upload-dir --delete` deletes).
+//! `labels`, `faces`, `trash`, and `mirror` (what `upload-dir --delete` deletes).
 //! Helpers they share are visible to all of them (`pub(super)`); the
 //! tests below see everything.
 
@@ -25,6 +25,8 @@ pub use labels::{
 };
 mod media;
 pub use media::{list_media_kind, show_thumbnails, MediaKind};
+mod faces;
+pub use faces::{faces, FacesAction};
 mod local_mirror;
 mod mirror;
 pub use mirror::DEFAULT_DELETE_MAX;
