@@ -640,14 +640,16 @@ o2cloud --service movistar login     # Movistar's login page, in the login windo
 o2cloud ls                           # then, the session's service
 ```
 
-Without `--service`, a run uses the service its session was made for (O2 Cloud before any login). A session is never sent to the other service: a run for one with the other's session says to log in. To use both, give each its profile:
+Without `--service`, a run uses the service its session was made for (O2 Cloud before any login), so after logging in nothing else is needed. A session is never sent to the other service: a run for one with the other's session says to log in. Each service keeps its own cache. `o2cloud faces` works there too.
+
+Only if you use both accounts on the same computer, give one a profile (above) so that each keeps its session and you don't log in again each time you switch:
 
 ```toml
 [profiles.movistar]
 service = "movistar"
 ```
 
-and `o2cloud --profile movistar login`. Each service keeps its own cache. The mobile-app login (`--oauth-client-id`) is O2 Cloud's only. Tried against a real Movistar Cloud account (login with session cookies, uploads, downloads, moves, links, the trash); the login window isn't tried yet, and some rarer warnings still say O2 Cloud. If you use it, tell us in an issue how it goes.
+and `o2cloud --profile movistar login`. The mobile-app login (`--oauth-client-id`) is O2 Cloud's only. Tried against a real Movistar Cloud account: the login window with its page, uploads, downloads, moves, links, the trash and `faces`. Some rarer warnings still say O2 Cloud. If you use it, tell us in an issue how it goes.
 
 </details>
 

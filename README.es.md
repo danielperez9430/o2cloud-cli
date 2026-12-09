@@ -640,14 +640,16 @@ o2cloud --service movistar login     # la página de inicio de sesión de Movist
 o2cloud ls                           # después, el servicio de la sesión
 ```
 
-Sin `--service`, se usa el servicio para el que se hizo la sesión (O2 Cloud antes de iniciar sesión). Una sesión nunca se envía al otro servicio: si no coinciden, se te pide que inicies sesión. Para usar los dos, dale a cada uno su perfil:
+Sin `--service`, se usa el servicio para el que se hizo la sesión (O2 Cloud antes de iniciar sesión), así que tras iniciar sesión no hace falta nada más. Una sesión nunca se envía al otro servicio: si no coinciden, se te pide que inicies sesión. Cada servicio tiene su propia caché. `o2cloud faces` también funciona ahí.
+
+Solo si usas las dos cuentas en el mismo ordenador, dale a una un perfil para que cada una guarde su sesión y no tengas que iniciar sesión cada vez que cambies:
 
 ```toml
 [profiles.movistar]
 service = "movistar"
 ```
 
-y `o2cloud --profile movistar login`. Cada servicio tiene su propia caché. El inicio de sesión de la app móvil (`--oauth-client-id`) es solo de O2 Cloud. Probado con una cuenta real de Movistar Cloud (inicio de sesión con las cookies de la sesión, subidas, descargas, mover, enlaces, la papelera); la ventana de inicio de sesión aún no, y algunos avisos poco habituales todavía dicen O2 Cloud. Si lo usas, cuéntanos en una issue cómo va.
+y `o2cloud --profile movistar login`. El inicio de sesión de la app móvil (`--oauth-client-id`) es solo de O2 Cloud. Probado con una cuenta real de Movistar Cloud: la ventana de inicio de sesión con su página, subidas, descargas, mover, enlaces, la papelera y `faces`. Algunos avisos poco habituales todavía dicen O2 Cloud. Si lo usas, cuéntanos en una issue cómo va.
 
 </details>
 
