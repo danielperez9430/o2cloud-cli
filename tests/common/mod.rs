@@ -136,9 +136,13 @@ impl O2 {
         if cfg!(target_os = "macos") {
             cmd.args(["-q", "/dev/null", "sh", "-c", &inner]);
         } else {
-            cmd.args(["-qec", &format!("sh -c \"{}\"", inner), "/dev/null"]);
+            // Linux's `script` runs its command through a shell: the inner
+            // one goes in a variable, so that nothing in it (`$?`) is
+            // expanded before it runs.
+            cmd.args(["-qec", "sh -c \"$O2T_INNER\"", "/dev/null"]);
         }
         cmd.env_clear();
+        cmd.env("O2T_INNER", &inner);
         for var in ["PATH", "TERM"] {
             if let Some(v) = std::env::var_os(var) {
                 cmd.env(var, v);
