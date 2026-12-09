@@ -278,7 +278,12 @@ LINK ID     USES  URL                                            SHARED
 
 $ o2cloud unshare /Fotos/2024
 ✓ /Fotos/2024/ is no longer shared
+
+$ o2cloud unshare link:5282331
+✓ Removed public link 5282331
 ```
+
+`unshare` acepta el ID de un enlace de `o2cloud shares` o una carpeta compartida (su ruta o su ID). Un número que no es de ningún enlace se toma como ID de carpeta; `link:<id>` solo es el ID de un enlace, y falla si ese enlace ya no existe.
 
 La URL sale sola en la salida estándar, para que los scripts puedan capturarla: `url=$(o2cloud share /notas.pdf)`.
 
@@ -300,6 +305,7 @@ o2cloud cp /Documentos/notas.pdf /Copias --name vieja.pdf    # con otro nombre
 o2cloud rm /Documentos/notas-2024.pdf   # un archivo
 o2cloud rm /Fotos/viejas -r             # una carpeta y su contenido (pregunta antes)
 o2cloud rm /Fotos/viejas -r -y          # lo mismo, sin preguntar (para scripts)
+o2cloud rm file:1234567890              # por ID: solo un archivo con ese ID
 
 o2cloud trash                           # lo que hay en la papelera, con sus IDs
 o2cloud trash restore 38104027 1625561712   # devolverlos a donde estaban
@@ -511,6 +517,8 @@ Cuando la sesión ha caducado, la ventana de acceso solo se abre sola en una ter
 <summary><b>📋 Qué lista cada comando</b></summary>
 
 Usa los IDs en los scripts: una subida nueva tarda hasta un minuto en aparecer en `ls`, `find` y las rutas, pero `rm`, `mv`, `rename`, `cp`, `share` y `download` aceptan su ID al momento (esperando unos segundos al servidor si hace falta).
+
+Una carpeta y un archivo pueden tener el mismo ID, y un número solo se toma primero como carpeta. En los scripts, di cuál: `file:<id>` o `folder:<id>` solo nombra eso, donde se acepte ese tipo (un archivo o carpeta en `rm`, `mv`, `rename` y `share`; un archivo en `cp` y `download`; una carpeta en `unshare` y donde se pida una carpeta, como `ls` o un destino, y como primera parte de una ruta: `folder:12/a.txt`), como en `trash`, y falla si no existe, sin probar con nombres. Un enlace es `link:<id>` (`unshare`). Un archivo o carpeta llamado como `file:12` se sigue alcanzando por su ruta (`/file:12`); antes de la 2.5.0, `file:12` a secas era ese nombre.
 
 - `ls`: las subcarpetas de la carpeta (`kind: "folder"`, con `files` y `size`, lo que contienen; `null` con `--folder-only`), y después sus archivos: `ids`, `name`, `path`, `folderid`, `size`, `date`, `added`. `date` es cuándo se hizo o creó el archivo (si no, cuándo se subió), `added` cuándo se añadió a la cuenta, como la "fecha añadida" de la web (renombrarlo o moverlo no la cambia; una copia se añade al hacerla). El resumen lleva `path`, `folders`, `files`, `bytes` y `total` (`bytes` y `total` de todos los que coinciden, antes de `--limit`). `ls -a`: todos los archivos bajo la carpeta. `--tree` es solo para personas.
 - `find`: las carpetas, por ruta, y después los archivos, como en `ls` (las carpetas solo si no se da un filtro de archivos: un tamaño, una fecha, un tipo de archivo). El resumen lleva `query`, `folders`, `files`, `bytes` y `total` (los archivos que coinciden, antes de `--limit`). `--type` va por la extensión del archivo (las fotos incluyen HEIC, TIFF y los RAW de cámara; lo que no es foto, vídeo ni música es un documento); `--type folder` no va con un tamaño ni una fecha; `--after` cuenta desde el principio de una fecha (`2024`, `2024-06`, `2024-06-15`, UTC) y `--before` hasta su final.

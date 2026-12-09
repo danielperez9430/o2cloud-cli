@@ -278,7 +278,12 @@ LINK ID     USES  URL                                            SHARED
 
 $ o2cloud unshare /Photos/2024
 ✓ /Photos/2024/ is no longer shared
+
+$ o2cloud unshare link:5282331
+✓ Removed public link 5282331
 ```
+
+`unshare` takes a link ID from `o2cloud shares`, or a shared folder (its path or ID). A plain number that is no link is taken for a folder's ID; `link:<id>` is only a link's ID, and fails if that link is gone.
 
 The URL is printed alone on standard output, so scripts can capture it: `url=$(o2cloud share /notes.pdf)`.
 
@@ -300,6 +305,7 @@ o2cloud cp /Documents/notes.pdf /Backup --name old.pdf   # with another name
 o2cloud rm /Documents/notes-2024.pdf    # a file
 o2cloud rm /Photos/old -r               # a folder and its contents (asks first)
 o2cloud rm /Photos/old -r -y            # same, without asking (for scripts)
+o2cloud rm file:1234567890              # by ID: only a file with that ID
 
 o2cloud trash                           # what is in the trash, with IDs
 o2cloud trash restore 38104027 1625561712   # bring them back where they were
@@ -511,6 +517,8 @@ When the session has expired, the login window only opens by itself at a termina
 <summary><b>📋 What each command lists</b></summary>
 
 Use the IDs in scripts: a new upload takes up to a minute to show up in `ls`, `find` and paths, but `rm`, `mv`, `rename`, `cp`, `share` and `download` accept its ID right away (waiting a few seconds for the server if needed).
+
+A folder and a file can have the same ID, and a plain number is taken for the folder first. In scripts, say which: `file:<id>` or `folder:<id>` names only that, wherever that kind is taken (a file or folder in `rm`, `mv`, `rename` and `share`; a file in `cp` and `download`; a folder in `unshare` and wherever a folder is taken, as `ls` or a destination, and as the first part of a path: `folder:12/a.txt`), as in `trash`, and fails if there is none, without trying names. A link is `link:<id>` (`unshare`). A file or folder named like `file:12` is still reached by its path (`/file:12`); before 2.5.0, `file:12` alone was that name.
 
 - `ls`: the folder's subfolders (`kind: "folder"`, with `files` and `size`, what they hold; `null` with `--folder-only`), then its files: `ids`, `name`, `path`, `folderid`, `size`, `date`, `added`. `date` is when the file was taken or created (else when it was uploaded), `added` when it was added to the account, as the web's "added date" (a rename or move doesn't change it; a copy is added when it's made). The summary has `path`, `folders`, `files`, `bytes` and `total` (`bytes` and `total` of all that match, before `--limit`). `ls -a`: every file under the folder. `--tree` is for people only.
 - `find`: the folders, by path, then the files, as in `ls` (folders only when no file filter is given: a size, a date, a file type). The summary has `query`, `folders`, `files`, `bytes` and `total` (the files that match, before `--limit`). `--type` goes by the file's extension (photos include HEIC, TIFF and camera raw files; anything not a photo, video or music is a document); `--type folder` doesn't go with a size or a date; `--after` takes from the start of a date (`2024`, `2024-06`, `2024-06-15`, UTC) and `--before` up to its end.

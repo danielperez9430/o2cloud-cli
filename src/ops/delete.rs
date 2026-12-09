@@ -246,6 +246,31 @@ pub(super) async fn media_for_target(
 ) -> Result<Lookup, O2Error> {
     let folder_name: HashMap<u64, String> =
         folders.iter().map(|f| (f.id, f.name.clone())).collect();
+    let shallow = |media| Lookup {
+        media,
+        complete: false,
+    };
+    match typed_id(target) {
+        // That file, asked for by ID; not found, the listing (which waits
+        // for a new upload).
+        // Too large to be an ID: nothing to ask for or wait for.
+        Some((IdKind::File, u64::MAX)) => return Ok(shallow(Vec::new())),
+        Some((IdKind::File, id)) => {
+            if let Some(item) = client.get_media_by_id(id, auth).await.ok().flatten() {
+                return Ok(shallow(vec![item]));
+            }
+            return Ok(Lookup {
+                media: listed_media(client, auth, target, folders).await?,
+                complete: true,
+            });
+        }
+        // A folder's files are listed only if the command uses them.
+        Some((IdKind::Folder, id))
+            if needs == Needs::ItemAndFolderContents && folder_name.contains_key(&id) => {}
+        // Not a file (or no such folder): no files needed to say so.
+        Some(_) => return Ok(shallow(Vec::new())),
+        None => {}
+    }
     // In `resolve_item`'s order: folder ID, file ID, folder path or name.
     let numeric = target.parse::<u64>().ok();
     let folder_id = numeric.filter(|id| folder_name.contains_key(id));
@@ -354,10 +379,16 @@ pub(super) async fn listed_media(
     folders: &[crate::api::FolderEntry],
 ) -> Result<Vec<crate::api::MediaItem>, O2Error> {
     let mut media = client.get_all_media(auth).await?;
-    let Ok(id) = target.parse::<u64>() else {
-        return Ok(media);
+    // `file:<id>` is only a file: no folder or name stands for it.
+    let (id, typed) = match typed_id(target) {
+        Some((IdKind::File, id)) => (id, true),
+        Some(_) => return Ok(media),
+        None => match target.parse::<u64>() {
+            Ok(id) => (id, false),
+            Err(_) => return Ok(media),
+        },
     };
-    let known = folders.iter().any(|f| f.id == id) || media.iter().any(|m| m.id == id);
+    let known = (!typed && folders.iter().any(|f| f.id == id)) || media.iter().any(|m| m.id == id);
     let newest = media.iter().map(|m| m.id).max().unwrap_or(0);
     if known || id <= newest {
         return Ok(media);
@@ -366,11 +397,12 @@ pub(super) async fn listed_media(
     // `resolve_item`, without waiting.
     let folder_name: HashMap<u64, String> =
         folders.iter().map(|f| (f.id, f.name.clone())).collect();
-    let is_name = resolve_target(Some(target.to_string()), folders, &folder_name).is_ok()
-        || !matches!(
-            find_file(target, folders, &folder_name, &media),
-            Err(O2Error::NotFound(_))
-        );
+    let is_name = !typed
+        && (resolve_target(Some(target.to_string()), folders, &folder_name).is_ok()
+            || !matches!(
+                find_file(target, folders, &folder_name, &media),
+                Err(O2Error::NotFound(_))
+            ));
     if is_name {
         return Ok(media);
     }
@@ -415,7 +447,8 @@ pub(super) async fn listed_media(
     }
 }
 
-/// Resolve `target` to a folder or a file. Tried in order: a numeric
+/// Resolve `target` to a folder or a file: `folder:<id>` or `file:<id>`
+/// is that one only (see `typed_id`). Otherwise tried in order: a numeric
 /// folder ID, a numeric file ID, a folder path/name, then a file path or
 /// unique file name (see `find_file`).
 pub(super) fn resolve_item<'a>(
@@ -424,6 +457,31 @@ pub(super) fn resolve_item<'a>(
     folder_name: &HashMap<u64, String>,
     media: &'a [crate::api::MediaItem],
 ) -> Result<Item<'a>, O2Error> {
+    // `folder:<id>` / `file:<id>`: only that one, or nothing.
+    match typed_id(target) {
+        Some((IdKind::Folder, id)) => {
+            return if folder_name.contains_key(&id) {
+                Ok(Item::Folder(id))
+            } else {
+                Err(super::no_such(IdKind::Folder, id))
+            }
+        }
+        Some((IdKind::File, id)) => {
+            return media
+                .iter()
+                .find(|m| m.id == id)
+                .map(Item::File)
+                .ok_or_else(|| super::no_such(IdKind::File, id))
+        }
+        Some((IdKind::Link, _)) => {
+            return Err(O2Error::Invalid(format!(
+                "'{}': a link ID is for `o2cloud unshare`; give a file or a folder \
+                 (an ID, file:<id>, folder:<id> or a path)",
+                target
+            )))
+        }
+        None => {}
+    }
     // Numeric ID: a folder or a file. If it matches neither, fall through
     // and treat it as a name (e.g. a folder called `2024`).
     if let Ok(id) = target.parse::<u64>() {

@@ -54,8 +54,80 @@ pub use moves::*;
 mod manage;
 pub use manage::*;
 
+/// What a typed ID names (`folder:<id>`, `file:<id>`, `link:<id>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdKind {
+    Folder,
+    File,
+    Link,
+}
+
+impl IdKind {
+    fn noun(self) -> &'static str {
+        match self {
+            IdKind::Folder => "folder",
+            IdKind::File => "file",
+            IdKind::Link => "public link",
+        }
+    }
+}
+
+/// `folder:<id>`, `file:<id>` or `link:<id>`: an ID that only names that
+/// kind of thing. A folder and a file can have the same ID, and a plain
+/// number is taken as a folder first; the prefix says which is meant, and
+/// what it names must exist (nothing else is tried). Anything else (a
+/// plain ID, a path, a name) is `None`: a file named `file:12` is still
+/// reachable by its path (`/file:12`).
+pub(crate) fn typed_id(target: &str) -> Option<(IdKind, u64)> {
+    let (kind, id) = target.split_once(':')?;
+    let kind = match kind {
+        "folder" => IdKind::Folder,
+        "file" => IdKind::File,
+        "link" => IdKind::Link,
+        _ => return None,
+    };
+    let id = id.trim();
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // All digits but too large for an ID: no such thing, rather than a name.
+    Some((kind, id.parse().unwrap_or(u64::MAX)))
+}
+
+/// Nothing of that kind has that ID.
+fn no_such(kind: IdKind, id: u64) -> O2Error {
+    O2Error::NotFound(format!("there is no {} with the ID {}", kind.noun(), id))
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_typed_id() {
+        use super::{typed_id, IdKind};
+        assert_eq!(typed_id("folder:12"), Some((IdKind::Folder, 12)));
+        assert_eq!(typed_id("file:7"), Some((IdKind::File, 7)));
+        assert_eq!(typed_id("link:3"), Some((IdKind::Link, 3)));
+        assert_eq!(typed_id("file: 7 "), Some((IdKind::File, 7)));
+        assert_eq!(
+            typed_id("file:99999999999999999999999"),
+            Some((IdKind::File, u64::MAX))
+        );
+        for name in [
+            "12",
+            "file:",
+            "file:a.txt",
+            "file:-1",
+            "file:+1",
+            "File:12",
+            "folders:12",
+            "/file:12",
+            "docs/file:12",
+            "album:4",
+        ] {
+            assert_eq!(typed_id(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn test_cloud_key() {
@@ -1157,6 +1229,48 @@ mod tests {
         assert_eq!(kind("root.txt"), "file 103");
         assert_eq!(kind("dup.txt"), "error"); // ambiguous
         assert_eq!(kind("/nope"), "error");
+    }
+
+    #[test]
+    fn test_typed_ids_name_only_their_kind() {
+        let (folders, folder_name, mut media) = sample_tree();
+        // A file with a folder's ID (2), and one named like a typed ID.
+        media.extend(
+            serde_json::from_str::<Vec<crate::api::MediaItem>>(
+                r#"[{"id": 2, "name": "two.txt", "folderid": 3},
+                    {"id": 104, "name": "file:100", "folderid": 1}]"#,
+            )
+            .unwrap(),
+        );
+        let kind = |t: &str| match resolve_item(t, &folders, &folder_name, &media) {
+            Ok(Item::Folder(id)) => format!("folder {id}"),
+            Ok(Item::File(m)) => format!("file {}", m.id),
+            Ok(Item::Parts(..)) => "parts".into(),
+            Err(e) => format!("error {}", e.code()),
+        };
+        // A plain number: the folder first.
+        assert_eq!(kind("2"), "folder 2");
+        assert_eq!(kind("file:2"), "file 2");
+        assert_eq!(kind("folder:2"), "folder 2");
+        assert_eq!(kind("file:100"), "file 100");
+        // What the prefix names, or nothing: no other kind, no name.
+        assert_eq!(kind("folder:100"), "error not_found");
+        assert_eq!(kind("file:3"), "error not_found");
+        assert_eq!(kind("folder:2024"), "error not_found");
+        assert_eq!(kind("file:999"), "error not_found");
+        assert_eq!(kind("link:100"), "error invalid");
+        // A name like a typed ID, by its path.
+        assert_eq!(kind("/file:100"), "file 104");
+
+        // Folders (destinations, `ls`): `folder:<id>` only.
+        let folder = |t: &str| match resolve_target(Some(t.into()), &folders, &folder_name) {
+            Ok(id) => format!("folder {id}"),
+            Err(e) => format!("error {}", e.code()),
+        };
+        assert_eq!(folder("folder:3"), "folder 3");
+        assert_eq!(folder("folder:100"), "error not_found");
+        assert_eq!(folder("file:2"), "error invalid");
+        assert_eq!(folder("link:2"), "error invalid");
     }
 
     #[test]

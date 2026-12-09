@@ -198,15 +198,28 @@ fn files_shared(link: &crate::api::FileLink) -> String {
 }
 
 /// Remove the public link(s) of a folder, or a link by its ID (as shown
-/// by `o2cloud shares`).
+/// by `o2cloud shares`). A plain number is a link's ID, else a folder's;
+/// `link:<id>` is only a link's, and `folder:<id>` only a folder's.
 pub async fn unshare(client: &O2Client, auth: &AuthConfig, target: &str) -> Result<(), O2Error> {
+    let typed = typed_id(target);
+    if let Some((IdKind::File, _)) = typed {
+        return Err(O2Error::Invalid(
+            "a file's link is removed by its ID: see `o2cloud shares` (link:<id>)".into(),
+        ));
+    }
     let links = client.list_links(auth).await?;
 
-    // A link ID from `o2cloud shares`, to a folder or to files.
-    if let Ok(id) = target.parse::<u64>() {
+    // A link ID from `o2cloud shares`, to a folder or to files; with
+    // `link:<id>`, only that (no folder of that ID), and it must exist.
+    let link_id = match typed {
+        Some((IdKind::Link, id)) => Some((id, true)),
+        Some(_) => None,
+        None => target.parse::<u64>().ok().map(|id| (id, false)),
+    };
+    if let Some((id, only_link)) = link_id {
         let to_folder = links.iter().any(|l| l.id == id);
         // A shared folder's own ID, too (`unshare 12345`).
-        let shared_folder = links.iter().any(|l| l.folderid == Some(id));
+        let shared_folder = !only_link && links.iter().any(|l| l.folderid == Some(id));
         let to_files = match client.list_file_links(auth).await {
             Ok(file_links) => file_links.iter().any(|l| l.id == id),
             // Links to folders don't need that list: as before 2.2.
@@ -241,6 +254,12 @@ pub async fn unshare(client: &O2Client, auth: &AuthConfig, target: &str) -> Resu
                 "target_kind": if to_files { "file" } else { "folder" },
             }));
             return Ok(());
+        }
+        if only_link {
+            return Err(O2Error::NotFound(format!(
+                "there is no public link with the ID {} (`o2cloud shares` lists them)",
+                id
+            )));
         }
     }
 
