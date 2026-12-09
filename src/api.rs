@@ -2355,6 +2355,111 @@ impl O2Client {
             .unwrap_or(serde_json::Value::Null))
     }
 
+    /// The account's features and their status, as O2 Cloud's website asks
+    /// for them: `GET /sapi/features`. A status is `active`,
+    /// `activatable` (off, and it can be turned on), `activating` or
+    /// `notactivatable` (the service doesn't offer it to this account).
+    pub async fn features(&self, auth: &AuthConfig) -> Result<Vec<Feature>, O2Error> {
+        let url = format!("{}/sapi/features", base_url());
+        let req = self
+            .client
+            .get(&url)
+            .timeout(REQUEST_TIMEOUT)
+            .query(&[("validationkey", &auth.validationkey)]);
+        let resp = self.send_sapi(req, auth).await?;
+        let status = resp.status();
+        let raw_body = resp.text().await?;
+        if !status.is_success() {
+            return Err(status_error(
+                status,
+                &raw_body,
+                format!(
+                    "Get features failed (status {}): {}",
+                    status,
+                    truncate_utf8(&raw_body, 300)
+                ),
+            ));
+        }
+        if let Some(err) = sapi_error(&raw_body) {
+            return Err(O2Error::api_sapi(
+                &err,
+                format!("Get features failed: {}", err),
+            ));
+        }
+        #[derive(Deserialize)]
+        struct Features {
+            #[serde(default)]
+            features: Vec<Feature>,
+        }
+        let body: RawResponse<Features> = serde_json::from_str(&raw_body).map_err(|e| {
+            O2Error::Parse(format!(
+                "Failed to parse features: {} — body: {}",
+                e,
+                truncate_utf8(&raw_body, 300)
+            ))
+        })?;
+        Ok(body.data.features)
+    }
+
+    /// Turn a feature on or off, as the website does: `POST
+    /// /sapi/features/<name>?action=activate|deactivate`, with no body.
+    pub async fn set_feature(
+        &self,
+        name: &str,
+        on: bool,
+        auth: &AuthConfig,
+    ) -> Result<(), O2Error> {
+        let action = if on { "activate" } else { "deactivate" };
+        let url = format!("{}/sapi/features/{}", base_url(), name);
+        let req = self
+            .client
+            .post(&url)
+            .timeout(REQUEST_TIMEOUT)
+            .query(&[("action", action), ("validationkey", &auth.validationkey)]);
+        let resp = self.send_sapi(req, auth).await?;
+        let status = resp.status();
+        let raw_body = resp.text().await?;
+        let what = format!("Turning {} {}", name, if on { "on" } else { "off" });
+        if !status.is_success() {
+            return Err(status_error(
+                status,
+                &raw_body,
+                format!(
+                    "{} failed (status {}): {}",
+                    what,
+                    status,
+                    truncate_utf8(&raw_body, 300)
+                ),
+            ));
+        }
+        if let Some(err) = sapi_error(&raw_body) {
+            return Err(O2Error::api_sapi(&err, format!("{} failed: {}", what, err)));
+        }
+        Ok(())
+    }
+
+    /// Save a property of the profile, as the website does: `POST
+    /// /sapi/profile/properties?action=set` with `{"data":{"properties":
+    /// [{name, value}]}}`.
+    pub async fn set_profile_property(
+        &self,
+        name: &str,
+        value: serde_json::Value,
+        auth: &AuthConfig,
+    ) -> Result<(), O2Error> {
+        let body =
+            serde_json::json!({ "data": { "properties": [{ "name": name, "value": value }] } });
+        self.sapi_post_json(
+            "/sapi/profile/properties",
+            "set",
+            &body,
+            auth,
+            "Saving a profile property",
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// The download URL of one file, asked for by ID. A file uploaded a
     /// moment ago can be listed without a `url` until SAPI has validated
     /// it; this asks again until it has one.
@@ -3766,6 +3871,14 @@ pub struct FolderEntry {
 }
 
 /// Storage figures from `get-storage-space`, in bytes.
+/// A feature of the account (`GET /sapi/features`).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Feature {
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct StorageSpace {
     pub quota: u64,

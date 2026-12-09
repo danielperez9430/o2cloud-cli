@@ -149,6 +149,7 @@ $ o2cloud upload-dir ./holidays --folder 12345678
 | 🩹 `fix <file or folder>` | Find local files whose extension doesn't match what they are, and JPEGs O2 Cloud can't read (`--apply` fixes them) |
 | 🗂️ `media <kind>` | List the account's `photos`, `videos`, `music` or `documents`, wherever they are |
 | 🏷️ `labels [label]` | List O2 Cloud's moments, places, people and albums, or one label's photos; `rename`, `merge`, `add`, `remove` and `cover` change them |
+| 🙂 `faces [on\|off]` | Whether face recognition (people) is on; turn it on or off, as in the website's settings |
 | 🖼️ `thumbnails <id>…` | Show the thumbnails of these files (photos, videos, PDFs) |
 | ♻️ `trash` | List what is in the trash; `trash restore <id>…`, `trash rm <id>…` (delete for good), `trash empty` |
 | 📊 `quota` | Show storage used, free and in the trash |
@@ -253,6 +254,9 @@ o2cloud labels --kind moments                    # O2 Cloud's moments ("A day li
 o2cloud labels --kind places                     # photos grouped by place
 o2cloud labels rename 79165101 "Ana"             # name a person (in O2, as its website does)
 o2cloud labels merge 79165095 --into 79165101    # two people that are the same one
+o2cloud faces                                    # whether face recognition (people) is on
+o2cloud faces on                                 # turn it on; people show up as it goes through the photos
+o2cloud faces off                                # turn it off: deletes the people and their names (asks first)
 o2cloud thumbnails 1234567890 1234567891 --json  # thumbnails of these files
 ```
 

@@ -149,6 +149,7 @@ $ o2cloud upload-dir ./vacaciones --folder 12345678
 | 🩹 `fix <archivo o carpeta>` | Busca archivos locales cuya extensión no coincide con lo que son, y JPEG que O2 Cloud no puede leer (`--apply` los arregla) |
 | 🗂️ `media <tipo>` | Lista las `photos`, `videos`, `music` o `documents` de la cuenta, estén donde estén |
 | 🏷️ `labels [etiqueta]` | Lista los momentos, lugares, personas y álbumes de O2 Cloud, o las fotos de una etiqueta; `rename`, `merge`, `add`, `remove` y `cover` los cambian |
+| 🙂 `faces [on\|off]` | Si el reconocimiento facial (personas) está activado; activarlo o desactivarlo, como en los ajustes de la web |
 | 🖼️ `thumbnails <id>…` | Muestra las miniaturas de estos archivos (fotos, vídeos, PDF) |
 | ♻️ `trash` | Lista lo que hay en la papelera; `trash restore <id>…`, `trash rm <id>…` (borrar para siempre), `trash empty` |
 | 📊 `quota` | Muestra el espacio usado, libre y en la papelera |
@@ -253,6 +254,9 @@ o2cloud labels --kind moments                    # los momentos de O2 Cloud ("Un
 o2cloud labels --kind places                     # las fotos agrupadas por lugar
 o2cloud labels rename 79165101 "Ana"             # ponerle nombre a una persona (en O2, como su web)
 o2cloud labels merge 79165095 --into 79165101    # dos personas que son la misma
+o2cloud faces                                    # si el reconocimiento facial (personas) está activado
+o2cloud faces on                                 # activarlo; las personas aparecen según revisa las fotos
+o2cloud faces off                                # desactivarlo: borra las personas y sus nombres (pregunta antes)
 o2cloud thumbnails 1234567890 1234567891 --json  # miniaturas de estos archivos
 ```
 

@@ -618,7 +618,7 @@ pub async fn restore(
 
 /// Ask whether to go on (`what` says what will happen). Without a terminal
 /// to ask at, only `--yes` goes on.
-fn confirm(what: &str, yes: bool) -> Result<bool, O2Error> {
+pub(crate) fn confirm(what: &str, yes: bool) -> Result<bool, O2Error> {
     if yes {
         return Ok(true);
     }
