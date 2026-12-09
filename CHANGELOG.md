@@ -2,6 +2,49 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.4.0] — 2026-12-09
+
+### Changed
+- `rm -r` that fails partway says what went to the trash before it
+  failed: the folder's item is `action: "failed"` with `trashed` (files
+  and folders) and its `error`, and the run ends `partial_failure` (6).
+  Before, it said nothing was deleted.
+- `command` in `--json` names the subcommand of `labels` and `faces` too
+  (`labels rename`, `faces off`), as SCHEMA.md said.
+
+### Fixed
+- Listings stopped at the first page shorter than 1000: a server giving
+  smaller pages (another service's) showed part of a folder, cached it,
+  and `upload-dir` uploaded the rest again. A short page of a round size
+  is now followed by one more request; a file listed twice while paging
+  counts once.
+- `upload-dir` without `--delete` uploaded two local files the cloud
+  stores under one name (`a😀.txt` and `a.txt`): each run took one for
+  the other's copy, and `--update` replaced it. The one stored as it is
+  goes up; the others are left out and said why.
+- `download` resumed into whatever file was at the path if a stale
+  marker of a cut download was next to it: a file put there later was
+  overwritten or appended to. The marker now names its file.
+- `trash empty`: a request that failed (a timeout, a gateway's error)
+  while the server emptied it all the same was an error; what is left is
+  checked first. What an empty leaves is listed once, not once per 100.
+- An error with context added (replacing a file's old version, deleting
+  what `--delete` found) lost its kind: a dropped connection became an
+  API error (exit 1, not worth retrying) rather than a network one (7).
+- A redirect sent the URL it came from as `Referer`, `validationkey`
+  included; and could go to plain HTTP. Neither now.
+- `upload-zip` kept no date or permissions: every file of a restored
+  backup had the zip's date and lost `+x`. Each keeps its own (the
+  exact time in UTC, too). A zip kept by an earlier version isn't reused.
+- `upload-dir` and `upload-zip` read pipes and devices as files (a FIFO
+  hung the run; a link to `/dev/zero` filled the disk): skipped now.
+- `mkdir` took a folder ID given as a string for a failure, so a retry
+  could make the folder twice; `labels` asked for more pages forever if
+  the server always said there was more (now at most 500,000 labels).
+- `--service movistar logout` with an O2 Cloud session logged that one
+  out: it is left, as it isn't that service's.
+- Lookups after a large upload were quadratic in the files waited for.
+
 ## [2.3.2] — 2026-12-09
 
 ### Fixed

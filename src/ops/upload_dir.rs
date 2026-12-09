@@ -152,7 +152,7 @@ pub async fn upload_dir(
                 local_path_in(local_dir, path),
                 reason
             );
-        } else if reason.starts_with("the name") {
+        } else if reason.starts_with("the name") || reason.contains("under the same name as") {
             crate::warn!(
                 "  ⚠ Skipping {}: {}",
                 local_path_in(local_dir, path),
@@ -1776,7 +1776,93 @@ pub(super) fn keep_within_o2_limits(
         }
         true
     });
+    // Files the cloud would store under one name (`a😀.txt` and `a.txt`
+    // are both kept as `a.txt`): each run would take one for the other's
+    // copy, and replace it with `--update`. The one stored as it is goes
+    // up; those it would change to match it are left out.
+    let clashing = stored_name_clashes(entries);
+    if !clashing.is_empty() {
+        entries.retain(|(path, is_dir)| {
+            if *is_dir {
+                return true;
+            }
+            match clashing.iter().find(|(p, _)| p == path) {
+                Some((_, reason)) => {
+                    rejected.push((path.clone(), false, reason.clone()));
+                    false
+                }
+                None => true,
+            }
+        });
+    }
     rejected
+}
+
+/// The files of `entries` left out because the cloud would store another
+/// one of their folder's under the same name, each with why.
+fn stored_name_clashes(entries: &[(PathBuf, bool)]) -> Vec<(PathBuf, String)> {
+    // The name each is kept as: emoji dropped, quotes and a final dot off.
+    let stored = |name: &str| {
+        let kept = crate::util::o2_renamed(name, false)
+            .unwrap_or_else(|| crate::util::o2_name(name).into_owned());
+        crate::util::match_key(&kept)
+    };
+    let mut groups: HashMap<(&Path, String), Vec<(&PathBuf, String)>> = HashMap::new();
+    for (path, is_dir) in entries {
+        if *is_dir {
+            continue;
+        }
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            let name = name.to_string_lossy().into_owned();
+            groups
+                .entry((parent, stored(&name)))
+                .or_default()
+                .push((path, name));
+        }
+    }
+    let mut out = Vec::new();
+    for members in groups.into_values() {
+        // Names that differ only in how their accents are encoded are the
+        // same name (see `accent_twins`): not a clash. (Composed as they
+        // are: `match_key` would drop the emoji that tell them apart.)
+        let distinct: HashSet<String> = members
+            .iter()
+            .map(|(_, n)| {
+                use unicode_normalization::UnicodeNormalization;
+                n.nfc().collect::<String>()
+            })
+            .collect();
+        if distinct.len() < 2 {
+            continue;
+        }
+        let kept_as_is: Vec<&String> = members
+            .iter()
+            .filter(|(_, n)| {
+                crate::util::o2_renamed(n, false).is_none() && crate::util::o2_name(n) == n.as_str()
+            })
+            .map(|(_, n)| n)
+            .collect();
+        for (path, name) in &members {
+            if kept_as_is.contains(&name) {
+                continue;
+            }
+            let others: Vec<&str> = members
+                .iter()
+                .filter(|(_, n)| n != name)
+                .map(|(_, n)| n.as_str())
+                .collect();
+            out.push((
+                (*path).clone(),
+                format!(
+                    "{} would store it under the same name as {}, and couldn't tell their \
+                     copies apart: rename it",
+                    crate::service::name(),
+                    others.join(", ")
+                ),
+            ));
+        }
+    }
+    out
 }
 
 /// `file_path` inside the uploaded directory `local_dir`, with `/` on
@@ -1834,6 +1920,9 @@ pub(super) enum EntryKind {
     /// venv whose interpreter was removed): nothing to read, so skipped
     /// with a warning rather than failing the whole run (#61).
     BrokenLink,
+    /// Not a file to read through (a FIFO, a socket, a device, or a link
+    /// to one): reading a FIFO waits forever, `/dev/zero` never ends.
+    Special,
 }
 
 pub(super) fn entry_kind(entry: &std::fs::DirEntry) -> EntryKind {
@@ -1845,7 +1934,12 @@ pub(super) fn entry_kind(entry: &std::fs::DirEntry) -> EntryKind {
         Ok(t) if t.is_symlink() && std::fs::metadata(entry.path()).is_err() => {
             EntryKind::BrokenLink
         }
-        _ => EntryKind::File,
+        // What it is, through a link: only a regular file is read.
+        _ => match std::fs::metadata(entry.path()) {
+            Ok(m) if !m.is_file() => EntryKind::Special,
+            // Unreadable here: the upload says why.
+            _ => EntryKind::File,
+        },
     }
 }
 
@@ -1946,6 +2040,10 @@ pub(super) fn walk_dir(
             }
             EntryKind::BrokenLink => crate::warn!(
                 "  ⚠ Skipping {}: a link to something that no longer exists",
+                path.display()
+            ),
+            EntryKind::Special => crate::warn!(
+                "  ⚠ Skipping {}: not a regular file (a pipe, a socket or a device)",
                 path.display()
             ),
         }

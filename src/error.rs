@@ -155,14 +155,31 @@ impl O2Error {
         self.with_message(message)
     }
 
-    /// The same error with another message: what it was and where.
+    /// The same error with another message: what it was and where. Its
+    /// kind stays (and so its `code`, exit code and whether it's worth
+    /// retrying): a connection that dropped is still a network failure.
     pub fn with_message(self, message: impl Into<String>) -> Self {
+        let message = message.into();
         match self {
-            O2Error::Api(e) => O2Error::Api(ApiError {
-                message: message.into(),
-                ..e
-            }),
-            _ => O2Error::api(message),
+            O2Error::Api(e) => O2Error::Api(ApiError { message, ..e }),
+            // A request error can't take a message: the same kind, a
+            // network failure.
+            O2Error::Http(_) | O2Error::Stalled(_) => O2Error::Stalled(message),
+            O2Error::Io(e) => O2Error::Io(std::io::Error::new(e.kind(), message)),
+            O2Error::Auth(_) => O2Error::Auth(message),
+            O2Error::Config(_) => O2Error::Config(message),
+            O2Error::WebView(_) => O2Error::WebView(message),
+            O2Error::NotFound(_) => O2Error::NotFound(message),
+            O2Error::Invalid(_) => O2Error::Invalid(message),
+            O2Error::Ambiguous(_) => O2Error::Ambiguous(message),
+            O2Error::Conflict(_) => O2Error::Conflict(message),
+            O2Error::Partial(_) => O2Error::Partial(message),
+            O2Error::Parse(_) => O2Error::Parse(message),
+            // Their meaning is their message.
+            e @ (O2Error::SessionExpired
+            | O2Error::NotLoggedIn
+            | O2Error::Cancelled
+            | O2Error::UrlParse(_)) => e,
         }
     }
 
@@ -323,10 +340,25 @@ mod tests {
             wrapped.to_string(),
             "API error: the old version couldn't be moved (API error: Delete failed); nothing changed"
         );
-        // Not an API error: one without status or code.
+        // Not an API error: its kind stays (a connection that stopped is
+        // still a network failure, worth retrying).
         let wrapped = O2Error::Stalled("stopped".into()).map_message(|e| format!("{e}!"));
-        assert_eq!((wrapped.code(), wrapped.sapi_code()), ("api_error", None));
-        assert_eq!(wrapped.to_string(), "API error: stopped!");
+        assert_eq!(
+            (wrapped.code(), wrapped.exit_code(), wrapped.retryable()),
+            ("network", 7, true)
+        );
+        assert_eq!(wrapped.to_string(), "stopped!");
+        let io = O2Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+            .with_message("reading a.txt: gone");
+        assert_eq!(io.code(), "io");
+        assert!(matches!(
+            O2Error::NotFound("x".into()).with_message("y"),
+            O2Error::NotFound(m) if m == "y"
+        ));
+        assert!(matches!(
+            O2Error::SessionExpired.with_message("y"),
+            O2Error::SessionExpired
+        ));
         assert_eq!(O2Error::Conflict("x".into()).exit_code(), 5);
         assert_eq!(O2Error::Partial("x".into()).exit_code(), 6);
         assert_eq!(O2Error::NotFound("x".into()).exit_code(), 3);

@@ -112,6 +112,7 @@ async fn renames_a_person_and_an_album() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json_out(&out)["command"], "labels rename");
     assert_eq!(json_out(&out)["summary"]["renamed"], 1);
     // An album says it is one; a name goes back to none with null.
     let out = o2
@@ -236,4 +237,32 @@ async fn says_what_o2_refused() {
     assert!(!out.status.success());
     let all = stderr(&out) + &String::from_utf8_lossy(&out.stdout);
     assert!(all.contains("LAB-1004"), "{all}");
+}
+
+#[tokio::test]
+async fn labels_stop_when_the_server_always_says_more() {
+    // A server that always says there is more: the run stops, with an
+    // error, rather than asking forever.
+    let o2 = O2::start().await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/label"))
+        .and(query_param("action", "get"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"more": true, "labels": [
+                {"labelid": 1, "name": "Vigo", "origin": "geolocalized", "items": [10]}
+            ]}
+        })))
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args(["labels", "--json"])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let all = stderr(&out) + &String::from_utf8_lossy(&out.stdout);
+    assert!(all.contains("still more after 50 pages"), "{all}");
+    let asked = o2.server.received_requests().await.unwrap().len();
+    assert!(asked <= 60, "{asked}");
 }

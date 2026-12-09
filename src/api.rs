@@ -278,7 +278,18 @@ pub(crate) const PENDING_FOR_SECS: u64 = 600;
 /// `MEDIA_PAGES_AT_ONCE - 1` empty pages past the end are asked for too.
 const MEDIA_PAGES_AT_ONCE: usize = 4;
 
+/// Whether a page of `got` items, asked for `asked`, may be cut by a page
+/// size of the server's own rather than be the last one: shorter, but of
+/// a round size (a multiple of 50). Then one more page is asked for; a
+/// folder of 37 files costs no extra request.
+fn may_be_capped(got: usize, asked: usize) -> bool {
+    got > 0 && got < asked && got.is_multiple_of(50)
+}
+
 const BUSY_RETRIES: u32 = 3;
+/// The most pages of 100 labels read (500,000 labels): a server that
+/// always says there is more doesn't keep a run going forever.
+const MAX_LABEL_PAGES: usize = 5_000;
 /// Retries for a request that only reads (`action=get`) on any server
 /// error (5xx): safe to repeat, and O2 Cloud has short outages (one of
 /// about a minute and a half answered 500, or 200 with `FOL-1000`). With
@@ -912,7 +923,13 @@ impl O2Client {
         // A test run (see `crate::testing`): no proxy, the real hosts
         // resolve to this machine, and redirects only to the mock server.
         let builder = || {
-            let mut b = Client::builder();
+            // A redirect never sends the URL it came from as `Referer`:
+            // SAPI's carry the session's `validationkey`, and a download's
+            // its signature. (The page `referer`s set here stay.) Outside
+            // a test run, only HTTPS: a redirect can't go to plain HTTP.
+            let mut b = Client::builder()
+                .referer(false)
+                .https_only(!crate::testing::active());
             if crate::testing::active() {
                 let here = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
                 for host in crate::testing::REAL_HOSTS {
@@ -1990,23 +2007,38 @@ impl O2Client {
         // The first page alone (a folder's files usually fit in it), then
         // `MEDIA_PAGES_AT_ONCE` pages at a time until one comes back short.
         let mut all = self.media_page(folder, 0, auth).await?;
+        let mut step = MEDIA_PAGE_SIZE;
         let mut full = all.len() == MEDIA_PAGE_SIZE;
-        let mut next = 1;
+        let mut offset = all.len();
+        // A short first page of a round size may be the server's own page
+        // size, lower than asked (another service's): what comes after it
+        // says. If more, its pages are that size.
+        if may_be_capped(all.len(), MEDIA_PAGE_SIZE) {
+            let more = self.media_page(folder, all.len(), auth).await?;
+            if !more.is_empty() {
+                step = all.len();
+                full = more.len() >= step;
+                offset += more.len();
+                all.extend(more);
+            }
+        }
         while full {
             let pages = futures_util::future::try_join_all(
-                (next..next + MEDIA_PAGES_AT_ONCE)
-                    .map(|page| self.media_page(folder, page * MEDIA_PAGE_SIZE, auth)),
+                (0..MEDIA_PAGES_AT_ONCE).map(|i| self.media_page(folder, offset + i * step, auth)),
             )
             .await?;
-            next += MEDIA_PAGES_AT_ONCE;
             for page in pages {
                 if !full {
                     break;
                 }
-                full = page.len() == MEDIA_PAGE_SIZE;
+                full = page.len() >= step;
+                offset += page.len();
                 all.extend(page);
             }
         }
+        // A file that moved between pages while they were read: once.
+        let mut seen = std::collections::HashSet::new();
+        all.retain(|m| seen.insert(m.id));
         Ok(all)
     }
 
@@ -2305,7 +2337,7 @@ impl O2Client {
                 .collect();
             let stalled = new.is_empty();
             all.extend(new);
-            if got < PAGE || stalled {
+            if got == 0 || stalled || (got < PAGE && !may_be_capped(got, PAGE)) {
                 return Ok(all);
             }
         }
@@ -2331,7 +2363,13 @@ impl O2Client {
             "data": { "types": ["picture", "video"], "origin": origins }
         });
         let mut labels = Vec::new();
-        loop {
+        // Fewer in a test run, to try the cap.
+        let max_pages = if crate::testing::active() {
+            50
+        } else {
+            MAX_LABEL_PAGES
+        };
+        for _ in 0..max_pages {
             let url = format!("{}/sapi/label", base_url());
             let offset = labels.len().to_string();
             let req = self
@@ -2373,6 +2411,11 @@ impl O2Client {
                 return Ok(labels);
             }
         }
+        Err(O2Error::api(format!(
+            "Get labels: still more after {} pages of 100; stopped (the server keeps \
+             saying there is more)",
+            max_pages
+        )))
     }
 
     /// Change a label as O2 Cloud's website does: `POST
@@ -2610,8 +2653,12 @@ impl O2Client {
             ));
         }
 
+        // A number or a string of one, as other answers give IDs: a
+        // string taken for a failure would be retried, and make the
+        // folder twice.
         #[derive(Deserialize)]
         struct FolderCreateResponse {
+            #[serde(deserialize_with = "deserialize_id")]
             id: u64,
         }
 

@@ -2487,7 +2487,7 @@ dependencies = [
 
 [[package]]
 name = "o2cloud-cli"
-version = "2.3.2"
+version = "2.4.0"
 dependencies = [
  "aho-corasick",
  "assert_cmd",

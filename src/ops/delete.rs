@@ -33,7 +33,8 @@ pub async fn delete_target(
     match resolve_item(target, folders, &folder_name, &media)? {
         Item::Folder(id) => {
             let path = resolve_path(id, &folder_name, folders);
-            delete_folder_checked(
+            let mut done = super::manage::Trashed::default();
+            let deleted = delete_folder_checked(
                 client,
                 auth,
                 id,
@@ -42,12 +43,29 @@ pub async fn delete_target(
                 &media,
                 recursive,
                 assume_yes,
+                &mut done,
             )
-            .await?;
-            Ok(serde_json::json!({
-                "kind": "folder", "action": "deleted", "ids": [id],
-                "name": folder_name.get(&id), "path": path,
-            }))
+            .await;
+            match deleted {
+                Ok(()) => Ok(serde_json::json!({
+                    "kind": "folder", "action": "deleted", "ids": [id],
+                    "name": folder_name.get(&id), "path": path,
+                })),
+                // Failed halfway: what already went to the trash is said
+                // (`action: failed`, with `trashed`), not "nothing".
+                Err(e)
+                    if done != super::manage::Trashed::default()
+                        && !matches!(e, O2Error::SessionExpired | O2Error::Cancelled) =>
+                {
+                    Ok(serde_json::json!({
+                        "kind": "folder", "action": "failed", "ids": [id],
+                        "name": folder_name.get(&id), "path": path,
+                        "trashed": { "files": done.files, "folders": done.folders },
+                        "error": e.item_json(),
+                    }))
+                }
+                Err(e) => Err(e),
+            }
         }
         Item::File(item) => {
             delete_file(client, auth, item).await?;

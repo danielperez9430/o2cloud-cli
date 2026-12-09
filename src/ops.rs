@@ -99,6 +99,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn test_pipes_and_devices_are_skipped() {
+        // A FIFO (reading it waits forever) and a link to a device
+        // (`/dev/zero` never ends): skipped by the walk and by the zip.
+        let tmp = std::env::temp_dir().join(format!("o2-special-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("a.txt"), b"hi").unwrap();
+        let fifo = std::ffi::CString::new(tmp.join("pipe").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink("/dev/zero", tmp.join("zeros")).unwrap();
+        let mut entries = Vec::new();
+        let mut skipped = 0;
+        walk_dir(&tmp, &mut entries, &mut skipped).unwrap();
+        let files: Vec<String> = entries
+            .iter()
+            .filter(|(_, dir)| !dir)
+            .map(|(p, _)| p.strip_prefix(&tmp).unwrap().display().to_string())
+            .collect();
+        assert_eq!(files, vec!["a.txt".to_string()]);
+        let zip_path = std::env::temp_dir().join(format!("o2-special-{}.zip", std::process::id()));
+        zipup::build_zip(&tmp, &zip_path).unwrap();
+        let names: Vec<String> = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap())
+            .unwrap()
+            .file_names()
+            .filter_map(|n| n.ok().map(|n| n.into_owned()))
+            .collect();
+        assert_eq!(names, vec!["a.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_file(&zip_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_broken_links_are_skipped() {
         // #61: a link to something gone (a venv's removed interpreter) is
         // skipped by the walk and by the zip, not fatal.
@@ -2816,6 +2849,55 @@ mod tests {
             mtime_ms(std::time::UNIX_EPOCH - std::time::Duration::from_secs(5)),
             0
         );
+    }
+
+    #[test]
+    fn test_files_the_cloud_stores_as_one_are_left_out() {
+        let root = PathBuf::from("/tmp/o2t-clash");
+        let f = |n: &str| (root.join(n), false);
+        let mut entries = vec![
+            (root.clone(), true),
+            f("a.txt"),
+            f("a\u{1F600}.txt"),
+            f("\"b.txt\""),
+            f("b\u{1F600}.txt"),
+            // Only the encoding of their accents differs: the same name.
+            f("canci\u{f3}n.txt"),
+            f("cancio\u{301}n.txt"),
+            f("c.txt"),
+        ];
+        let rejected = keep_within_o2_limits(&mut entries, &root, 1);
+        let left_out: Vec<String> = rejected
+            .iter()
+            .map(|(p, _, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        // `a.txt` is stored as it is: it goes up; the one with an emoji,
+        // kept as `a.txt` too, doesn't. Two that would both change: both
+        // left out.
+        assert!(
+            left_out.contains(&"a\u{1F600}.txt".to_string()),
+            "{left_out:?}"
+        );
+        assert!(left_out.contains(&"\"b.txt\"".to_string()), "{left_out:?}");
+        assert!(
+            left_out.contains(&"b\u{1F600}.txt".to_string()),
+            "{left_out:?}"
+        );
+        assert_eq!(left_out.len(), 3, "{left_out:?}");
+        assert!(
+            rejected[0].2.contains("under the same name as"),
+            "{}",
+            rejected[0].2
+        );
+        let kept: Vec<String> = entries
+            .iter()
+            .filter(|(_, d)| !d)
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(kept.contains(&"a.txt".to_string()));
+        assert!(kept.contains(&"c.txt".to_string()));
+        assert!(kept.contains(&"canci\u{f3}n.txt".to_string()));
+        assert!(kept.contains(&"cancio\u{301}n.txt".to_string()));
     }
 
     #[test]

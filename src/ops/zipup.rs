@@ -22,8 +22,10 @@ use crate::config::AuthConfig;
 use crate::error::O2Error;
 use crate::util::format_size;
 
-/// The fingerprint file's format; another one is never reused.
-const FORMAT: u32 = 1;
+/// The fingerprint file's format; another one is never reused. 2: the
+/// entries keep their files' dates and permissions (a zip kept by 1 has
+/// the zip's own date on every file).
+const FORMAT: u32 = 2;
 /// A kept zip older than this is removed when another `upload-zip` runs.
 const KEEP_DAYS: u64 = 30;
 /// ZIP64 from this size of an entry (a bit under 4 GiB: a file that
@@ -48,6 +50,8 @@ struct ZipEntry {
     size: u64,
     /// Its modification time, in nanoseconds (0 if unknown).
     mtime_ns: u128,
+    /// Its permission bits (`rwx`; 0 where there are none, on Windows).
+    mode: u32,
 }
 
 /// Whether `name` is stored rather than deflated.
@@ -98,6 +102,10 @@ fn zip_entries_without(dir: &Path, skip: Option<&Path>) -> Result<Vec<ZipEntry>,
                     "  ⚠ Skipping {}: a link to something that no longer exists",
                     path.display()
                 ),
+                EntryKind::Special => crate::warn!(
+                    "  ⚠ Skipping {}: not a regular file (a pipe, a socket or a device)",
+                    path.display()
+                ),
                 EntryKind::File => {
                     let meta = std::fs::metadata(&path).map_err(|e| {
                         O2Error::Io(std::io::Error::new(
@@ -119,11 +127,16 @@ fn zip_entries_without(dir: &Path, skip: Option<&Path>) -> Result<Vec<ZipEntry>,
                         .ok()
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map_or(0, |d| d.as_nanos());
+                    #[cfg(unix)]
+                    let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
+                    #[cfg(not(unix))]
+                    let mode = 0;
                     out.push(ZipEntry {
                         path,
                         name,
                         size: meta.len(),
                         mtime_ns,
+                        mode,
                     });
                 }
             }
@@ -181,10 +194,28 @@ fn write_zip(entries: &[ZipEntry], zip_path: &Path) -> Result<u64, O2Error> {
             zip::CompressionMethod::Deflated
         };
         // ZIP64 is written only when asked for (else the crate aborts at
-        // the 4 GiB mark).
-        let options = zip::write::SimpleFileOptions::default()
+        // the 4 GiB mark). Each file keeps its date and permissions, for a
+        // restore to give them back.
+        let mut options = zip::write::FullFileOptions::default()
             .compression_method(method)
             .large_file(e.size >= LARGE_ENTRY);
+        if let Some(when) = zip_time(e.mtime_ns) {
+            options = options.last_modified_time(when);
+        }
+        if e.mode != 0 {
+            options = options.unix_permissions(e.mode);
+        }
+        // The exact time too, in UTC (the "UT" extended timestamp, which
+        // unzip, 7-Zip and others read): the classic one is local time to
+        // the second, and holds no time zone.
+        let secs = (e.mtime_ns / 1_000_000_000) as u64;
+        if e.mtime_ns > 0 && secs <= u32::MAX as u64 {
+            let mut ut = vec![1u8];
+            ut.extend_from_slice(&(secs as u32).to_le_bytes());
+            options
+                .add_extra_field(0x5455, ut, false)
+                .map_err(zip_err)?;
+        }
         zip.start_file(e.name.as_str(), options).map_err(zip_err)?;
         let src = std::fs::File::open(&e.path).map_err(|err| {
             O2Error::Io(std::io::Error::new(
@@ -206,6 +237,66 @@ fn write_zip(entries: &[ZipEntry], zip_path: &Path) -> Result<u64, O2Error> {
     let file = zip.finish().map_err(zip_err)?;
     file.sync_all().map_err(O2Error::Io)?;
     Ok(file.metadata().map(|m| m.len()).unwrap_or(0))
+}
+
+/// A file's modification time (Unix ns) as a zip's classic one: local
+/// time where the system says which (Unix), else UTC. None when unknown
+/// or out of its range (1980–2107).
+fn zip_time(mtime_ns: u128) -> Option<zip::DateTime> {
+    if mtime_ns == 0 {
+        return None;
+    }
+    let secs = i64::try_from(mtime_ns / 1_000_000_000).ok()?;
+    let (y, mo, d, h, mi, s) = local_parts(secs)?;
+    zip::DateTime::from_date_and_time(y, mo, d, h, mi, s).ok()
+}
+
+/// `secs` (Unix) as the local calendar's year, month, day, hour, minute
+/// and second.
+#[cfg(unix)]
+fn local_parts(secs: i64) -> Option<(u16, u8, u8, u8, u8, u8)> {
+    // `time_t` is 32 bits on some systems: the conversion can fail there.
+    #[allow(clippy::useless_conversion)]
+    let t: libc::time_t = secs.try_into().ok()?;
+    // SAFETY: `localtime_r` writes only into `tm`, which is ours.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return None;
+    }
+    Some((
+        u16::try_from(tm.tm_year + 1900).ok()?,
+        u8::try_from(tm.tm_mon + 1).ok()?,
+        u8::try_from(tm.tm_mday).ok()?,
+        u8::try_from(tm.tm_hour).ok()?,
+        u8::try_from(tm.tm_min).ok()?,
+        // A leap second (60) as 59.
+        u8::try_from(tm.tm_sec.min(59)).ok()?,
+    ))
+}
+
+/// Without a local time zone to ask for (Windows): UTC.
+#[cfg(not(unix))]
+fn local_parts(secs: i64) -> Option<(u16, u8, u8, u8, u8, u8)> {
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    // Days since 1970-01-01 as a civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    Some((
+        u16::try_from(y).ok()?,
+        m as u8,
+        d as u8,
+        (rest / 3600) as u8,
+        (rest % 3600 / 60) as u8,
+        (rest % 60) as u8,
+    ))
 }
 
 /// A reader that counts what it reads on the progress bar.
@@ -724,6 +815,64 @@ mod tests {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut archive.by_name("a.txt").unwrap(), &mut text).unwrap();
         assert_eq!(text, "hello ".repeat(1000));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn test_utc_parts() {
+        assert_eq!(local_parts(1_614_834_367), Some((2021, 3, 4, 5, 6, 7)));
+        assert_eq!(local_parts(951_782_400), Some((2000, 2, 29, 0, 0, 0)));
+        assert_eq!(local_parts(0), Some((1970, 1, 1, 0, 0, 0)));
+    }
+
+    #[test]
+    fn test_zip_keeps_dates_and_permissions() {
+        let d = tmp("dates");
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let file = src.join("run.sh");
+        std::fs::write(&file, "echo hi").unwrap();
+        // 2021-03-04 05:06:07 UTC.
+        let secs = 1_614_834_367u64;
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o750))
+            .unwrap();
+        let zip_path = d.join("out.zip");
+        crate::ui::count_bytes(0);
+        build_zip(&src, &zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        let entry = archive.by_name("run.sh").unwrap();
+        // The classic date: the file's, in local time (UTC without one).
+        let (y, mo, day, h, mi, s) = local_parts(secs as i64).unwrap();
+        let got = entry.last_modified().unwrap();
+        assert_eq!(
+            (
+                got.year(),
+                got.month(),
+                got.day(),
+                got.hour(),
+                got.minute(),
+                got.second()
+            ),
+            (y, mo, day, h, mi, s - s % 2)
+        );
+        // The exact one, in UTC.
+        let ut = entry.extra_data_fields().find_map(|f| match f {
+            zip::extra_fields::ExtraField::ExtendedTimestamp(t) => t.mod_time(),
+            _ => None,
+        });
+        assert_eq!(ut, Some(secs as u32));
+        #[cfg(unix)]
+        assert_eq!(entry.unix_mode().unwrap() & 0o777, 0o750);
+        drop(entry);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

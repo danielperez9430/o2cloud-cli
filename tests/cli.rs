@@ -288,6 +288,35 @@ async fn mkdir_creates_under_root() {
 }
 
 #[tokio::test]
+async fn mkdir_takes_an_id_given_as_text() {
+    // The new folder's ID as a string: taken, not a failure (a retry
+    // would make the folder twice).
+    let o2 = O2::start().await;
+    account(&o2).await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .and(query_param("action", "save"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "78"})))
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args(["mkdir", "Nueva", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    let created = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["action"] == "created")
+        .unwrap();
+    assert_eq!(created["ids"], json!([78]));
+}
+
+#[tokio::test]
 async fn mkdir_over_the_folder_limit() {
     let o2 = O2::start().await;
     account(&o2).await;
@@ -930,4 +959,234 @@ async fn rm_r_with_stderr_in_a_file_doesnt_wait_for_an_answer() {
     assert_eq!(o2.at_terminal("rm -r /Fotos", "2>err.txt", ""), Some(2));
     let err = std::fs::read_to_string(o2.local().join("err.txt")).unwrap();
     assert!(err.contains("--yes"), "{err}");
+}
+
+#[tokio::test]
+async fn a_redirect_doesnt_send_the_session_key_as_referer() {
+    // SAPI URLs carry the validationkey: followed to another URL, the
+    // request must not name the one it came from.
+    let o2 = O2::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sapi/profile/role"))
+        .respond_with(
+            ResponseTemplate::new(307).insert_header("location", "/elsewhere/role?action=get"),
+        )
+        .mount(&o2.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/elsewhere/role"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {}})))
+        .mount(&o2.server)
+        .await;
+    let _ = o2.cmd().args(["status", "--json"]).output().unwrap();
+    let reqs = o2.server.received_requests().await.unwrap();
+    let followed = reqs
+        .iter()
+        .find(|r| r.url.path() == "/elsewhere/role")
+        .expect("the redirect was followed");
+    let referer = followed
+        .headers
+        .get("referer")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(!referer.contains(KEY), "{referer}");
+    assert!(!referer.contains("validationkey"), "{referer}");
+}
+
+#[tokio::test]
+async fn a_listing_follows_a_server_with_smaller_pages() {
+    // A server that gives 200 files a page whatever is asked (another
+    // service's page size): all 450 are listed, each once, not the first
+    // page alone.
+    let o2 = O2::start().await;
+    o2.folders(&[(ROOT, "/", 0), (FOTOS, "Fotos", ROOT)]).await;
+    o2.changes().await;
+    let page = |from: u64, n: u64| -> Vec<serde_json::Value> {
+        (from..from + n)
+            .map(|i| {
+                json!({"id": (1000 + i).to_string(), "name": format!("f{i}.jpg"),
+                            "folder": FOTOS, "size": 1})
+            })
+            .collect()
+    };
+    // Beyond the end (pages are asked for several at a time): none.
+    Mock::given(method("POST"))
+        .and(path("/sapi/media"))
+        .and(query_param("action", "get"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"media": []}})))
+        .with_priority(10)
+        .mount(&o2.server)
+        .await;
+    for (offset, items) in [
+        ("0", page(0, 200)),
+        ("200", page(200, 200)),
+        // A file that moved between pages comes twice (399): once.
+        ("400", page(399, 51)),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/sapi/media"))
+            .and(query_param("action", "get"))
+            .and(query_param("offset", offset))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data": {"media": items}})),
+            )
+            .mount(&o2.server)
+            .await;
+    }
+    let out = o2
+        .cmd()
+        .env("O2CLOUD_CACHE", "0")
+        .args(["ls", "/Fotos", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json_out(&out)["summary"]["files"], 450);
+    // A short page of a size that isn't round is the last: one request.
+    let o2 = O2::start().await;
+    o2.folders(&[(ROOT, "/", 0), (FOTOS, "Fotos", ROOT)]).await;
+    o2.changes().await;
+    o2.media(json!(page(0, 37))).await;
+    let out = o2
+        .cmd()
+        .env("O2CLOUD_CACHE", "0")
+        .args(["ls", "/Fotos", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json_out(&out)["summary"]["files"], 37);
+    let pages = o2
+        .server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/sapi/media")
+        .count();
+    assert_eq!(pages, 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn download_resumes_its_own_file_and_never_another_one() {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |p: &std::path::Path| {
+        let m = std::fs::metadata(p).unwrap();
+        format!("{}:{}", m.dev(), m.ino())
+    };
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(
+        json!([{"id": "10", "name": "a.txt", "folder": FOTOS, "size": 3, "date": 1u64,
+                "url": format!("{}/dl/a.txt", o2.server.uri())}]),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/a.txt"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 1-2/3")
+                .set_body_string("bc"),
+        )
+        .mount(&o2.server)
+        .await;
+    let local = o2.local();
+    let file = local.join("a.txt");
+    let marker = local.join(".a.txt.o2dl");
+    let mark = |file: &str| json!({"ids": [10], "size": 3, "file": file}).to_string();
+
+    // Another file put where the partial one was, the marker left behind:
+    // a conflict, and it is left as it is.
+    std::fs::write(&file, "a").unwrap();
+    std::fs::write(&marker, mark(&identity(&file))).unwrap();
+    let other = local.join("other");
+    std::fs::write(&other, "mine!").unwrap();
+    std::fs::rename(&other, &file).unwrap();
+    let out = o2
+        .cmd()
+        .args(["download", "/Fotos/a.txt", "-o", "a.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine!");
+
+    // Its own partial file: resumed where it stopped.
+    std::fs::write(&file, "a").unwrap();
+    std::fs::write(&marker, mark(&identity(&file))).unwrap();
+    let out = o2
+        .cmd()
+        .args(["download", "/Fotos/a.txt", "-o", "a.txt"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "abc");
+    assert!(!marker.exists());
+}
+
+#[tokio::test]
+async fn rm_r_that_fails_halfway_says_what_went_to_the_trash() {
+    // /Big/Sub and its file go; then trashing /Big's own file fails: not
+    // "nothing deleted", but what was, and a partial failure (exit 6).
+    let o2 = O2::start().await;
+    o2.folders(&[(ROOT, "/", 0), (40, "Big", ROOT), (41, "Sub", 40)])
+        .await;
+    o2.changes().await;
+    o2.media(json!([
+        {"id": "500", "name": "in-sub.txt", "folder": 41, "size": 1},
+        {"id": "501", "name": "in-big.txt", "folder": 40, "size": 1}
+    ]))
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/file"))
+        .and(query_param("action", "delete"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {}})))
+        .up_to_n_times(1)
+        .mount(&o2.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/file"))
+        .and(query_param("action", "delete"))
+        .respond_with(ResponseTemplate::new(502).set_body_string("Bad Gateway"))
+        .mount(&o2.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media/folder"))
+        .and(query_param("action", "softdelete"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {}})))
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args(["rm", "-r", "-y", "/Big", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(6), "{}", stderr(&out));
+    let v = json_out(&out);
+    let item = &v["items"][0];
+    assert_eq!(item["kind"], "folder");
+    assert_eq!(item["action"], "failed");
+    assert_eq!(item["trashed"], json!({"files": 1, "folders": 1}));
+    assert_eq!(item["error"]["code"], "server_error");
+    assert_eq!(v["summary"]["failed"], 1);
+    assert_eq!(v["error"]["code"], "partial_failure");
+}
+
+#[tokio::test]
+async fn a_conflict_is_counted_once() {
+    // The zip's name is taken in the cloud by a file of another size (a
+    // conflict, without a terminal): one conflict, not a failure too.
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([{"id": "600", "name": "docs.zip", "folder": FOTOS, "size": 99}]))
+        .await;
+    let dir = o2.local().join("docs");
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, "a.txt", b"hey");
+    let out = o2
+        .cmd()
+        .args(["upload-zip", "docs", "-f", "Fotos", "--json"])
+        .output()
+        .unwrap();
+    let v = json_out(&out);
+    assert_eq!(v["summary"]["conflict"], 1, "{v}");
+    assert_eq!(v["summary"]["failed"], 0, "{v}");
 }

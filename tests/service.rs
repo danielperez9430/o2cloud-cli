@@ -292,3 +292,23 @@ async fn a_cookie_login_goes_to_the_stored_sessions_service() {
     assert_eq!(saved["service"], "movistar");
     assert_eq!(saved["validationkey"], "new-key");
 }
+
+#[tokio::test]
+async fn logout_of_another_service_leaves_the_session() {
+    let o2 = O2::start_with(Some(session(None))).await;
+    let out = o2
+        .cmd()
+        .args(["--service", "movistar", "logout"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert_eq!(o2.saved_session().unwrap()["validationkey"], KEY);
+    // Its own service, or none given: logged out.
+    let out = o2
+        .cmd()
+        .args(["--service", "o2", "logout"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(o2.saved_session().is_none());
+}
