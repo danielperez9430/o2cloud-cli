@@ -643,7 +643,7 @@ Without `--service`, a run uses the service its session was made for (O2 Cloud b
 service = "movistar"
 ```
 
-and `o2cloud --profile movistar login`. Each service keeps its own cache. The mobile-app login (`--oauth-client-id`) is O2 Cloud's only. **Not yet tried against a real Movistar Cloud account**: if you have one, tell us in an issue how it goes.
+and `o2cloud --profile movistar login`. Each service keeps its own cache. The mobile-app login (`--oauth-client-id`) is O2 Cloud's only. Tried against a real Movistar Cloud account (login with session cookies, uploads, downloads, moves, links, the trash); the login window isn't tried yet, and some rarer warnings still say O2 Cloud. If you use it, tell us in an issue how it goes.
 
 </details>
 

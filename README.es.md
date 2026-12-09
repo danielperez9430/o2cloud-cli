@@ -643,7 +643,7 @@ Sin `--service`, se usa el servicio para el que se hizo la sesión (O2 Cloud ant
 service = "movistar"
 ```
 
-y `o2cloud --profile movistar login`. Cada servicio tiene su propia caché. El inicio de sesión de la app móvil (`--oauth-client-id`) es solo de O2 Cloud. **Aún no se ha probado con una cuenta real de Movistar Cloud**: si tienes una, cuéntanos en una issue cómo va.
+y `o2cloud --profile movistar login`. Cada servicio tiene su propia caché. El inicio de sesión de la app móvil (`--oauth-client-id`) es solo de O2 Cloud. Probado con una cuenta real de Movistar Cloud (inicio de sesión con las cookies de la sesión, subidas, descargas, mover, enlaces, la papelera); la ventana de inicio de sesión aún no, y algunos avisos poco habituales todavía dicen O2 Cloud. Si lo usas, cuéntanos en una issue cómo va.
 
 </details>
 
