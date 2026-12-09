@@ -115,6 +115,21 @@ pub fn file_name_problem(name: &str) -> Option<String> {
     })
 }
 
+/// Why the service won't take an upload named `name`, if it won't: what
+/// `file_name_problem` says, and a name ending in `.tmp` (any case), which
+/// it refuses with `MED-1000` (checked live on O2 Cloud, 2026-12-09; one
+/// with `.tmp` inside it goes up).
+pub fn upload_name_problem(name: &str) -> Option<String> {
+    file_name_problem(name).or_else(|| {
+        name.to_lowercase().ends_with(".tmp").then(|| {
+            format!(
+                "{} doesn't take files whose name ends in .tmp: rename it first",
+                crate::service::name()
+            )
+        })
+    })
+}
+
 /// Why O2 Cloud won't take `name` as a folder name, if it won't.
 pub fn folder_name_problem(name: &str) -> Option<String> {
     // Of nothing but emoji and the like: O2 Cloud would keep a folder
@@ -5145,6 +5160,11 @@ mod tests {
         assert_eq!(file_name_problem("\"a.jpg\""), None);
         assert_eq!(file_name_problem("a."), None);
         assert_eq!(file_name_problem("\""), None);
+        // Uploads: a name ending in .tmp, any case; not one with it inside.
+        assert!(upload_name_problem("notes.tmp").is_some());
+        assert!(upload_name_problem("NOTES.TMP").is_some());
+        assert_eq!(upload_name_problem("notes.tmp.txt"), None);
+        assert_eq!(file_name_problem("notes.tmp"), None);
     }
 
     #[test]

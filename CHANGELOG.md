@@ -2,6 +2,15 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.4.2] — 2026-12-09
+
+### Fixed
+- A file whose name ends in `.tmp` (any case) is refused by the service
+  (`MED-1000`, checked on O2 Cloud): `upload` says so before sending it,
+  and `upload-dir` leaves it out with the files beyond the limits. One
+  with `.tmp` inside its name, and a large one that goes up in parts,
+  still go.
+
 ## [2.4.1] — 2026-12-09
 
 ### Fixed

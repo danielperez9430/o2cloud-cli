@@ -518,6 +518,13 @@ pub(super) fn upload_pieces(
     part_size: u64,
 ) -> Result<Vec<(String, u64, u64)>, O2Error> {
     if size <= part_size {
+        // In one piece, its own name is what the server sees (parts are
+        // `name.001`…, which it takes).
+        if let Some(reason) = crate::api::upload_name_problem(name) {
+            if reason.contains(".tmp") {
+                return Err(O2Error::Invalid(format!("{}: {}", name, reason)));
+            }
+        }
         return Ok(vec![(name.to_string(), 0, size)]);
     }
     let mut part = part_size;
