@@ -180,22 +180,35 @@ fn limit_hint(err: &SapiError) -> String {
     }
 }
 
-/// What an upload rejection means, for the codes that look like
-/// something else. The server checks the content, not just the name:
-/// tested with `.jpg` files, `MED-1050` is an empty file, one of zeros or
-/// random bytes, or a HEIC named `.jpg`, and `MED-1000` a damaged JPEG.
-fn rejection_hint(err: &SapiError) -> &'static str {
+/// What an upload rejection of the file `name` means, for the codes that
+/// look like something else. The server checks the content, not just the
+/// name: tested with `.jpg` files, `MED-1050` is an empty file, one of
+/// zeros or random bytes, or a HEIC named `.jpg`, and `MED-1000` a damaged
+/// JPEG. Others' captures (MovistarWebDAVProxy, 2026-11) add: a name
+/// ending in `.tmp` is `MED-1000` too, one starting with a dot `COM-1011`,
+/// and `MED-1048` an account whose uploads are limited in size for now.
+fn rejection_hint(err: &SapiError, name: &str) -> String {
+    let cloud = crate::service::name();
     if err.is("MED-1050") {
         " — the server checks the content: the file is empty or damaged, \
          or its format doesn't match its extension (e.g. a HEIC photo named .jpg); \
          retrying won't help"
+            .into()
+    } else if err.is("MED-1000") && name.to_lowercase().ends_with(".tmp") {
+        format!(" — {cloud} doesn't take files whose name ends in .tmp: rename it")
     } else if err.is("MED-1000") {
-        " — the server couldn't read the file: it may be damaged or incomplete \
-         (e.g. a leftover .tmp)"
+        " — the server couldn't read the file: it may be damaged or incomplete".into()
+    } else if err.is("COM-1011") && name.starts_with('.') {
+        format!(" — {cloud} doesn't take a file name that starts with a dot: rename it")
     } else if err.is("COM-1010") {
-        " — the name may be too long: the server takes file names of up to 255 bytes"
+        " — the name may be too long: the server takes file names of up to 255 bytes".into()
+    } else if err.is("MED-1048") {
+        format!(
+            " — {cloud} limits the size of uploads on this account for now (seen after \
+             a lot of uploading): smaller files may still go up; try this one later"
+        )
     } else {
-        ""
+        String::new()
     }
 }
 
@@ -314,6 +327,23 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long to wait for the server's answer once a whole upload is sent
 /// (it may check a large file first).
 const UPLOAD_ANSWER_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// An upload's error, with what a stall may mean: Movistar Cloud, limiting
+/// an account's upload size, stops reading the file rather than saying so
+/// (`MED-1048`). Only before all of it was sent.
+fn upload_stall_hint(e: O2Error, service: crate::service::Service, sent_all: bool) -> O2Error {
+    match e {
+        O2Error::Stalled(message) if service == crate::service::Service::Movistar && !sent_all => {
+            O2Error::Stalled(format!(
+                "{} (Movistar Cloud also stops reading an upload when it limits the size of \
+                 this account's uploads, as it does for a while after a lot of uploading: a \
+                 smaller file may still go up)",
+                message
+            ))
+        }
+        e => e,
+    }
+}
 
 /// The error for a transfer that stopped moving for `after`.
 fn stalled(what: &str, after: Duration) -> O2Error {
@@ -3196,7 +3226,11 @@ impl O2Client {
         if let Some(err) = sapi_error(&raw_body) {
             return Err(O2Error::api_sapi(
                 &err,
-                format!("Upload rejected: {}{}", err, rejection_hint(&err)),
+                format!(
+                    "Upload rejected: {}{}",
+                    err,
+                    rejection_hint(&err, &meta.name)
+                ),
             ));
         }
 
@@ -3299,6 +3333,7 @@ impl O2Client {
             UPLOAD_ANSWER_TIMEOUT,
         )
         .await
+        .map_err(|e| upload_stall_hint(e, crate::service::current(), progress.all_sent()))
     }
 
     // ------------------------------------------------------------------
@@ -5313,10 +5348,41 @@ mod tests {
     }
 
     #[test]
+    fn test_upload_stall_hint() {
+        use crate::service::Service;
+        let stall = || stalled("upload", Duration::from_secs(120));
+        let hinted = upload_stall_hint(stall(), Service::Movistar, false).to_string();
+        assert!(hinted.contains("limits the size"), "{hinted}");
+        // O2 Cloud, or once all of it was sent: as it was.
+        assert_eq!(
+            upload_stall_hint(stall(), Service::O2, false).to_string(),
+            stall().to_string()
+        );
+        assert_eq!(
+            upload_stall_hint(stall(), Service::Movistar, true).to_string(),
+            stall().to_string()
+        );
+        // Still a network failure, worth retrying.
+        assert_eq!(
+            upload_stall_hint(stall(), Service::Movistar, false).code(),
+            "network"
+        );
+    }
+
+    #[test]
     fn test_rejection_hint() {
-        assert!(rejection_hint(&sapi("MED-1050")).contains("checks the content"));
-        assert!(rejection_hint(&sapi("MED-1000")).contains("damaged"));
-        assert_eq!(rejection_hint(&sapi("MED-1004")), "");
+        assert!(rejection_hint(&sapi("MED-1050"), "a.jpg").contains("checks the content"));
+        assert!(rejection_hint(&sapi("MED-1000"), "a.jpg").contains("damaged"));
+        // A name the server refuses, not a damaged file.
+        let tmp = rejection_hint(&sapi("MED-1000"), "notes.TMP");
+        assert!(
+            tmp.contains("ends in .tmp") && !tmp.contains("damaged"),
+            "{tmp}"
+        );
+        assert!(rejection_hint(&sapi("COM-1011"), ".bashrc").contains("starts with a dot"));
+        assert_eq!(rejection_hint(&sapi("COM-1011"), "a.txt"), "");
+        assert!(rejection_hint(&sapi("MED-1048"), "big.mov").contains("limits the size"));
+        assert_eq!(rejection_hint(&sapi("MED-1004"), "a.jpg"), "");
     }
 
     #[test]
