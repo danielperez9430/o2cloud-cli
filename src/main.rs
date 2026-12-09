@@ -920,6 +920,10 @@ async fn login_like(old: &config::AuthConfig) -> Result<config::AuthConfig, O2Er
 }
 
 async fn run(cli: Cli) -> Result<(), O2Error> {
+    // Test runs only: a panic on another thread, as a blocking task's.
+    if testing::active() && std::env::var("O2CLOUD_TEST_PANIC").is_ok_and(|v| v == "thread") {
+        let _ = std::thread::spawn(|| panic!("test panic off the main thread")).join();
+    }
     config::set_profile(cli.profile.clone().filter(|p| !p.is_empty()))?;
     settings::load(config::profile().as_deref())?;
     if let Some(chosen) = cli.service.or(settings::get().service) {
@@ -938,6 +942,13 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             oauth_client_id,
             oauth_client_secret,
         } => {
+            // With no service chosen, the login is to the stored session's
+            // service, as for every other command (`--service`'s help).
+            if service::chosen().is_none() {
+                if let Ok(old) = config::load_auth() {
+                    service::choose(old.service);
+                }
+            }
             let config = match (
                 oauth_client_id,
                 oauth_client_secret,
@@ -1042,15 +1053,19 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
                     }
                 }
             }
-            Err(_) if json => {
+            // No session: that is the answer. Anything else (a locked
+            // keychain, a damaged file, another service's session) is an
+            // error, not "logged out": logging in again wouldn't be the fix.
+            Err(O2Error::NotLoggedIn) if json => {
                 output::item(&serde_json::json!({ "kind": "account", "logged_in": false }));
             }
-            Err(_) => {
+            Err(O2Error::NotLoggedIn) => {
                 println!(
                     "✗ Not logged in. Run `{}` to authenticate.",
                     error::login_command()
                 );
             }
+            Err(e) => return Err(e),
         },
 
         Commands::DebugReport {
@@ -1584,8 +1599,11 @@ async fn main() {
         eprintln!("✗ {e}");
         std::process::exit(2);
     }
-    let args: Vec<String> = std::env::args().collect();
-    let cli = match Cli::try_parse_from(&args) {
+    // As given, for clap (a file's path may not be UTF-8); as text for the
+    // rest.
+    let args_os: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let args = util::args_lossy();
+    let cli = match Cli::try_parse_from(&args_os) {
         Ok(cli) => cli,
         Err(e) => {
             use clap::error::ErrorKind;
@@ -1674,7 +1692,6 @@ async fn main() {
         std::process::exit(e.exit_code());
     });
     // A crash leaves a report next to the run logs.
-    let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         log::error(
             "run",
@@ -1682,8 +1699,11 @@ async fn main() {
             serde_json::json!({ "panic": info.to_string() }),
         );
         log::flush();
-        output::crash(&info.to_string());
-        default_hook(info);
+        // Its text can quote a path or a server's answer: redacted, as
+        // every message.
+        let message = redact::text(&info.to_string());
+        output::crash(&message);
+        eprintln!("{message}");
         if let Some(path) = log::crash_report(info) {
             eprintln!(
                 "o2cloud crashed. A report is in {}; please attach it (or the output of \
@@ -1693,7 +1713,7 @@ async fn main() {
             );
         }
     }));
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = util::args_lossy().into_iter().skip(1).collect();
     log::info(
         "run",
         "start",
@@ -1723,6 +1743,13 @@ async fn main() {
         serde_json::json!({ "exit_code": exit_code, "requests": api::requests_sent() }),
     );
     log::flush();
+    // A panic on another thread (a blocking task, a ticker) ended the
+    // output with code 101: the run exits so, rather than wait for an exit
+    // that no one else will make.
+    if output::crashed() {
+        output::end(result.as_ref().err());
+        std::process::exit(101);
+    }
     // A cancel that came first ended the output: its exit code, 130.
     if !output::end(result.as_ref().err()) {
         loop {
@@ -1852,7 +1879,7 @@ async fn cancelled() {
 /// The command's name in the output (`ls`, `trash empty`…).
 fn command_name(command: &Commands) -> String {
     use clap::CommandFactory;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = util::args_lossy().into_iter().skip(1).collect();
     let name = command_name_from(&args);
     // As clap knows it, not as typed (an alias): `fix-jpeg` is `fix`.
     let cmd = Cli::command();

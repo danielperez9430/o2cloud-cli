@@ -2,6 +2,40 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.3.2] — 2026-12-09
+
+### Fixed
+- A panic on another thread (a blocking task, a ticker) left the process
+  running forever after its JSON said exit code 101: it now exits 101.
+  The panic's message is redacted as every other one.
+- `status` said "not logged in" for any trouble reading the session (a
+  locked keychain, a damaged file, another service's session): only no
+  session is that now; the rest is an error. The login it suggests
+  names `--service` when one was given.
+- `upload`/`upload-dir` took someone's own `name.001`, `name.002`… (7-Zip
+  volumes uploaded from the website) for the parts of a local `name`, and
+  `--update` or `--on-conflict overwrite` could send them to the trash.
+  Only the CLI's own parts count now, as `download` already told them
+  apart.
+- `rm`, `share`, `unshare`, `mv`, `rename` and `cp` took a folder whose
+  name differs only in case when there was no exact one (`rm -r
+  /Fotos/viaje` trashed `/Fotos/Viaje`), and the first of two (`Docs`,
+  `DOCS`). Now they take names as they are and say which one differs;
+  two that differ only in case are ambiguous everywhere (exit 2).
+- An upload answered 503 once all of it was sent was sent again, which
+  could store it twice: it is now looked for first, as after a 502 or
+  504.
+- `login --jsessionid --validationkey` saved cookies it couldn't check (a
+  5xx, a firewall's 403 or an HTML page counted as valid), over a session
+  that worked; it saves nothing then. With no `--service`, it logs in to
+  the stored session's service.
+- An argument that isn't valid UTF-8 (a Latin-1 file name on Linux)
+  crashed the run before any output: it is an invalid command line now
+  (exit 2, with its JSON).
+- `faces off` answered no exits 130 (`cancelled`), as every confirmation.
+- `rm -r` asked its question with stderr in a file, and waited for an
+  answer no one saw: it needs `--yes` then, as without a terminal.
+
 ## [2.3.1] — 2026-12-09
 
 ### Fixed

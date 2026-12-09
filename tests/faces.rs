@@ -195,3 +195,14 @@ async fn off_when_it_is_off_sends_nothing() {
     assert_eq!(summary(&out)["state"], "off");
     assert!(changes(&o2).await.is_empty());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn off_answered_no_is_cancelled() {
+    let o2 = O2::start().await;
+    features(&o2, "active", None).await;
+    switch(&o2, "deactivate").await;
+    // At a terminal, answered no: cancelled (130), and nothing sent.
+    assert_eq!(o2.at_terminal("faces off", "", "n\n"), Some(130));
+    assert!(changes(&o2).await.is_empty());
+}

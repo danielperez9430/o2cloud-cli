@@ -60,6 +60,13 @@ static STATE: Mutex<State> = Mutex::new(State {
 /// Who ends the run is decided once: the run finishing, a cancel or a
 /// crash. The others leave the output (and the exit code) to it.
 static CLAIMED: AtomicBool = AtomicBool::new(false);
+/// A panic happened, on any thread: the run ends with exit code 101.
+static CRASHED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a panic happened during the run (see `crash`).
+pub fn crashed() -> bool {
+    CRASHED.load(Ordering::SeqCst)
+}
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -237,6 +244,7 @@ pub fn cancel() -> bool {
 /// A crash (a panic): its end, if the output is free (the panic may
 /// have come while it was being written) and nothing ended it yet.
 pub fn crash(message: &str) {
+    CRASHED.store(true, Ordering::SeqCst);
     if CLAIMED.swap(true, Ordering::SeqCst) {
         return;
     }

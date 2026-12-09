@@ -225,6 +225,16 @@ pub(super) fn decide(
         .into_iter()
         .filter(|(n, _)| !local_names.contains(&crate::util::match_key(&part_name(name, *n))))
         .collect();
+    // Someone's own `name.001`, `name.002`… (7-Zip volumes uploaded from
+    // the website) aren't this file's parts, to be replaced or trashed:
+    // the CLI's start at 001, follow on, and the first is its part size
+    // (as `download` tells them apart).
+    let ours = parts.iter().enumerate().all(|(i, (n, _))| *n == i + 1)
+        && parts
+            .first()
+            .and_then(|(_, f)| f.iter().map(|(s, _)| *s).max())
+            .is_some_and(|s| super::download::cli_part_size(s, Some(opts.part_size)));
+    let parts = if ours { parts } else { Vec::new() };
     if whole.is_empty() && parts.is_empty() {
         return Decision::New;
     }

@@ -235,3 +235,60 @@ async fn its_warnings_name_movistar_cloud() {
     assert!(err.contains("Movistar Cloud drops emoji"), "{err}");
     assert!(!err.contains("O2 Cloud"), "{err}");
 }
+
+#[tokio::test]
+async fn status_says_why_rather_than_logged_out() {
+    // Another service's session: an error, not "logged out" (logging in to
+    // O2 Cloud again wouldn't help).
+    let o2 = O2::start_with(Some(session(None))).await;
+    let out = o2
+        .cmd()
+        .args(["--service", "movistar", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert_eq!(json_out(&out)["error"]["code"], "auth_failed");
+    // No session at all: logged out, and the login to suggest is to the
+    // service chosen.
+    let o2 = O2::start_with(None).await;
+    let out = o2
+        .cmd()
+        .args(["--service", "movistar", "status"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("o2cloud --service movistar login"), "{text}");
+    let out = o2.cmd().args(["status", "--json"]).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(json_out(&out)["items"][0]["logged_in"], false);
+}
+
+#[tokio::test]
+async fn a_cookie_login_goes_to_the_stored_sessions_service() {
+    // A Movistar session, and new cookies with no --service: they are
+    // Movistar's, checked there and stored as such.
+    let o2 = O2::start_with(Some(session(Some("movistar")))).await;
+    Mock::given(method("GET"))
+        .and(path("/sapi/profile/role"))
+        .and(header("origin", MOVISTAR))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {}})))
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    let out = o2
+        .cmd()
+        .args([
+            "login",
+            "--jsessionid",
+            "new-js",
+            "--validationkey",
+            "new-key",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let saved = o2.saved_session().unwrap();
+    assert_eq!(saved["service"], "movistar");
+    assert_eq!(saved["validationkey"], "new-key");
+}

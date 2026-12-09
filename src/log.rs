@@ -342,7 +342,7 @@ pub fn crash_report(info: &std::panic::PanicHookInfo<'_>) -> Option<PathBuf> {
     let stamp = crate::util::system_time_to_compact_iso(std::time::SystemTime::now());
     let path = dir.join(format!("crash-{}-{}.txt", stamp, run_id()));
     // Without the program's own path.
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = crate::util::args_lossy().into_iter().skip(1).collect();
     let report = format!(
         "o2cloud {} ({} {})\nrun {}\nargs: {}\n\n{}\n\n{}\n",
         env!("CARGO_PKG_VERSION"),

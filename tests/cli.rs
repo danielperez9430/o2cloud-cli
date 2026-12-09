@@ -409,6 +409,60 @@ async fn upload_answered_504_then_listed_is_found() {
 }
 
 #[tokio::test]
+async fn upload_answered_503_after_sending_it_all_is_not_sent_again() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    // A 503 once the whole file was sent may come from a gateway after the
+    // server stored it: not sent again (a duplicate), but looked for, as
+    // after a 504. Before the upload the folder is empty; then it is there.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    Mock::given(method("POST"))
+        .and(path("/sapi/media"))
+        .and(query_param("action", "get"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"media": []}})))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    o2.changes().await;
+    Mock::given(method("POST"))
+        .and(path("/sapi/upload"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("Service Unavailable"))
+        .expect(1)
+        .mount(&o2.server)
+        .await;
+    let local = o2.local();
+    let file = write(&local, "big.bin", &[7u8; 2048]);
+    let mtime = std::fs::metadata(&file)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    o2.media(json!([
+        {"id": "900", "name": "big.bin", "folder": FOTOS, "size": 2048,
+         "date": now_ms + 5_000, "uploaded": now_ms + 5_000,
+         "modificationdate": mtime, "creationdate": mtime}
+    ]))
+    .await;
+
+    let out = o2
+        .cmd()
+        .env("O2CLOUD_LANDED_WAIT", "60")
+        .args(["upload", "big.bin", "-f", "Fotos", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    assert_eq!(v["items"][0]["action"], "uploaded");
+    assert_eq!(v["items"][0]["ids"], json!([900]));
+}
+
+#[tokio::test]
 async fn expired_session_without_renewal() {
     let o2 = O2::start().await;
     Mock::given(method("POST"))
@@ -784,4 +838,96 @@ async fn capabilities_say_whether_the_login_window_is_there() {
     for f in ["login_app", "login_web"] {
         assert_eq!(features.contains(&f), cfg!(feature = "login-window"), "{f}");
     }
+}
+
+#[tokio::test]
+async fn a_panic_off_the_main_thread_ends_the_run_with_101() {
+    // A panic in a blocking task or a ticker: the run ends with exit code
+    // 101 and its JSON says so, rather than waiting forever.
+    let o2 = O2::start().await;
+    for args in [&["--json", "quota"][..], &["quota"]] {
+        let mut child = o2.spawn_with_env(args, &[("O2CLOUD_TEST_PANIC", "thread")]);
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(20),
+                "{args:?}: still running after a panic"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!(status.code(), Some(101), "{args:?}");
+        let out = child.wait_with_output().unwrap();
+        if args[0] == "--json" {
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["error"]["code"], "crash");
+            assert_eq!(v["error"]["exit_code"], 101);
+        }
+    }
+}
+
+#[tokio::test]
+async fn login_with_cookies_it_couldnt_check_saves_nothing() {
+    // A 5xx, a firewall's 403 or an HTML page: not a session, and not a
+    // rejection either; the working session stays.
+    for answer in [
+        ResponseTemplate::new(500).set_body_string("oops"),
+        ResponseTemplate::new(403).set_body_string("<html>blocked</html>"),
+        ResponseTemplate::new(200).set_body_string("<html>login</html>"),
+    ] {
+        let o2 = O2::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sapi/profile/role"))
+            .respond_with(answer)
+            .mount(&o2.server)
+            .await;
+        let out = o2
+            .cmd()
+            .args(["login", "--jsessionid", "typo", "--validationkey", "typo"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{}", stderr(&out));
+        assert!(
+            stderr(&out).contains("nothing was saved"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(o2.saved_session().unwrap()["validationkey"], KEY);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_argument_that_isnt_utf8_is_a_mistake_not_a_crash() {
+    use std::os::unix::ffi::OsStrExt;
+    let o2 = O2::start().await;
+    // `café` in Latin-1, as a Linux file name may be.
+    let name = std::ffi::OsStr::from_bytes(b"/caf\xe9");
+    let out = o2
+        .cmd()
+        .arg("--json")
+        .arg("mkdir")
+        .arg(name)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let v = json_out(&out);
+    assert_eq!(v["error"]["code"], "invalid");
+    assert!(o2.server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rm_r_with_stderr_in_a_file_doesnt_wait_for_an_answer() {
+    // stdin is a terminal, but the question would go to a file: refused
+    // (exit 2) rather than waiting for an answer no one is asked for.
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([{"id": "700", "name": "a.jpg", "folder": FOTOS, "size": 3}]))
+        .await;
+    assert_eq!(o2.at_terminal("rm -r /Fotos", "2>err.txt", ""), Some(2));
+    let err = std::fs::read_to_string(o2.local().join("err.txt")).unwrap();
+    assert!(err.contains("--yes"), "{err}");
 }

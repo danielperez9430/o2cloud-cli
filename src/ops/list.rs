@@ -715,6 +715,19 @@ pub(super) fn resolve_target(
     folders: &[crate::api::FolderEntry],
     folder_name: &HashMap<u64, String>,
 ) -> Result<u64, O2Error> {
+    resolve_folder(path, folders, folder_name, true)
+}
+
+/// A folder by its path, as `resolve_target`; with `any_case`, a name
+/// that differs only in case is taken too when it is the only one (the
+/// server's names are case-sensitive: `Docs` and `DOCS` are two). For
+/// what deletes, shares or moves, the name as it is (`resolve_item`).
+pub(super) fn resolve_folder(
+    path: Option<String>,
+    folders: &[crate::api::FolderEntry],
+    folder_name: &HashMap<u64, String>,
+    any_case: bool,
+) -> Result<u64, O2Error> {
     let path = match path {
         Some(p) => p,
         None => {
@@ -791,17 +804,36 @@ pub(super) fn resolve_target(
                     .min_by_key(|(id, n)| (crate::util::composed(n) != n.as_str(), *id))
                     .map(|(id, _)| id);
                 let lower = key.to_lowercase();
-                let fuzzy = same_key.or_else(|| {
-                    kids.iter().find_map(|kid| {
-                        folder_name.get(kid).and_then(|name| {
-                            if crate::util::match_key(name).to_lowercase() == lower {
-                                Some(*kid)
-                            } else {
-                                None
-                            }
-                        })
-                    })
-                });
+                let fuzzy = match same_key {
+                    Some(id) => Some(id),
+                    None if any_case => {
+                        let other_case: Vec<u64> = kids
+                            .iter()
+                            .filter(|kid| {
+                                folder_name.get(kid).is_some_and(|name| {
+                                    crate::util::match_key(name).to_lowercase() == lower
+                                })
+                            })
+                            .copied()
+                            .collect();
+                        // Two of them (`Docs`, `DOCS`): not the first one
+                        // listed, but which.
+                        if other_case.len() > 1 {
+                            let names: Vec<String> = other_case
+                                .iter()
+                                .filter_map(|id| folder_name.get(id).cloned())
+                                .collect();
+                            return Err(O2Error::Ambiguous(format!(
+                                "'{}' could be any of these folders, which differ only in \
+                                 case: {}; give its exact name",
+                                part,
+                                names.join(", ")
+                            )));
+                        }
+                        other_case.first().copied()
+                    }
+                    None => None,
+                };
                 match fuzzy {
                     Some(id) => current = id,
                     None => {

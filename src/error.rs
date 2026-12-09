@@ -249,10 +249,14 @@ impl O2Error {
 
 /// The command that logs in to this run's profile.
 pub fn login_command() -> String {
-    match crate::config::profile() {
-        Some(p) => format!("o2cloud --profile {} login", p),
-        None => "o2cloud login".into(),
-    }
+    let profile = crate::config::profile()
+        .map(|p| format!(" --profile {}", p))
+        .unwrap_or_default();
+    // The service chosen for this run, so that the login is to it.
+    let service = crate::service::chosen()
+        .map(|s| format!(" --service {}", s.id()))
+        .unwrap_or_default();
+    format!("o2cloud{}{} login", profile, service)
 }
 
 #[cfg(test)]

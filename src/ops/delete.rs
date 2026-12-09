@@ -416,9 +416,39 @@ pub(super) fn resolve_item<'a>(
             return Ok(Item::File(item));
         }
     }
-    if let Ok(folder_id) = resolve_target(Some(target.to_string()), folders, folder_name) {
-        return Ok(Item::Folder(folder_id));
+    // The name as given: what is deleted, shared or moved is never a
+    // folder whose name only differs in case (a file of that very name
+    // goes first).
+    match resolve_folder(Some(target.to_string()), folders, folder_name, false) {
+        Ok(folder_id) => return Ok(Item::Folder(folder_id)),
+        Err(e @ O2Error::Ambiguous(_)) => return Err(e),
+        Err(_) => {}
     }
+    let found = find_item(target, folders, folder_name, media);
+    // Not found as given: if a folder differs only in case, say which.
+    if let Err(O2Error::NotFound(msg)) = &found {
+        match resolve_folder(Some(target.to_string()), folders, folder_name, true) {
+            Ok(id) => {
+                return Err(O2Error::NotFound(format!(
+                    "{} (there is {}/, which differs in case: give its exact name)",
+                    msg,
+                    resolve_path(id, folder_name, folders)
+                )))
+            }
+            Err(e @ O2Error::Ambiguous(_)) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    found
+}
+
+/// A file (or a file uploaded in parts) by its ID, path or name.
+fn find_item<'a>(
+    target: &str,
+    folders: &[crate::api::FolderEntry],
+    folder_name: &HashMap<u64, String>,
+    media: &'a [crate::api::MediaItem],
+) -> Result<Item<'a>, O2Error> {
     match find_file(target, folders, folder_name, media) {
         Ok(item) => {
             refuse_lone_part(item, media)?;

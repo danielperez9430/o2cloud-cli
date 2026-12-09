@@ -361,8 +361,14 @@ pub(crate) fn made_by_cli(parts: &[&crate::api::MediaItem]) -> bool {
     let Some(full) = parts.first().and_then(|p| p.size) else {
         return false;
     };
-    parts.len() > 1
-        && std::iter::once(DEFAULT_PART_SIZE)
-            .chain(test_part_size())
-            .any(|size| full <= size && full + PART_SHRINK_MAX >= size)
+    parts.len() > 1 && cli_part_size(full, None)
+}
+
+/// Whether `size` is a full part of this CLI's: its part size (or
+/// `part_size`, an upload's `--part-size`), at most a few bytes less.
+pub(crate) fn cli_part_size(size: u64, part_size: Option<u64>) -> bool {
+    std::iter::once(DEFAULT_PART_SIZE)
+        .chain(test_part_size())
+        .chain(part_size)
+        .any(|p| size <= p && size + PART_SHRINK_MAX >= p)
 }

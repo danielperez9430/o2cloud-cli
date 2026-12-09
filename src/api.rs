@@ -1005,6 +1005,44 @@ impl O2Client {
         Ok(status != reqwest::StatusCode::UNAUTHORIZED)
     }
 
+    /// Whether the service takes these cookies as a session, for a login
+    /// with them: only an answer it gave says so (a 2xx JSON with no
+    /// error: yes; 401 or a SAPI error: no). Anything else (a 5xx, a
+    /// firewall's 403, an HTML page) can't tell, and is an error, so that
+    /// mistyped cookies are never saved over a session that works.
+    pub async fn accepts_session(&self, auth: &AuthConfig) -> Result<bool, O2Error> {
+        let url = format!("{}/sapi/profile/role", base_url());
+        let req = self
+            .client
+            .get(&url)
+            .timeout(REQUEST_TIMEOUT)
+            .query(&[("action", "get"), ("validationkey", &auth.validationkey)]);
+        let resp = self.send_sapi_any_status(req, auth).await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(false);
+        }
+        let json = serde_json::from_str::<serde_json::Value>(&body).ok();
+        match json {
+            Some(_) if status.is_success() => Ok(sapi_error(&body).is_none()),
+            _ => Err(O2Error::api_status(
+                status,
+                format!(
+                    "couldn't check the session cookies with {} (status {}, {}); nothing was \
+                     saved: try again",
+                    crate::service::name(),
+                    status.as_u16(),
+                    if json.is_some() {
+                        "an error"
+                    } else {
+                        "not its API's answer"
+                    }
+                ),
+            )),
+        }
+    }
+
     /// Renew the session silently with the stored OAuth token, without a
     /// new SMS code. Posts the token to `/sapi/login/oauth?action=login`,
     /// the same endpoint the first native login uses, and reads the fresh
@@ -3034,8 +3072,11 @@ impl O2Client {
             .map_err(|e| O2Error::api(format!("Failed to serialize upload metadata: {}", e)))?;
 
         // The streamed body can't be replayed, so a 429 or 503 is
-        // retried here by reading the file again. Either status means the
-        // upload was turned away, so a retry can't make a duplicate.
+        // retried here by reading the file again. A 429 is a refusal, and
+        // so is a 503 that came before the whole file was sent; a 503
+        // after it may come from a gateway once the server stored it, so
+        // it isn't sent again blindly: whether it landed is checked, as
+        // after a 502 or 504 (`UploadEnd::Unanswered`).
         let mut retry = 0;
         // What `--json-lines` hashed before this piece, to start again from.
         let hashed = crate::events::hash_snapshot();
@@ -3053,7 +3094,7 @@ impl O2Client {
                 }
                 Err(e) => return Err(e),
             };
-            if !is_busy(resp.status(), false) || retry >= BUSY_RETRIES {
+            if !is_busy(resp.status(), progress.all_sent()) || retry >= BUSY_RETRIES {
                 break resp;
             }
             let wait = busy_wait(&resp, retry);
@@ -3935,7 +3976,9 @@ fn may_have_landed(status: Option<u16>, sent_all: bool, e: &O2Error) -> bool {
         return false;
     }
     match status {
-        Some(502) | Some(504) => true,
+        // A gateway's answer (bad gateway, unavailable, timeout): the
+        // server behind it may have stored it.
+        Some(502) | Some(503) | Some(504) => true,
         Some(s) if (200..300).contains(&s) => true,
         Some(_) => false,
         // Not a connection that never reached the server.
@@ -4695,12 +4738,13 @@ mod tests {
         let stalled = O2Error::Stalled("x".into());
         // Sent whole: a gateway giving up, a 2xx that couldn't be read, a
         // connection that died waiting for the answer.
-        for status in [502, 504, 200, 201] {
+        for status in [502, 503, 504, 200, 201] {
             assert!(may_have_landed(Some(status), true, &api), "{status}");
         }
         assert!(may_have_landed(None, true, &stalled));
         // Refused, or not sent whole: no.
-        for status in [400, 401, 403, 413, 500, 503] {
+        assert!(!may_have_landed(Some(503), false, &api));
+        for status in [400, 401, 403, 413, 500] {
             assert!(!may_have_landed(Some(status), true, &api), "{status}");
         }
         assert!(!may_have_landed(Some(504), false, &api));
