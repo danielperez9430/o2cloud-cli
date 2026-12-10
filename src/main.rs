@@ -556,9 +556,11 @@ enum Commands {
         destination: String,
     },
 
-    /// Copy a file into a folder, on the server (nothing is downloaded)
+    /// Copy a file, or with -r a folder, into a folder, on the server
+    /// (nothing is downloaded)
     Cp {
-        /// File ID (or file:<id>), path (e.g. /docs/a.txt), or unique file name
+        /// File ID (or file:<id>), path (e.g. /docs/a.txt), or unique file
+        /// name; with -r also a folder ID (or folder:<id>) or path
         source: String,
 
         /// Destination folder ID (or folder:<id>) or path (e.g. /archive)
@@ -567,6 +569,15 @@ enum Commands {
         /// Name for the copy (default: the same name)
         #[arg(short, long)]
         name: Option<String>,
+
+        /// Copy a folder, with everything in it
+        #[arg(short, long)]
+        recursive: bool,
+
+        /// Files copied at the same time, with -r [default: 4, or `jobs`
+        /// in config.toml]
+        #[arg(short, long, value_parser = clap::value_parser!(u16).range(1..=8))]
+        jobs: Option<u16>,
     },
 
     /// Rename a file or folder
@@ -1454,9 +1465,21 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             source,
             destination,
             name,
+            recursive,
+            jobs,
         } => {
             let (client, auth) = require_client_and_auth().await?;
-            ops::copy_item(&client, &auth, &source, &destination, name.as_deref(), json).await?;
+            ops::copy_item(
+                &client,
+                &auth,
+                &source,
+                &destination,
+                name.as_deref(),
+                recursive,
+                jobs_or_default(jobs),
+                json,
+            )
+            .await?;
         }
 
         Commands::Mkdir { path, parents } => {
@@ -1719,6 +1742,9 @@ async fn main() {
         );
         log::flush();
         eprintln!("\n{e}");
+        if let Some(note) = ui::cancel_note() {
+            eprintln!("{note}");
+        }
         std::process::exit(e.exit_code());
     });
     // A crash leaves a report next to the run logs.
@@ -1833,6 +1859,8 @@ fn capabilities() -> serde_json::Value {
         "local_mirror",
         // --service: O2 Cloud or Movistar Cloud (experimental).
         "services",
+        // cp -r.
+        "copy_folders",
     ]
     .into_iter()
     // Both open the login window: not in a build without it (an

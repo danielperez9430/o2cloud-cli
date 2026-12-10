@@ -84,6 +84,21 @@ pub fn line(text: &str) {
     let _ = writeln!(err, "{}", text);
 }
 
+/// What to say if the run is cancelled now (Ctrl-C, SIGTERM), such as
+/// where a half-made copy was left: the process exits without unwinding,
+/// so the command can't say it itself.
+static ON_CANCEL: Mutex<Option<String>> = Mutex::new(None);
+
+/// Set (or clear, with `None`) what to say if the run is cancelled now.
+pub fn on_cancel(note: Option<String>) {
+    *ON_CANCEL.lock().unwrap_or_else(|e| e.into_inner()) = note;
+}
+
+/// What the run asked to be said if cancelled now.
+pub fn cancel_note() -> Option<String> {
+    ON_CANCEL.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 #[macro_export]
 macro_rules! detail {
     ($($arg:tt)*) => {

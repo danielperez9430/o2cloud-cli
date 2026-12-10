@@ -5,13 +5,17 @@ use super::*;
 // ------------------------------------------------------------------
 
 /// Copy a file into a folder on the server (nothing is downloaded),
-/// optionally under a new name.
+/// optionally under a new name; with `recursive`, also a folder with
+/// everything in it (`copy_folder`), `jobs` files at a time.
+#[allow(clippy::too_many_arguments)]
 pub async fn copy_item(
     client: &O2Client,
     auth: &AuthConfig,
     source: &str,
     destination: &str,
     new_name: Option<&str>,
+    recursive: bool,
+    jobs: usize,
     json: bool,
 ) -> Result<(), O2Error> {
     let new_name = new_name.map(validate_name).transpose()?;
@@ -24,7 +28,26 @@ pub async fn copy_item(
 
     let item = match resolve_item(source, &folders, &folder_name, &media)? {
         Item::File(item) => item,
-        Item::Folder(_) => return Err(folder_unsupported("Copying")),
+        Item::Folder(id) if recursive => {
+            return copy_folder(
+                client,
+                auth,
+                id,
+                &folders,
+                &folder_name,
+                destination,
+                new_name,
+                jobs,
+                json,
+            )
+            .await
+        }
+        Item::Folder(id) => {
+            return Err(O2Error::Invalid(format!(
+                "{}/ is a folder: use -r to copy it with everything in it",
+                resolve_path(id, &folder_name, &folders).trim_end_matches('/')
+            )))
+        }
         Item::Parts(base, parts) => {
             let dest_id = resolve_target(Some(destination.to_string()), &folders, &folder_name)?;
             let dest_path = resolve_path(dest_id, &folder_name, &folders);
@@ -111,6 +134,253 @@ pub async fn copy_item(
             "path": to,
             "folderid": dest_id,
             "source_ids": [item.id],
+        }));
+    }
+    Ok(())
+}
+
+/// Folders `cp -r` creates at the same time (one level at a time).
+const COPY_FOLDERS_AT_ONCE: usize = 4;
+
+/// Copy folder `source` with everything in it into the folder
+/// `destination` names, as `new_name` or its own name: its folders are
+/// created a level at a time, and each file is copied on the server,
+/// `jobs` at a time (nothing is downloaded).
+///
+/// O2 Cloud has a copy of its own for folders (`POST
+/// /sapi/media/folder?action=copy`), but it isn't used: checked live
+/// (2026-12-10), after a few copies it answers "Folder copied
+/// successfully" having made the folders and none of the files, and
+/// goes on so for every folder, while files copied one by one still are.
+///
+/// Half a copy is no copy: if a folder or file fails, the copy so far
+/// goes to the trash, and the error says so.
+#[allow(clippy::too_many_arguments)]
+async fn copy_folder(
+    client: &O2Client,
+    auth: &AuthConfig,
+    source: u64,
+    folders: &[crate::api::FolderEntry],
+    folder_name: &HashMap<u64, String>,
+    destination: &str,
+    new_name: Option<&str>,
+    jobs: usize,
+    json: bool,
+) -> Result<(), O2Error> {
+    use futures_util::StreamExt;
+
+    let from = resolve_path(source, folder_name, folders);
+    let from = from.trim_end_matches('/');
+    if folders.iter().any(|f| f.id == source && f.name == "/") {
+        return Err(O2Error::Invalid(
+            "the root folder can't be copied: it would copy the whole account into itself".into(),
+        ));
+    }
+    let dest_id = resolve_target(Some(destination.to_string()), folders, folder_name)?;
+    let dest_path = resolve_path(dest_id, folder_name, folders);
+    let subtree = super::upload_dir::subtree_folders(folders, source);
+    if subtree.contains(&dest_id) {
+        return Err(O2Error::Invalid(format!(
+            "{}/ can't be copied into itself ({})",
+            from, dest_path
+        )));
+    }
+    let own_name = folder_name.get(&source).cloned().unwrap_or_default();
+    let name = crate::util::composed(new_name.unwrap_or(&own_name)).into_owned();
+    if name.trim().is_empty() {
+        return Err(O2Error::Invalid(format!(
+            "{}/ has no name; give the copy one with --name",
+            from
+        )));
+    }
+    if let Some(problem) = crate::api::folder_name_problem(&name) {
+        return Err(O2Error::Invalid(format!(
+            "the copy can't be named '{}': {}",
+            name, problem
+        )));
+    }
+    let to = join_path(&dest_path, &name);
+    if let Some(f) = find_folder_entry(folders, &name, dest_id, false) {
+        return Err(O2Error::Conflict(format!(
+            "{} already has a folder named '{}' (id:{}); use --name to give the copy another name",
+            dest_path, f.name, f.id
+        )));
+    }
+    // The folders inside it, each after its parent (`subtree_folders`
+    // goes level by level): they must be creatable as they are named.
+    let level_of = |id: u64| super::upload_dir::folder_level(id, folders);
+    let source_level = level_of(source);
+    let mut levels: std::collections::BTreeMap<usize, Vec<&crate::api::FolderEntry>> =
+        Default::default();
+    for id in subtree.iter().skip(1) {
+        let Some(f) = folders.iter().find(|f| f.id == *id) else {
+            continue;
+        };
+        if let Some(problem) = crate::api::folder_name_problem(&f.name).or_else(|| {
+            f.name
+                .trim()
+                .is_empty()
+                .then(|| "it has no name".to_string())
+        }) {
+            return Err(O2Error::Invalid(format!(
+                "{}/ can't be copied: {}",
+                resolve_path(f.id, folder_name, folders).trim_end_matches('/'),
+                problem
+            )));
+        }
+        levels
+            .entry(level_of(f.id) - source_level)
+            .or_default()
+            .push(f);
+    }
+    let deepest = level_of(dest_id) + 1 + levels.keys().max().copied().unwrap_or(0);
+    if deepest > crate::api::MAX_FOLDER_LEVEL {
+        return Err(O2Error::Invalid(format!(
+            "the copy would have folders {} levels below the root, and {} takes up to {}",
+            deepest,
+            crate::service::name(),
+            crate::api::MAX_FOLDER_LEVEL
+        )));
+    }
+    if let Some(problem) = folder_room_problem(client, auth, folders, subtree.len()).await {
+        return Err(O2Error::Invalid(problem));
+    }
+
+    // The files, uploads of the last minutes included: one not listed
+    // yet in a folder being copied would be left out.
+    let (media, _) = client.get_all_media_settled(auth, SETTLE_WAIT).await?;
+    if let Some(id) = subtree
+        .iter()
+        .find(|id| crate::cache::provisional_in(&auth.msisdn, **id))
+    {
+        return Err(O2Error::Invalid(format!(
+            "files uploaded to {} moments ago still aren't listed, and the copy would lack \
+             them: run it again in a few minutes",
+            resolve_path(*id, folder_name, folders)
+        )));
+    }
+    let in_tree: HashSet<u64> = subtree.iter().copied().collect();
+    let files: Vec<&crate::api::MediaItem> = media
+        .iter()
+        .filter(|m| m.folderid.is_some_and(|f| in_tree.contains(&f)))
+        .collect();
+    let bytes: u64 = files.iter().map(|m| m.size.unwrap_or(0)).sum();
+    crate::output::start(Some(files.len() as u64), Some(bytes));
+    crate::info!(
+        "→ Copying {}/ ({}, {} in {}) to {}/...",
+        from,
+        plural(files.len(), "file", "files"),
+        format_size(bytes),
+        plural(subtree.len(), "folder", "folders"),
+        to
+    );
+
+    let top = client.create_folder(&name, dest_id, auth).await?;
+    if json {
+        crate::output::item(&serde_json::json!({
+            "kind": "folder", "action": "created", "ids": [top], "name": name,
+            "path": to, "folderid": dest_id, "source_ids": [source],
+        }));
+    }
+    crate::ui::on_cancel(Some(format!(
+        "The copy so far is left in {}/: move it to the trash with `o2cloud rm -r folder:{}`",
+        to, top
+    )));
+    let mut made: HashMap<u64, (u64, String)> = HashMap::from([(source, (top, to.clone()))]);
+    let mut copied = 0usize;
+    let bar = crate::ui::start("Copying", files.len() as u64, bytes);
+    let result: Result<(), O2Error> = async {
+        for level in levels.values() {
+            let made_now = &made;
+            let mut created = futures_util::stream::iter(level.iter().map(|f| async move {
+                let (parent, parent_path) = &made_now[&f.parentid];
+                let id = client.create_folder(&f.name, *parent, auth).await;
+                (*f, *parent, join_path(parent_path, &f.name), id)
+            }))
+            .buffer_unordered(COPY_FOLDERS_AT_ONCE);
+            let mut new = Vec::new();
+            while let Some((f, parent, path, id)) = created.next().await {
+                let id = id.map_err(|e| e.map_message(|m| format!("creating {}/: {}", path, m)))?;
+                crate::detail!("  📁 {}/ (created id:{})", path, id);
+                if json {
+                    crate::output::item(&serde_json::json!({
+                        "kind": "folder", "action": "created", "ids": [id], "name": f.name,
+                        "path": path, "folderid": parent, "source_ids": [f.id],
+                    }));
+                }
+                new.push((f.id, (id, path)));
+            }
+            drop(created);
+            made.extend(new);
+        }
+        let made = &made;
+        let mut copies = futures_util::stream::iter(files.iter().map(|m| async move {
+            let (parent, parent_path) = &made[&m.folderid.unwrap_or_default()];
+            let id = client.copy_file(m.id, *parent, None, auth).await;
+            (*m, *parent, parent_path, id)
+        }))
+        .buffer_unordered(jobs.max(1));
+        while let Some((m, parent, parent_path, id)) = copies.next().await {
+            let name = m.name.as_deref().unwrap_or("?");
+            let path = join_path(parent_path, name);
+            let id = id.map_err(|e| e.map_message(|msg| format!("copying {}: {}", path, msg)))?;
+            copied += 1;
+            let size = m.size.unwrap_or(0);
+            crate::ui::count_bytes(size);
+            crate::ui::file_done(size, true);
+            crate::detail!("  ✓ {} (id:{})", path, id);
+            if json {
+                crate::output::item(&serde_json::json!({
+                    "kind": "file", "action": "copied", "ids": [id], "name": name,
+                    "path": path, "folderid": parent, "size": size, "source_ids": [m.id],
+                }));
+            }
+        }
+        Ok(())
+    }
+    .await;
+    drop(bar);
+
+    if let Err(e) = result {
+        // Copies under way when it failed were dropped: the server may
+        // still make them, inside the folder that goes to the trash.
+        let undone = match client.delete_folder(top, auth).await {
+            Ok(()) => format!(
+                "; the copy so far ({} of {} files) was moved to the trash",
+                copied,
+                files.len()
+            ),
+            Err(_) => format!(
+                "; the copy so far ({} of {} files) is left in {}/: move it to the trash with \
+                 `o2cloud rm -r folder:{}`",
+                copied,
+                files.len(),
+                to,
+                top
+            ),
+        };
+        crate::ui::on_cancel(None);
+        return Err(e.map_message(|m| format!("{}{}", m, undone)));
+    }
+    crate::ui::on_cancel(None);
+    crate::info!(
+        "✓ Copied {}/ → {}/ (id:{}): {}, {} in {}",
+        from,
+        to,
+        top,
+        plural(files.len(), "file", "files"),
+        format_size(bytes),
+        plural(subtree.len(), "folder", "folders")
+    );
+    if json {
+        crate::output::summary(serde_json::json!({
+            "ids": [top],
+            "path": to,
+            "folderid": dest_id,
+            "source_ids": [source],
+            "folders": subtree.len(),
+            "files": files.len(),
+            "bytes": bytes,
         }));
     }
     Ok(())
