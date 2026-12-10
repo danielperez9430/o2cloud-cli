@@ -144,7 +144,7 @@ $ o2cloud upload-dir ./holidays --folder 12345678
 | 🚫 `unshare <folder or link ID>` | Remove a folder's public link, or any link by the ID `shares` shows |
 | 📁 `mkdir <folder>` | Create a folder (`-p` to create missing parents too) |
 | 📦 `mv <file or folder> <folder>` | Move a file or folder to another folder |
-| 📑 `cp <file> <folder>` | Copy a file on the server (`--name` to name the copy) |
+| 📑 `cp <file> <folder>` | Copy a file on the server (`--name` to name the copy; `-r` for a folder and everything in it, `-j` files at a time) |
 | ✏️ `rename <file or folder> <name>` | Rename a file or folder |
 | 🩹 `fix <file or folder>` | Find local files whose extension doesn't match what they are, and JPEGs O2 Cloud can't read (`--apply` fixes them) |
 | 🗂️ `media <kind>` | List the account's `photos`, `videos`, `music` or `documents`, wherever they are |
@@ -301,6 +301,7 @@ o2cloud rename /Documents/notes.pdf notes-2024.pdf
 o2cloud rename /Archive/2024 Photos-2024
 o2cloud cp /Documents/notes.pdf /Backup                  # copy, on the server
 o2cloud cp /Documents/notes.pdf /Backup --name old.pdf   # with another name
+o2cloud cp -r /Photos/2024 /Backup                       # a folder, with everything in it
 
 o2cloud rm /Documents/notes-2024.pdf    # a file
 o2cloud rm /Photos/old -r               # a folder and its contents (asks first)
@@ -340,7 +341,7 @@ o2cloud fix ./photos --apply    # rename them and repair the JPEGs, keeping thei
 - **New uploads take up to a minute to show up** in listings. Their IDs work right away.
 - **Many photos go faster with `-j`**: O2 Cloud processes each photo before it answers (about a second each), so `upload` and `upload-dir` send 4 at a time (`-j 4`, up to 8; `-j 1` one after another). In our test, 24 photos of about 9 MB took 38 s with `-j 1` and 8.5 s with `-j 8` (files O2 Cloud doesn't process went from 18 s to 5 s).
 - **`--bwlimit 10M`** caps how fast a run uploads or downloads, as rsync's does (in bytes a second: `10M` is about 84 Mbit/s; with `-j`, the transfers share it).
-- **Not supported yet:** unsharing a file, and copying folders. Use the website for those.
+- **`cp -r` copies a folder on the server**, nothing downloaded: it creates the folders, then copies the files 4 at a time (`-j`, up to 8; about 12 files a second in our test). It refuses a copy into the folder itself, one whose name is taken there (`--name` gives it another), and one that wouldn't fit the folder limit or the 20 levels. If a file fails, the copy so far goes to the trash; cut short with Ctrl-C, it says where the copy so far is. O2 Cloud's own folder copy isn't used: in our tests, after a few copies it answered that it had copied the folder having made its folders and none of its files.
 
 <details>
 <summary><b>⬆️ Uploading: files already there, <code>--update</code> and conflicts</b></summary>

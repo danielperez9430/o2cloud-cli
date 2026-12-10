@@ -2,6 +2,29 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.7.0] — 2026-12-10
+
+### Added
+- `cp -r` copies a folder with everything in it, on the server (nothing is
+  downloaded): it creates the folders a level at a time, then copies each
+  file into its folder's copy, `-j` at a time (4 by default, up to 8).
+  Before anything it refuses a copy into the folder itself or a subfolder,
+  of the root, under a name taken there (`--name` gives another), beyond
+  the 20 levels or the 10,000 folders, and of a folder holding one that
+  can't be created again (one O2 Cloud keeps with no name); it waits for
+  files uploaded to it moments ago to be listed. If a folder or file
+  fails, the copy so far goes to the trash; Ctrl-C says where the copy so
+  far is left. O2 Cloud's own folder copy (`/sapi/media/folder?action=copy`)
+  isn't used: checked live, after a few copies it answers "Folder copied
+  successfully" having made the folders and none of the files.
+
+### Changed
+- `cp` of a folder without `-r` says to use `-r`, instead of that copying
+  folders isn't supported.
+
+### Fixed
+- The README said unsharing a file wasn't supported; it has been since 2.2.0.
+
 ## [2.6.0] — 2026-12-10
 
 ### Added

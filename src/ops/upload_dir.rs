@@ -337,24 +337,11 @@ pub async fn upload_dir(
         root_parent,
         &twins,
     );
-    if new_folders > 0 {
-        let live = existing_folders.iter().filter(|f| f.name != "/").count();
-        // Only as much of the trash as could make the difference.
-        let room = crate::api::MAX_FOLDERS.saturating_sub(live + new_folders);
-        let trashed = if live + new_folders > crate::api::MAX_FOLDERS {
-            0
-        } else {
-            client
-                .trash_folders_at_least(room + 1, auth)
-                .await
-                .unwrap_or(0)
-        };
-        if let Some(problem) = folder_limit_problem(live, trashed, new_folders) {
-            if !opts.dry_run {
-                return Err(O2Error::Invalid(problem));
-            }
-            crate::warn!("⚠ {}", problem);
+    if let Some(problem) = folder_room_problem(client, auth, &existing_folders, new_folders).await {
+        if !opts.dry_run {
+            return Err(O2Error::Invalid(problem));
         }
+        crate::warn!("⚠ {}", problem);
     }
     // --delete also takes the extra copies of a file there more than once
     // under its name; not when it holds back (two local names O2 Cloud

@@ -144,7 +144,7 @@ $ o2cloud upload-dir ./vacaciones --folder 12345678
 | 🚫 `unshare <carpeta o ID de enlace>` | Quita el enlace público de una carpeta, o cualquier enlace por el ID que muestra `shares` |
 | 📁 `mkdir <carpeta>` | Crea una carpeta (`-p` para crear también las que falten por encima) |
 | 📦 `mv <archivo o carpeta> <carpeta>` | Mueve un archivo o carpeta a otra carpeta |
-| 📑 `cp <archivo> <carpeta>` | Copia un archivo en el servidor (`--name` para darle otro nombre) |
+| 📑 `cp <archivo> <carpeta>` | Copia un archivo en el servidor (`--name` para darle otro nombre; `-r` para una carpeta con todo lo que tiene, `-j` archivos a la vez) |
 | ✏️ `rename <archivo o carpeta> <nombre>` | Renombra un archivo o carpeta |
 | 🩹 `fix <archivo o carpeta>` | Busca archivos locales cuya extensión no coincide con lo que son, y JPEG que O2 Cloud no puede leer (`--apply` los arregla) |
 | 🗂️ `media <tipo>` | Lista las `photos`, `videos`, `music` o `documents` de la cuenta, estén donde estén |
@@ -301,6 +301,7 @@ o2cloud rename /Documentos/notas.pdf notas-2024.pdf
 o2cloud rename /Archivo/2024 Fotos-2024
 o2cloud cp /Documentos/notas.pdf /Copias                 # copia, en el servidor
 o2cloud cp /Documentos/notas.pdf /Copias --name vieja.pdf    # con otro nombre
+o2cloud cp -r /Fotos/2024 /Copias                        # una carpeta, con todo lo que tiene
 
 o2cloud rm /Documentos/notas-2024.pdf   # un archivo
 o2cloud rm /Fotos/viejas -r             # una carpeta y su contenido (pregunta antes)
@@ -340,7 +341,7 @@ o2cloud fix ./fotos --apply     # los renombra y repara los JPEG, conservando su
 - **Lo recién subido tarda hasta un minuto en aparecer** en los listados. Sus IDs funcionan al momento.
 - **Muchas fotos van más rápido con `-j`**: O2 Cloud procesa cada foto antes de responder (cerca de un segundo cada una), así que `upload` y `upload-dir` envían 4 a la vez (`-j 4`, hasta 8; `-j 1`, una detrás de otra). En nuestra prueba, 24 fotos de unos 9 MB tardaron 38 s con `-j 1` y 8,5 s con `-j 8` (los archivos que O2 Cloud no procesa pasaron de 18 s a 5 s).
 - **`--bwlimit 10M`** limita la velocidad de subida o descarga, como el de rsync (en bytes por segundo: `10M` son unos 84 Mbit/s; con `-j`, las transferencias se lo reparten).
-- **Aún no se puede:** dejar de compartir un archivo ni copiar carpetas. Para eso, usa la web.
+- **`cp -r` copia una carpeta en el servidor**, sin descargar nada: crea las carpetas y luego copia los archivos de 4 en 4 (`-j`, hasta 8; unos 12 archivos por segundo en nuestra prueba). No copia una carpeta dentro de sí misma, ni con un nombre que ya esté en el destino (`--name` le da otro), ni si no cabría en el límite de carpetas o de 20 niveles. Si falla un archivo, lo copiado hasta entonces va a la papelera; si la cortas con Ctrl-C, dice dónde quedó la copia a medias. No se usa la copia de carpetas de O2 Cloud: en nuestras pruebas, tras unas cuantas copias respondía que había copiado la carpeta, pero solo creaba sus carpetas, sin ningún archivo.
 
 <details>
 <summary><b>⬆️ Subir: archivos que ya están, <code>--update</code> y conflictos</b></summary>

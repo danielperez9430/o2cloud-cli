@@ -105,7 +105,14 @@ fn guarded<T>(open: impl FnOnce() -> Result<T, O2Error>) -> Result<T, O2Error> {
 /// Decide what to do with a navigation: `None` lets it through; `Some`
 /// means the login finished, successfully (`code`, `state`) or not.
 pub(crate) fn classify_redirect(url: &str) -> Option<Result<(String, String), String>> {
-    let service = crate::service::current();
+    classify_redirect_for(crate::service::current(), url)
+}
+
+/// `classify_redirect` for `service`, whichever this run's is.
+fn classify_redirect_for(
+    service: crate::service::Service,
+    url: &str,
+) -> Option<Result<(String, String), String>> {
     if url.starts_with(service.login_error_url()) {
         return Some(Err(format!("Login was rejected by {}", service.name())));
     }
@@ -155,14 +162,14 @@ mod tests {
 
     #[test]
     fn classify_redirect_matches_each_services_clientoauth() {
-        use crate::service::{self, Service};
+        use crate::service::Service;
         // The app-login redirect is on the service's own cloud host; the
-        // other service's must not be taken for it.
+        // other service's must not be taken for it. Without changing this
+        // run's service: other tests running meanwhile read it.
         for s in [Service::Movistar, Service::O2] {
-            service::choose(s);
             let ok = format!("{}?code=abc&state=xyz", s.oidc_redirect_uri());
             assert_eq!(
-                classify_redirect(&ok),
+                classify_redirect_for(s, &ok),
                 Some(Ok(("abc".into(), "xyz".into()))),
                 "{}",
                 s.name()
@@ -173,9 +180,8 @@ mod tests {
                 Service::O2
             };
             let wrong = format!("{}?code=abc&state=xyz", other.oidc_redirect_uri());
-            assert_eq!(classify_redirect(&wrong), None, "{}", s.name());
+            assert_eq!(classify_redirect_for(s, &wrong), None, "{}", s.name());
         }
-        service::choose(Service::O2); // back to the default for other tests
     }
 
     #[test]

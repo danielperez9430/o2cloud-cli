@@ -105,7 +105,7 @@ For commands that act on files, how many there were (`files`), a count for each 
 | `share` | one `link`, `action` `shared`, with `url`, `path`, `target_kind` and `target_ids` | |
 | `unshare` | each `link` removed, `action` `unshared`, with `target_kind` | |
 | `mkdir` | each folder of the path, `action` `created`/`exists` | `created` |
-| `cp` | the copy, `action` `copied`, with `source_ids` | |
+| `cp` | the copy, `action` `copied`, with `source_ids`; with `-r` (2.7), each folder made, `action` `created`, then each file, `action` `copied`, with `size`, both with `source_ids` | with `-r`: `ids` and `path` (the copy), `folderid`, `source_ids`, `folders`, `files`, `bytes` |
 | `mv`, `rename` | the item where it is now, `action` `moved`/`renamed`, with `from` (`path`, `name`); `skipped` (`reason` `same`) if it already was | |
 | `rm` | each target, `action` `deleted`, or `failed` with `target` (as given) and `error`; a folder that failed partway (`rm -r`, 2.4): `kind: "folder"`, `action: "failed"`, `ids`, `name`, `path`, `trashed` (`files`, `folders`: what went to the trash before it failed) and `error`, and the run ends `partial_failure` (6) | `deleted`, `failed` |
 | `upload`, `upload-zip` | each file, the same for one as for several: `action`, `reason`, `ids`, `name`, `path`, `folderid`, `local`, `size`, and `sha256`, `replaced`, `duplicates`, `duplicates_trashed`, `modified` and `existing` (`ids`, `size`, `modified`: what was already there, on a conflict) as they apply | `files`, `uploaded`, `updated`, `skipped`, `conflict`, `failed`, `bytes`; `upload-zip` adds `zip` (`local`, `size`, `kept`) |

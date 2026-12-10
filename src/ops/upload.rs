@@ -2195,6 +2195,33 @@ pub(super) fn folders_to_create(
     created.len()
 }
 
+/// Why `new` more folders won't fit in the account, whose folders are
+/// `folders`, if they won't. The trash counts too: only the folders it
+/// lists are known (what is inside them counts as well, so this can only
+/// say too few), and only as much of it is asked for as could make the
+/// difference.
+pub(super) async fn folder_room_problem(
+    client: &O2Client,
+    auth: &AuthConfig,
+    folders: &[crate::api::FolderEntry],
+    new: usize,
+) -> Option<String> {
+    if new == 0 {
+        return None;
+    }
+    let live = folders.iter().filter(|f| f.name != "/").count();
+    let room = crate::api::MAX_FOLDERS.saturating_sub(live + new);
+    let trashed = if live + new > crate::api::MAX_FOLDERS {
+        0
+    } else {
+        client
+            .trash_folders_at_least(room + 1, auth)
+            .await
+            .unwrap_or(0)
+    };
+    folder_limit_problem(live, trashed, new)
+}
+
 /// Why an upload needing `new` folders won't fit in an account with
 /// `live` folders and at least `trashed` in the trash, if it won't.
 pub(super) fn folder_limit_problem(live: usize, trashed: usize, new: usize) -> Option<String> {
@@ -2212,7 +2239,7 @@ pub(super) fn folder_limit_problem(live: usize, trashed: usize, new: usize) -> O
     };
     Some(format!(
         "this needs {} new folder(s), but the account has {} folder(s){} and {cloud} allows \
-         {} in all (FOL-1035): it would stop when it reached them. Upload fewer folders at a \
+         {} in all (FOL-1035): it would stop when it reached them. Take fewer folders at a \
          time, or make room",
         new,
         live,

@@ -564,9 +564,3 @@ pub(super) fn file_path(
         format!("{}/{}", dir, name)
     }
 }
-
-/// Error for operations the web client does differently for folders and
-/// that the CLI doesn't support yet.
-pub(super) fn folder_unsupported(what: &str) -> O2Error {
-    O2Error::Invalid(format!("{} folders isn't supported yet (only files)", what))
-}
