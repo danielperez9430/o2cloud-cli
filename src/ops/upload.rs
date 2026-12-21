@@ -6,9 +6,16 @@ use super::*;
 
 /// Largest file O2 Cloud takes in one upload: the server announces it as
 /// `sapi.upload.max-size-in-mb` (4096) in `/sapi/system/information`.
-/// Larger files go up in parts of `DEFAULT_PART_SIZE`, which leaves a
-/// margin in case the limit counts the whole request, not just the file.
 pub(super) const MAX_UPLOAD_MB: u64 = 4096;
+/// Files up to this size go up whole: O2 Cloud's limit, which counts the
+/// file, not the whole request (checked live: a file of exactly 4 GiB
+/// goes up, one byte more is refused). Until 2.7.0 files went up in parts
+/// from `DEFAULT_PART_SIZE` on, so a file of 4 GiB from `split -b 4G`
+/// went up in two (#113).
+pub const MAX_WHOLE_SIZE: u64 = MAX_UPLOAD_MB * 1024 * 1024;
+/// The size of the parts larger files go up in. Smaller than the limit:
+/// it is what tells this CLI's parts from someone's own `x.001`… (see
+/// `download::made_by_cli`), so it can't change.
 pub const DEFAULT_PART_SIZE: u64 = (MAX_UPLOAD_MB - 96) * 1024 * 1024;
 
 /// Most parts a file is split into (`name.001` … `name.999`).
@@ -27,6 +34,9 @@ pub struct UploadOptions {
     /// so `cat name.0* > name` joins them too); `download name` joins
     /// them. At least 2.
     pub part_size: u64,
+    /// Files up to this size go up whole (`MAX_WHOLE_SIZE`; with
+    /// `--part-size`, that size). At least `part_size`.
+    pub whole_max: u64,
     /// `upload-dir --update`: also upload the files that changed locally
     /// (see `decide`), replacing the cloud's copy.
     pub update: bool,
@@ -210,7 +220,7 @@ pub(super) fn decide(
     if !opts.skip_existing {
         return Decision::New;
     }
-    let Ok(pieces) = upload_pieces(name, size, opts.part_size) else {
+    let Ok(pieces) = file_pieces(name, size, folder, existing, opts) else {
         return Decision::New;
     };
     // The whole file and its parts in the cloud, by part number.
@@ -504,9 +514,43 @@ pub(super) fn existing_files(media: &[crate::api::MediaItem]) -> ExistingFiles {
     existing
 }
 
+/// The pieces the file `name` (`size` bytes) goes up as in `folder`, as
+/// `upload_pieces` makes them with `opts`; but a file that would now go
+/// up whole and that the folder has in parts of this CLI's, with no whole
+/// copy, stays in parts: one between `DEFAULT_PART_SIZE` and
+/// `MAX_WHOLE_SIZE`, which went up in parts until 2.7.0 (#113). So it is
+/// found as up already (or resumed), not uploaded again whole next to its
+/// parts.
+pub(super) fn file_pieces(
+    name: &str,
+    size: u64,
+    folder: u64,
+    existing: &ExistingFiles,
+    opts: &UploadOptions,
+) -> Result<Vec<(String, u64, u64)>, O2Error> {
+    let pieces = upload_pieces(name, size, opts.whole_max, opts.part_size)?;
+    if pieces.len() > 1 || size <= opts.part_size {
+        return Ok(pieces);
+    }
+    let whole_there = existing
+        .get(&(folder, name.to_string()))
+        .is_some_and(|f| !f.is_empty());
+    let first_part = existing
+        .parts_of(folder, name)
+        .first()
+        .filter(|(n, _)| *n == 1)
+        .and_then(|(_, f)| f.iter().map(|(s, _)| *s).max());
+    let in_parts =
+        first_part.is_some_and(|s| super::download::cli_part_size(s, Some(opts.part_size)));
+    if in_parts && !whole_there {
+        return upload_pieces(name, size, opts.part_size, opts.part_size);
+    }
+    Ok(pieces)
+}
+
 /// The pieces a file of `size` bytes is uploaded as: `(name, offset,
 /// length)`. One piece under the file's own name if it fits in
-/// `part_size`, else `name.001`, `name.002`, …
+/// `whole_max`, else `name.001`, `name.002`, … of `part_size`.
 ///
 /// The last part is always smaller than the others: that is how
 /// `download` tells a complete set from one whose last parts are missing
@@ -515,9 +559,10 @@ pub(super) fn existing_files(media: &[crate::api::MediaItem]) -> ExistingFiles {
 pub(super) fn upload_pieces(
     name: &str,
     size: u64,
+    whole_max: u64,
     part_size: u64,
 ) -> Result<Vec<(String, u64, u64)>, O2Error> {
-    if size <= part_size {
+    if size <= whole_max.max(part_size) {
         // In one piece, its own name is what the server sees (parts are
         // `name.001`…, which it takes).
         if let Some(reason) = crate::api::upload_name_problem(name) {
@@ -644,7 +689,7 @@ pub(super) fn repeated_parts_problem(
     existing: &ExistingFiles,
     opts: &UploadOptions,
 ) -> Option<String> {
-    let pieces = upload_pieces(name, size, opts.part_size).ok()?;
+    let pieces = file_pieces(name, size, folder_id, existing, opts).ok()?;
     let there = existing.parts_of(folder_id, name);
     if pieces.len() < 2 || !there.iter().any(|(_, found)| found.len() > 1) {
         return None;
@@ -1173,7 +1218,7 @@ pub(super) fn is_empty_image(name: &str, size: u64) -> bool {
 }
 
 /// Upload the local file `path` (`size` bytes) to `folder_id` as `name`,
-/// in parts if it is larger than `opts.part_size`. `existing` must list
+/// in parts if it is larger than `opts.whole_max`. `existing` must list
 /// the folder's files if `opts.skip_existing` is set or the file is split
 /// (see `needs_listing`): with `opts.skip_existing`, pieces already there
 /// are skipped.
@@ -1191,7 +1236,7 @@ pub(super) async fn upload_local_file(
     done: &mut Vec<u64>,
     label: Option<&str>,
 ) -> Result<Uploaded, O2Error> {
-    let pieces = upload_pieces(name, size, opts.part_size)?;
+    let pieces = file_pieces(name, size, folder_id, existing, opts)?;
     // How `-v` names a piece: `upload-dir` gives the path inside its
     // folder, so two files of one name in two folders can be told apart.
     let shown = |piece: &str| match (label, piece.strip_prefix(name)) {
@@ -1219,13 +1264,22 @@ pub(super) async fn upload_local_file(
             opts.skip_existing,
             local_ms,
         )?;
-        crate::detail!(
-            "  {} is larger than {}: uploading it in {} parts ({}.001 …)",
-            name,
-            format_size(opts.part_size),
-            pieces.len(),
-            name
-        );
+        if size > opts.whole_max {
+            crate::detail!(
+                "  {} is larger than {}: uploading it in {} parts ({}.001 …)",
+                name,
+                format_size(opts.whole_max),
+                pieces.len(),
+                name
+            );
+        } else {
+            crate::detail!(
+                "  {} is in {} parts in the cloud already ({}.001 …): kept so",
+                name,
+                pieces.len(),
+                name
+            );
+        }
     }
 
     // The date sent with each piece (whole seconds), to know it again.
@@ -2327,7 +2381,7 @@ pub(super) fn fix_names(entries: &[(PathBuf, bool)], given: &[PathBuf], apply: b
             continue;
         };
         let stored = crate::util::o2_renamed(&name, *is_dir).unwrap_or_default();
-        if !is_dir && std::fs::metadata(path).is_ok_and(|m| m.len() > DEFAULT_PART_SIZE) {
+        if !is_dir && std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_WHOLE_SIZE) {
             crate::detail!(
                 "  = {}: left as it is; it goes up in parts, whose names {cloud} keeps",
                 path.display(),
@@ -2832,6 +2886,51 @@ pub(super) fn rewrite_keeping_date(path: &Path, original: &[u8]) -> Result<(), O
     Ok(result?)
 }
 
+/// `media` (the listing of `folder_id`) with what this CLI uploaded there
+/// in the last few minutes that it doesn't show yet and that wasn't
+/// deleted since (the change log says). The folder's listing can lag
+/// behind the change log: then nothing is pending in the cache any more,
+/// but the folder's listing still lacks it, and a file (or the parts of
+/// one) sent a moment ago was sent again as a new copy (#113).
+pub(super) async fn with_recent_uploads(
+    client: &O2Client,
+    auth: &AuthConfig,
+    folder_id: u64,
+    mut media: Vec<crate::api::MediaItem>,
+) -> Result<Vec<crate::api::MediaItem>, O2Error> {
+    let recent: Vec<(u64, crate::cache::CachedItem)> =
+        crate::cache::recent_in(&auth.msisdn, folder_id)
+            .into_iter()
+            .filter(|(_, r)| !media.iter().any(|m| m.id == r.id))
+            .collect();
+    let Some(first) = recent.iter().map(|(at, _)| *at).min() else {
+        return Ok(media);
+    };
+    // A margin for the difference between this clock and the server's.
+    let from = first.saturating_sub(300) * 1000;
+    let deleted: HashSet<u64> = client
+        .deleted_since(from, auth)
+        .await?
+        .into_iter()
+        .collect();
+    crate::log::debug(
+        "listing",
+        "recent uploads not listed in the folder yet",
+        serde_json::json!({
+            "folder": folder_id,
+            "ids": recent.iter().map(|(_, r)| r.id).collect::<Vec<_>>(),
+            "deleted": recent.iter().filter(|(_, r)| deleted.contains(&r.id)).map(|(_, r)| r.id).collect::<Vec<_>>(),
+        }),
+    );
+    media.extend(
+        recent
+            .iter()
+            .filter(|(_, r)| !deleted.contains(&r.id))
+            .map(|(_, r)| crate::api::MediaItem::from_cached(r)),
+    );
+    Ok(media)
+}
+
 /// Whether uploading needs the cloud's file listing: to skip what is
 /// already there, or to check for old parts before a split upload.
 pub(super) fn needs_listing(opts: &UploadOptions, largest_file: u64) -> bool {
@@ -2906,7 +3005,7 @@ pub async fn upload_file(
     }
     // A name O2 Cloud changes: never found again by it (in parts, the
     // parts' names are kept as they are).
-    if size <= opts.part_size {
+    if size <= opts.whole_max {
         if let Some(stored) = crate::util::o2_renamed(&name, false) {
             crate::warn!(
                 "  ⚠ {}: {cloud} keeps it as {}, so it won't find it again under its name and \
@@ -2937,7 +3036,10 @@ pub async fn upload_file(
                 .filter(|m| m.folderid == Some(folder_id))
                 .cloned()
                 .collect(),
-            None => client.get_folder_media(folder_id, auth).await?,
+            None => {
+                let media = client.get_folder_media(folder_id, auth).await?;
+                with_recent_uploads(client, auth, folder_id, media).await?
+            }
         };
         let mdates: HashMap<u64, u64> = media
             .iter()

@@ -2,6 +2,23 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.7.1] — 2026-12-21
+
+### Fixed
+- A file of exactly 4 GiB (4,294,967,296 bytes, as `split -b 4G` makes
+  them) went up in two parts, as files went up in parts from 4,000 MiB
+  on (#113). Files now go up whole up to O2 Cloud's limit, 4 GiB, and
+  in parts of 4,000 MiB only above it (checked live on O2 Cloud and
+  Movistar Cloud: a file of exactly 4 GiB goes up whole, one byte more is
+  refused). A file between 4,000 MiB and 4 GiB that an earlier version
+  uploaded in parts stays so: found as up already, or resumed in parts,
+  not uploaded again whole next to them.
+- `upload` run again right after an upload could send a file (or the
+  parts of one) again, as a new copy: the folder's listing can show a
+  new upload later than the change log, and only the change log was
+  waited for. What this CLI uploaded to the folder in the last minutes
+  now counts as there (unless deleted since).
+
 ## [2.7.0] — 2026-12-10
 
 ### Added

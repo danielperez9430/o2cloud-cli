@@ -161,7 +161,7 @@ pub async fn upload_dir(
         }
     }
     let file_count = entries.iter().filter(|(_, is_dir)| !is_dir).count();
-    renamed_by_o2_warnings(local_dir, &entries, opts.part_size);
+    renamed_by_o2_warnings(local_dir, &entries, opts.whole_max);
 
     // --delete: what the cloud folder has that the directory doesn't,
     // worked out before anything is uploaded, so a plan beyond the limit
@@ -676,7 +676,7 @@ pub async fn upload_dir(
                         if let (Decision::Resume | Decision::Unchanged, Some(folder)) =
                             (decision, parent_o2)
                         {
-                            let pieces = upload_pieces(&name, size, opts.part_size);
+                            let pieces = file_pieces(&name, size, folder, existing, opts);
                             // A file there more than once under its name,
                             // all alike (see `extra_file_copies`).
                             if pieces.as_ref().is_ok_and(|p| p.len() == 1)
