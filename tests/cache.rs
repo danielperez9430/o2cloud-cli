@@ -439,3 +439,37 @@ async fn rm_finds_a_new_upload_typed_with_its_accents_apart() {
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
 }
+
+#[tokio::test]
+async fn upload_again_right_away_finds_what_the_folder_doesnt_list_yet() {
+    // Uploaded by this CLI a moment ago; the change log already had it, so
+    // nothing is pending, but the folder's listing doesn't show it yet
+    // (#113: a file's parts, sent again whole next to them).
+    let o2 = O2::start().await;
+    account(&o2).await;
+    let recent = o2.cache_file("recent-uploads.json");
+    std::fs::create_dir_all(recent.parent().unwrap()).unwrap();
+    let item = json!({"id": 99, "name": "new.jpg", "folderid": FOTOS, "size": 10,
+        "date": null, "creationdate": null, "modificationdate": null});
+    std::fs::write(
+        &recent,
+        json!([{"account": "600000000", "at": now_ms() / 1000, "item": item}]).to_string(),
+    )
+    .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/sapi/upload"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "20"})))
+        .expect(0)
+        .mount(&o2.server)
+        .await;
+    let f = write(&o2.local(), "new.jpg", b"0123456789");
+    let out = o2
+        .cmd()
+        .args(["upload", f.to_str().unwrap(), "-f", "/Fotos", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    assert_eq!(v["items"][0]["action"], "skipped", "{v}");
+    assert_eq!(v["items"][0]["ids"], json!([99]), "{v}");
+}

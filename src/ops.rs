@@ -873,6 +873,7 @@ mod tests {
             skip_existing: true,
             jobs: 1,
             part_size: 100,
+            whole_max: 100,
             update: true,
             dry_run: false,
             on_conflict: OnConflict::Skip,
@@ -1509,7 +1510,7 @@ mod tests {
 
     #[test]
     fn test_upload_pieces() {
-        let pieces = |name: &str, size, part| upload_pieces(name, size, part).unwrap();
+        let pieces = |name: &str, size, part| upload_pieces(name, size, part, part).unwrap();
         assert_eq!(pieces("a.iso", 10, 10), vec![("a.iso".into(), 0, 10)]);
         assert_eq!(pieces("empty", 0, 10), vec![("empty".into(), 0, 0)]);
         assert_eq!(
@@ -1537,7 +1538,88 @@ mod tests {
             assert_eq!(p.iter().map(|x| x.2).sum::<u64>(), size);
         }
         // Too many parts is refused before building them.
-        assert!(upload_pieces("huge", u64::MAX, 2).is_err());
+        assert!(upload_pieces("huge", u64::MAX, 2, 2).is_err());
+    }
+
+    #[test]
+    fn test_whole_up_to_the_limit() {
+        // #113: a file of exactly 4 GiB (`split -b 4G`) goes up whole; one
+        // byte more, in parts of the CLI's part size as before.
+        let one = upload_pieces("x.000", MAX_WHOLE_SIZE, MAX_WHOLE_SIZE, DEFAULT_PART_SIZE);
+        assert_eq!(one.unwrap(), vec![("x.000".into(), 0, MAX_WHOLE_SIZE)]);
+        let p = upload_pieces("x", MAX_WHOLE_SIZE + 1, MAX_WHOLE_SIZE, DEFAULT_PART_SIZE).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0], ("x.001".into(), 0, DEFAULT_PART_SIZE));
+        assert_eq!(p.iter().map(|x| x.2).sum::<u64>(), MAX_WHOLE_SIZE + 1);
+        // Between the part size and the limit: whole now.
+        let mid = DEFAULT_PART_SIZE + 1;
+        assert_eq!(
+            upload_pieces("m", mid, MAX_WHOLE_SIZE, DEFAULT_PART_SIZE)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_file_pieces_keeps_old_parts() {
+        // A file of 250 bytes, whole up to 300, in parts of 100: before
+        // (whole up to 100) it went up as big.001-003.
+        let opts = UploadOptions {
+            skip_existing: true,
+            jobs: 1,
+            part_size: 100,
+            whole_max: 300,
+            update: false,
+            dry_run: false,
+            on_conflict: OnConflict::Fail,
+            trash_duplicates: false,
+            not_these: Vec::new(),
+        };
+        let t = 1_600_000_000_000u64;
+        let names = |p: Vec<(String, u64, u64)>| p.into_iter().map(|x| x.0).collect::<Vec<_>>();
+        let none = HashSet::new();
+        // Nothing there: whole.
+        let empty = ExistingFiles::new();
+        let p = file_pieces("big", 250, 1, &empty, &opts).unwrap();
+        assert_eq!(names(p), vec!["big"]);
+        // Its parts there, as an older version uploaded them: kept in
+        // parts, and found as up already (not another version).
+        let mut old = ExistingFiles::new();
+        old.add(1, "big.001".into(), 100, 11);
+        old.add(1, "big.002".into(), 100, 12);
+        old.add(1, "big.003".into(), 50, 13);
+        let p = file_pieces("big", 250, 1, &old, &opts).unwrap();
+        assert_eq!(names(p), vec!["big.001", "big.002", "big.003"]);
+        let mdates: HashMap<u64, u64> = [(11, t), (12, t), (13, t)].into_iter().collect();
+        let d = decide("big", 250, t, Some(1), &old, &mdates, &none, &opts);
+        assert_eq!(d, Decision::Unchanged);
+        // Only part 1 there (cut short): resumed in parts.
+        let mut cut = ExistingFiles::new();
+        cut.add(1, "big.001".into(), 100, 11);
+        cut.dates.insert(11, t);
+        let d = decide("big", 250, t, Some(1), &cut, &mdates, &none, &opts);
+        assert_eq!(d, Decision::Resume);
+        // A whole copy there too: the file is whole.
+        let mut both = ExistingFiles::new();
+        both.add(1, "big".into(), 250, 10);
+        both.add(1, "big.001".into(), 100, 11);
+        assert_eq!(
+            names(file_pieces("big", 250, 1, &both, &opts).unwrap()),
+            vec!["big"]
+        );
+        // Someone's own big.001 (not of the CLI's part size): whole.
+        let mut own = ExistingFiles::new();
+        own.add(1, "big.001".into(), 7, 11);
+        assert_eq!(
+            names(file_pieces("big", 250, 1, &own, &opts).unwrap()),
+            vec!["big"]
+        );
+        // Up to the part size, never in parts.
+        assert_eq!(
+            names(file_pieces("big", 90, 1, &old, &opts).unwrap()),
+            vec!["big"]
+        );
     }
 
     #[test]
@@ -1554,10 +1636,10 @@ mod tests {
     #[test]
     fn test_part_names_within_limit() {
         let ok = "a".repeat(250);
-        assert!(upload_pieces(&ok, 250, 100).is_ok());
+        assert!(upload_pieces(&ok, 250, 100, 100).is_ok());
         let long = "a".repeat(253); // fine whole, 257 bytes as `name.001`
-        assert!(upload_pieces(&long, 50, 100).is_ok());
-        let err = upload_pieces(&long, 250, 100).unwrap_err().to_string();
+        assert!(upload_pieces(&long, 50, 100, 100).is_ok());
+        let err = upload_pieces(&long, 250, 100, 100).unwrap_err().to_string();
         assert!(err.contains("goes up in parts"), "{err}");
     }
 
@@ -1619,7 +1701,7 @@ mod tests {
 
     #[test]
     fn test_check_existing_parts() {
-        let pieces = upload_pieces("f", 25, 10).unwrap(); // 10, 10, 5
+        let pieces = upload_pieces("f", 25, 10, 10).unwrap(); // 10, 10, 5
         let mut existing = ExistingFiles::new();
         // Nothing there: fine either way.
         assert!(check_existing_parts("f", &pieces, 1, &existing, false, None).is_ok());
@@ -2036,6 +2118,7 @@ mod tests {
             skip_existing: true,
             jobs: 1,
             part_size: 100,
+            whole_max: 100,
             update,
             dry_run: false,
             on_conflict: OnConflict::Skip,
@@ -2043,7 +2126,7 @@ mod tests {
             not_these: Vec::new(),
         };
         let t = 1_600_000_000_000u64;
-        let pieces = upload_pieces("big", 250, 100).unwrap(); // 100, 100, 50
+        let pieces = upload_pieces("big", 250, 100, 100).unwrap(); // 100, 100, 50
         let none = HashSet::new();
         // Part 1 twice (same size and date), part 2 there: resumed with
         // the oldest copy; the other is extra.
@@ -2121,6 +2204,7 @@ mod tests {
             skip_existing: true,
             jobs: 1,
             part_size: 100,
+            whole_max: 100,
             update: false,
             dry_run: false,
             on_conflict: OnConflict::Fail,
@@ -2251,7 +2335,7 @@ mod tests {
 
     #[test]
     fn test_confirm_extra_copies() {
-        let pieces = upload_pieces("big", 250, 100).unwrap();
+        let pieces = upload_pieces("big", 250, 100, 100).unwrap();
         let parse =
             |json: &str| -> Vec<crate::api::MediaItem> { serde_json::from_str(json).unwrap() };
         // Both listed, same size and date: the extra one goes.
@@ -2589,6 +2673,7 @@ mod tests {
             skip_existing: true,
             jobs: 1,
             part_size: 100,
+            whole_max: 100,
             update,
             dry_run: false,
             on_conflict: OnConflict::Skip,
@@ -2637,6 +2722,7 @@ mod tests {
             skip_existing: true,
             jobs: 1,
             part_size: 100,
+            whole_max: 100,
             update,
             dry_run: false,
             on_conflict: OnConflict::Skip,

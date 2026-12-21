@@ -106,8 +106,9 @@ struct UploadFlags {
     #[arg(long, value_enum, value_name = "WHAT")]
     on_conflict: Option<ops::OnConflict>,
 
-    /// Size in bytes above which a file is uploaded in parts (default:
-    /// just under the server's 4 GB limit). For testing.
+    /// Size in bytes above which a file is uploaded in parts, and of the
+    /// parts (default: whole up to the server's 4 GiB limit, then parts
+    /// just under it). For testing.
     #[arg(long, hide = true)]
     part_size: Option<u64>,
 }
@@ -120,15 +121,20 @@ impl UploadFlags {
             Some(OnConflict::Ask) | None => OnConflict::Fail,
             Some(policy) => policy,
         };
+        // Given (--part-size, or the tests' O2CLOUD_PART_SIZE), files are
+        // split from that size on; else whole up to O2 Cloud's limit.
+        let given = self
+            .part_size
+            .or_else(ops::test_part_size)
+            .map(|p| p.max(2));
+        let part_size = given.unwrap_or(ops::DEFAULT_PART_SIZE);
+        let whole_max = given.unwrap_or(ops::MAX_WHOLE_SIZE);
         ops::UploadOptions {
             skip_existing: on_conflict != OnConflict::Duplicate,
             on_conflict,
             jobs,
-            part_size: self
-                .part_size
-                .or_else(ops::test_part_size)
-                .unwrap_or(ops::DEFAULT_PART_SIZE)
-                .max(2),
+            part_size,
+            whole_max,
             update: false,
             dry_run: false,
             trash_duplicates: false,

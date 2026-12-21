@@ -844,6 +844,9 @@ async fn upload_sends_several_at_once() {
         together < std::time::Duration::from_millis(2000),
         "{together:?}"
     );
+    // The first run's uploads are known as just sent, and would be
+    // skipped: forgotten, as for files new to the folder.
+    let _ = std::fs::remove_file(o2.cache_file("recent-uploads.json"));
     let one_by_one = run("1");
     assert!(
         one_by_one >= std::time::Duration::from_millis(2400),
