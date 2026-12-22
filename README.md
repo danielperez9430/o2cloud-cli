@@ -34,20 +34,31 @@ With [Rust](https://rustup.rs) installed:
 cargo install o2cloud-cli
 ```
 
-Or download a pre-built binary for macOS, Linux or Windows from the [releases](https://github.com/danielperez9430/o2cloud-cli/releases). The Linux one needs glibc 2.39 or later (Ubuntu 24.04, Debian 13, Fedora 40 or newer); on older systems, use `cargo install`.
+Or download a pre-built binary from the [releases](https://github.com/danielperez9430/o2cloud-cli/releases/latest):
 
-| Platform | Needs |
-|---|---|
-| macOS | Nothing extra |
-| Linux | WebKitGTK 4.1 and GTK 3, for the login window ([details](#linux-details)) |
-| Windows | The [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (preinstalled on Windows 11 and up-to-date Windows 10) |
-| Linux without a display (a NAS, a server) | Nothing: the `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` builds are static and have no login window ([logging in there](#️-logging-in-without-a-login-window)) |
+| Your system | File | Needs |
+|---|---|---|
+| macOS, Apple Silicon | `o2cloud-aarch64-apple-darwin.tar.gz` | Nothing extra |
+| macOS, Intel | `o2cloud-x86_64-apple-darwin.tar.gz` | Nothing extra |
+| Windows | `o2cloud-x86_64-pc-windows-msvc.zip` | The [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (preinstalled on Windows 11 and up-to-date Windows 10) |
+| Linux with a desktop | `o2cloud-x86_64-linux-desktop.tar.gz` | glibc 2.39 or later (Ubuntu 24.04, Debian 13, Fedora 40 or newer), WebKitGTK 4.1 and GTK 3 for the login window ([details](#linux-details)) |
+| 🗄️ **Linux without a display** (a NAS, a server, a container), Intel/AMD | `o2cloud-x86_64-linux-headless.tar.gz` | Nothing: static, no login window ([logging in there](#️-logging-in-without-a-login-window)) |
+| 🗄️ **Linux without a display**, ARM 64-bit (a Raspberry Pi, many NAS) | `o2cloud-aarch64-linux-headless.tar.gz` | Nothing: static, no login window |
+
+On a NAS or a server, take a **headless** one (`uname -m` says `x86_64` or `aarch64`): the desktop one won't start without WebKitGTK, even for commands that don't log in.
+
+```bash
+curl -LO https://github.com/danielperez9430/o2cloud-cli/releases/latest/download/o2cloud-x86_64-linux-headless.tar.gz
+tar xzf o2cloud-x86_64-linux-headless.tar.gz && sudo install o2cloud /usr/local/bin/
+```
+
+On a Linux older than the desktop build needs, use `cargo install` or a headless one.
 
 Each release has a `SHA256SUMS` file and a signed record of where each file was built ([build provenance](https://docs.github.com/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds)). To check a download:
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify o2cloud-x86_64-unknown-linux-musl.tar.gz -R danielperez9430/o2cloud-cli
+gh attestation verify o2cloud-x86_64-linux-headless.tar.gz -R danielperez9430/o2cloud-cli
 ```
 
 You also need an O2 Cloud account (an O2 Spain mobile line).
@@ -568,7 +579,7 @@ o2cloud login
 
 The cookies are checked against O2 Cloud before they are saved. Treat them like a password: anyone who has them can reach your account until the session expires. Like any session, this one ends when it goes unused for a while; after that, copy fresh cookies and log in again.
 
-**A build without the login window** (the `-musl` downloads, or `--no-default-features`) logs in only this way. Or log in on a computer with the window, ideally with [the app login](#-advanced-staying-logged-in-without-sms), with `O2CLOUD_KEYCHAIN=0` so the whole session is in its `auth.json` (not the keychain), and copy that file to the same place on the other machine (`~/.config/o2cli/` on Linux): an app session keeps renewing itself there.
+**A build without the login window** (the `-headless` downloads, or `--no-default-features`) logs in only this way. Or log in on a computer with the window, ideally with [the app login](#-advanced-staying-logged-in-without-sms), with `O2CLOUD_KEYCHAIN=0` so the whole session is in its `auth.json` (not the keychain), and copy that file to the same place on the other machine (`~/.config/o2cli/` on Linux): an app session keeps renewing itself there.
 
 ## 🧪 Advanced: staying logged in without SMS
 

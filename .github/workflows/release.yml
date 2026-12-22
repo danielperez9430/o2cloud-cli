@@ -169,13 +169,16 @@ jobs:
       - name: Package
         run: |
           cd target/release
-          tar -czf o2cloud-x86_64-unknown-linux-gnu.tar.gz o2cloud
+          tar -czf o2cloud-x86_64-linux-desktop.tar.gz o2cloud
 
+      # Named for what it is for, not its target triple: "gnu" next to
+      # "musl" read as only the libc, and someone with a NAS took this
+      # one, which needs WebKitGTK to start (#115).
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: o2cloud-x86_64-unknown-linux-gnu
-          path: target/release/o2cloud-x86_64-unknown-linux-gnu.tar.gz
+          name: o2cloud-x86_64-linux-desktop
+          path: target/release/o2cloud-x86_64-linux-desktop.tar.gz
 
   # Static Linux builds without the login window, for a NAS or a server
   # (no glibc, WebKitGTK or GTK needed): log in with a browser's cookies,
@@ -185,9 +188,11 @@ jobs:
     needs: [test, test-headless]
     strategy:
       matrix:
-        target:
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
+        include:
+          - target: x86_64-unknown-linux-musl
+            file: o2cloud-x86_64-linux-headless
+          - target: aarch64-unknown-linux-musl
+            file: o2cloud-aarch64-linux-headless
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -219,13 +224,13 @@ jobs:
       - name: Package
         run: |
           cd target/${{ matrix.target }}/release
-          tar -czf o2cloud-${{ matrix.target }}.tar.gz o2cloud
+          tar -czf ${{ matrix.file }}.tar.gz o2cloud
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: o2cloud-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/o2cloud-${{ matrix.target }}.tar.gz
+          name: ${{ matrix.file }}
+          path: target/${{ matrix.target }}/release/${{ matrix.file }}.tar.gz
 
   build-windows:
     if: startsWith(github.ref, 'refs/tags/v')

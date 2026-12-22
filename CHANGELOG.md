@@ -2,6 +2,22 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.8.0] — 2026-12-22
+
+### Changed
+- The Linux downloads are named for what they are for, not their target
+  triple: `o2cloud-x86_64-linux-desktop.tar.gz` (with the login window;
+  was `o2cloud-x86_64-unknown-linux-gnu.tar.gz`), and
+  `o2cloud-x86_64-linux-headless.tar.gz` and
+  `o2cloud-aarch64-linux-headless.tar.gz` (static, without the login
+  window, for a NAS or a server; were `…-unknown-linux-musl.tar.gz`).
+  "gnu" next to "musl" read as only the C library, and the desktop one
+  doesn't start without WebKitGTK (#115). Scripts that download a Linux
+  file by name need the new one. The macOS and Windows files keep their
+  names.
+- The README's installation section lists every download, what it is
+  for and what it needs, with the headless ones for a NAS up front.
+
 ## [2.7.1] — 2026-12-21
 
 ### Fixed
