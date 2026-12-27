@@ -2,7 +2,7 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
-## [Unreleased]
+## [2.9.0] — 2026-12-27
 
 ### Added
 - `upload-zip` sends a directory whose zip could pass 4 GiB in several
