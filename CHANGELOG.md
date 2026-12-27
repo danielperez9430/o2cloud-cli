@@ -2,6 +2,23 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.9.0] — 2026-12-27
+
+### Added
+- `upload-zip` sends a directory whose zip could pass 4 GiB in several
+  zips (`name.001.zip`, `name.002.zip`…), each made, uploaded and deleted
+  before the next: the disk needs room for one, not for all (#118). Each
+  opens by itself. A run that fails goes on from the zip that failed.
+  `--single` makes one zip, as before. In JSON, an item for each zip, and
+  `not_done` and `zip.volumes` in the summary.
+- `--dest` is another name for `--folder` in `upload`, `upload-dir` and
+  `upload-zip`.
+
+### Changed
+- An upload that needs more folders than the account can have says that
+  the limit is on the whole account, not on each upload, and `upload-dir`
+  points to `upload-zip`, whose zips take no folders (#118).
+
 ## [2.8.0] — 2026-12-22
 
 ### Changed

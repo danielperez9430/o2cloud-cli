@@ -343,7 +343,7 @@ enum Commands {
 
         /// Target folder: its ID or path, e.g. /Photos/2024 (omit for the
         /// root)
-        #[arg(short, long)]
+        #[arg(short, long, visible_alias = "dest")]
         folder: Option<String>,
 
         #[command(flatten)]
@@ -364,7 +364,7 @@ enum Commands {
 
         /// Target folder: its ID or path, e.g. /Photos/2024 (omit for the
         /// root)
-        #[arg(short, long)]
+        #[arg(short, long, visible_alias = "dest")]
         folder: Option<String>,
 
         #[command(flatten)]
@@ -410,14 +410,16 @@ enum Commands {
         dry_run: bool,
     },
 
-    /// Zip a directory and upload it as a single file
+    /// Zip a directory and upload the zip (a large one, over 4 GB, in
+    /// several zips, name.001.zip, name.002.zip, …, each deleted from here
+    /// once it is up)
     UploadZip {
         /// Local directory path
         path: String,
 
         /// Target folder: its ID or path, e.g. /Photos/2024 (omit for the
         /// root)
-        #[arg(short, long)]
+        #[arg(short, long, visible_alias = "dest")]
         folder: Option<String>,
 
         #[command(flatten)]
@@ -428,6 +430,11 @@ enum Commands {
         /// nothing
         #[arg(long)]
         discard: bool,
+
+        /// Make one zip however large the directory is (it goes up in
+        /// parts over 4 GB): the disk needs room for all of it
+        #[arg(long, conflicts_with = "discard")]
+        single: bool,
     },
 
     /// Delete a file or folder (move to trash)
@@ -1208,6 +1215,7 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             folder,
             upload,
             discard,
+            single,
         } => {
             let local_path = PathBuf::from(&path);
             if discard {
@@ -1242,7 +1250,21 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             }
             let (client, auth) = require_client_and_auth().await?;
             let folder = ops::folder_arg(&client, &auth, folder.as_deref()).await?;
-            let prepared = ops::prepare_zip(&local_path).await?;
+            let opts = upload.options(1);
+            let prepared = match ops::prepare_zip(&local_path, single, &opts).await? {
+                ops::Prepared::One(zip) => zip,
+                ops::Prepared::Volumes(volumes) => {
+                    return ops::upload_zip_volumes(
+                        &local_path,
+                        volumes,
+                        folder,
+                        &opts,
+                        json,
+                        require_client_and_auth,
+                    )
+                    .await;
+                }
+            };
             // Zipping can take long enough for the session to lapse: it's
             // checked (and renewed, if it can be) before the upload.
             let (client, auth) = if prepared.built {
@@ -1256,8 +1278,7 @@ async fn run(cli: Cli) -> Result<(), O2Error> {
             } else {
                 (client, auth)
             };
-            ops::upload_prepared_zip(&client, &auth, prepared, folder, &upload.options(1), json)
-                .await?;
+            ops::upload_prepared_zip(&client, &auth, prepared, folder, &opts, json).await?;
         }
 
         Commands::Rm {
