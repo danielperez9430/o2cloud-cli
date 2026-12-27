@@ -1251,3 +1251,251 @@ async fn a_tmp_name_refused_is_said_so() {
     assert_eq!(v["summary"]["beyond_limits"], 1, "{v}");
     assert_eq!(v["summary"]["uploaded"], 1, "{v}");
 }
+
+/// Three files that each fill a zip with `--part-size 1500`, in `docs`.
+fn three_volumes(o2: &O2) -> std::path::PathBuf {
+    let dir = o2.local().join("docs");
+    for (name, byte) in [("a.jpg", b'a'), ("b.jpg", b'b'), ("c.jpg", b'c')] {
+        write(&dir, name, &[byte; 1000]);
+    }
+    dir
+}
+
+/// Uploads of a file named `name` are answered with `answer`.
+async fn upload_answer(o2: &O2, name: &'static str, answer: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path("/sapi/upload"))
+        .and(move |r: &wiremock::Request| {
+            String::from_utf8_lossy(&r.body).contains(&format!("\"name\":\"{name}\""))
+        })
+        .respond_with(answer)
+        .mount(&o2.server)
+        .await;
+}
+
+fn taken(id: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({ "id": id }))
+}
+
+/// The names of the zips the binary keeps.
+fn kept_zips(o2: &O2) -> Vec<String> {
+    let store = o2.dir.path().join("cache").join("o2cli").join("zips");
+    let mut names: Vec<String> = std::fs::read_dir(store)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|slot| std::fs::read_dir(slot.path()).unwrap().flatten())
+        .map(|f| f.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".zip"))
+        .collect();
+    names.sort();
+    names
+}
+
+const IN_VOLUMES: [&str; 7] = [
+    "upload-zip",
+    "docs",
+    "--dest",
+    "/Fotos",
+    "--part-size",
+    "1500",
+    "--json",
+];
+
+#[tokio::test]
+async fn upload_zip_of_a_large_directory_goes_up_in_volumes() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([])).await;
+    o2.changes().await;
+    three_volumes(&o2);
+    for (name, id) in [
+        ("docs.001.zip", "701"),
+        ("docs.002.zip", "702"),
+        ("docs.003.zip", "703"),
+    ] {
+        upload_answer(&o2, name, taken(id)).await;
+    }
+    let out = o2.cmd().args(IN_VOLUMES).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    // One run for the program reading it: an item each, one summary.
+    let v = json_out(&out);
+    let items = v["items"].as_array().unwrap();
+    let paths: Vec<_> = items.iter().map(|i| i["path"].as_str().unwrap()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/Fotos/docs.001.zip",
+            "/Fotos/docs.002.zip",
+            "/Fotos/docs.003.zip"
+        ]
+    );
+    assert!(items.iter().all(|i| i["action"] == "uploaded"));
+    assert_eq!(v["summary"]["files"], 3);
+    assert_eq!(v["summary"]["uploaded"], 3);
+    assert_eq!(v["summary"]["not_done"], 0);
+    assert_eq!(v["summary"]["zip"]["volumes"], 3);
+    assert_eq!(v["summary"]["zip"]["kept"], false);
+    let sizes: u64 = items.iter().map(|i| i["size"].as_u64().unwrap()).sum();
+    assert_eq!(v["summary"]["bytes"], sizes);
+    // Each is a whole zip, with its own file.
+    let reqs = o2.server.received_requests().await.unwrap();
+    let ups: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.url.path() == "/sapi/upload")
+        .collect();
+    assert_eq!(ups.len(), 3);
+    for (up, name) in ups.iter().zip(["a.jpg", "b.jpg", "c.jpg"]) {
+        let start = up.body.windows(4).position(|w| w == b"PK\x03\x04").unwrap();
+        let end = up
+            .body
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .unwrap()
+            + 22;
+        let zip = std::io::Cursor::new(up.body[start..end].to_vec());
+        let mut zip = zip::ZipArchive::new(zip).unwrap();
+        assert_eq!(zip.len(), 1);
+        let mut content = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name(name).unwrap(), &mut content).unwrap();
+        assert_eq!(content, vec![name.as_bytes()[0]; 1000]);
+    }
+    assert!(kept_zips(&o2).is_empty());
+}
+
+#[tokio::test]
+async fn upload_zip_in_volumes_carries_on_where_it_failed() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([])).await;
+    o2.changes().await;
+    let dir = three_volumes(&o2);
+    upload_answer(&o2, "docs.001.zip", taken("701")).await;
+    let refused = ResponseTemplate::new(400)
+        .set_body_json(json!({"error": {"code": "COM-1001", "message": "bad request"}}));
+    upload_answer(&o2, "docs.002.zip", refused).await;
+    let out = o2.cmd().args(IN_VOLUMES).output().unwrap();
+    assert!(!out.status.success());
+    let v = json_out(&out);
+    assert_eq!(v["summary"]["uploaded"], 1, "{v}");
+    assert_eq!(v["summary"]["failed"], 1, "{v}");
+    assert_eq!(v["summary"]["not_done"], 2, "{v}");
+    assert_eq!(v["summary"]["zip"]["kept"], true, "{v}");
+    // Only the one that failed is on the disk: not the one up, nor the
+    // one it didn't get to.
+    assert_eq!(kept_zips(&o2), ["docs.002.zip"]);
+
+    // A file of the last zip changes meanwhile: the first is still good.
+    write(&dir, "c.jpg", &[b'x'; 1001]);
+    let listed = json!([{"id": "701", "name": "docs.001.zip", "folder": FOTOS, "size": 1100}]);
+    let again = |media: serde_json::Value| {
+        let o2 = &o2;
+        async move {
+            o2.server.reset().await;
+            account(o2).await;
+            o2.media(media).await;
+            o2.changes().await;
+            for (name, id) in [
+                ("docs.001.zip", "801"),
+                ("docs.002.zip", "802"),
+                ("docs.003.zip", "803"),
+            ] {
+                upload_answer(o2, name, taken(id)).await;
+            }
+        }
+    };
+    let slot_copy = o2.dir.path().join("slot-copy");
+    let store = o2.dir.path().join("cache").join("o2cli").join("zips");
+    let slot = std::fs::read_dir(&store)
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+    std::fs::create_dir(&slot_copy).unwrap();
+    std::fs::copy(slot.join("volumes.json"), slot_copy.join("volumes.json")).unwrap();
+    again(listed).await;
+    let out = o2.cmd().args(IN_VOLUMES).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    let did: Vec<_> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["action"].as_str().unwrap(), i["ids"][0].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        did,
+        [("skipped", 701), ("uploaded", 802), ("uploaded", 803)]
+    );
+    assert_eq!(v["items"][0]["path"], "/Fotos/docs.001.zip");
+    assert_eq!(v["items"][0]["reason"], "same");
+    assert!(kept_zips(&o2).is_empty() && !slot.exists());
+
+    // Written down as up, but no longer in the cloud: it goes up again.
+    std::fs::create_dir_all(&slot).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::copy(slot_copy.join("volumes.json"), slot.join("volumes.json")).unwrap();
+    for e in std::fs::read_dir(o2.dir.path().join("cache").join("o2cli"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_file())
+    {
+        std::fs::remove_file(e.path()).unwrap();
+    }
+    again(json!([])).await;
+    let out = o2.cmd().args(IN_VOLUMES).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json_out(&out)["summary"]["uploaded"], 3);
+}
+
+#[tokio::test]
+async fn upload_zip_single_makes_one_zip() {
+    let o2 = O2::start().await;
+    account(&o2).await;
+    o2.media(json!([])).await;
+    o2.changes().await;
+    three_volumes(&o2);
+    // Over the size, in parts as any file.
+    for (name, id) in [
+        ("docs.zip.001", "701"),
+        ("docs.zip.002", "702"),
+        ("docs.zip.003", "703"),
+    ] {
+        upload_answer(&o2, name, taken(id)).await;
+    }
+    let out = o2.cmd().args(IN_VOLUMES).arg("--single").output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v = json_out(&out);
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["items"][0]["name"], "docs.zip");
+    assert_eq!(v["summary"]["zip"]["volumes"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn too_many_folders_says_the_limit_is_the_accounts() {
+    let o2 = O2::start().await;
+    let names: Vec<String> = (0..10_000).map(|i| format!("d{i}")).collect();
+    let mut folders = vec![(ROOT, "/", 0)];
+    folders.extend(
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (10_000 + i as u64, n.as_str(), ROOT)),
+    );
+    o2.folders(&folders).await;
+    o2.media(json!([])).await;
+    o2.changes().await;
+    write(&o2.local(), "docs/a.txt", b"hey");
+    let out = o2.cmd().args(["upload-dir", "docs"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("whole account") && err.contains("upload-zip") && err.contains("FOL-1035"),
+        "{err}"
+    );
+}

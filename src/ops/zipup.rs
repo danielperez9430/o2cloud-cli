@@ -13,10 +13,19 @@
 //! The zip's date is never forged to make a new zip look like the kept
 //! one: parts of two different zips would then be joined into a broken
 //! file without a word.
+//!
+//! A directory whose zip could pass what O2 Cloud takes in one file goes
+//! up in volumes instead: zips of their own (`name.001.zip`, …), each made,
+//! uploaded and deleted before the next, so the disk only has to hold one
+//! (#118). Those already up are written down next to it, so a run that
+//! carries on doesn't make them again.
 
 use std::path::{Path, PathBuf};
 
-use super::{entry_kind, mtime_ms, spawn_blocking_io, upload_files, EntryKind, UploadOptions};
+use super::{
+    cloud_dir_of, entry_kind, mtime_ms, root_folder_id, spawn_blocking_io, upload_files,
+    upload_files_report, upload_item, EntryKind, UploadOptions, SETTLE_WAIT,
+};
 use crate::api::O2Client;
 use crate::config::AuthConfig;
 use crate::error::O2Error;
@@ -383,6 +392,8 @@ struct Kept {
 
 const KEPT_FILE: &str = "zip.json";
 const LOCK_FILE: &str = "lock";
+/// The volumes already up (`Progress`).
+const VOLUMES_FILE: &str = "volumes.json";
 
 /// Whether the zip at `zip` is the one `kept` describes, made of
 /// `fingerprint`.
@@ -420,9 +431,14 @@ fn lock_slot(slot: &Path) -> Result<Option<std::fs::File>, O2Error> {
 /// Remove what an earlier run left in `slot`, the lock aside. A file that
 /// can't be removed is an error: it would be taken for this run's.
 fn clear_slot(slot: &Path) -> Result<(), O2Error> {
+    clear_slot_but(slot, &[LOCK_FILE])
+}
+
+/// Remove what is in `slot`, except the files named in `keep`.
+fn clear_slot_but(slot: &Path, keep: &[&str]) -> Result<(), O2Error> {
     for e in std::fs::read_dir(slot).map_err(O2Error::Io)? {
         let e = e.map_err(O2Error::Io)?;
-        if e.file_name() != LOCK_FILE {
+        if !keep.iter().any(|k| e.file_name() == *k) {
             std::fs::remove_file(e.path()).map_err(|err| {
                 O2Error::Io(std::io::Error::new(
                     err.kind(),
@@ -460,9 +476,11 @@ fn expire(store: &Path) {
                 .ok()
                 .and_then(|t| t.elapsed().ok())
         };
-        let old = match age(&slot.join(KEPT_FILE)) {
+        // With volumes up, the list of them counts as the zip kept.
+        let kept = age(&slot.join(KEPT_FILE)).or_else(|| age(&slot.join(VOLUMES_FILE)));
+        let old = match kept {
             Some(a) => a.as_secs() > KEEP_DAYS * day,
-            // No `zip.json`: by its newest file.
+            // Neither: by its newest file.
             None => std::fs::read_dir(&slot)
                 .map(|r| {
                     r.flatten()
@@ -494,28 +512,139 @@ pub struct PreparedZip {
 impl PreparedZip {
     /// Say that the zip stays, and where, for the next run.
     pub fn say_kept(&self) {
-        crate::events::emit(
-            "phase",
-            serde_json::json!({
-                "phase": "zip_kept", "local": self.zip.display().to_string(), "size": self.size,
-            }),
-        );
-        crate::warn!(
-            "  ⚠ The zip is kept at {} ({}): run the same `o2cloud upload-zip` again to \
-             carry on with it (what is up is skipped), or `--discard` to delete it",
-            self.zip.display(),
-            format_size(self.size)
-        );
+        say_kept(&self.zip, self.size);
     }
 }
 
-/// Zip `local_dir`, or take the zip kept from a failed upload of it if
-/// the directory hasn't changed since.
-pub async fn prepare_zip(local_dir: &Path) -> Result<PreparedZip, O2Error> {
-    prepare_zip_in(&store()?, local_dir).await
+fn say_kept(zip: &Path, size: u64) {
+    crate::events::emit(
+        "phase",
+        serde_json::json!({
+            "phase": "zip_kept", "local": zip.display().to_string(), "size": size,
+        }),
+    );
+    crate::warn!(
+        "  ⚠ The zip is kept at {} ({}): run the same `o2cloud upload-zip` again to \
+         carry on with it (what is up is skipped), or `--discard` to delete it",
+        zip.display(),
+        format_size(size)
+    );
 }
 
-async fn prepare_zip_in(store: &Path, local_dir: &Path) -> Result<PreparedZip, O2Error> {
+/// A directory ready to upload: as one zip, or in volumes.
+pub enum Prepared {
+    One(PreparedZip),
+    Volumes(ZipVolumes),
+}
+
+/// One of the zips a large directory goes up in.
+struct Volume {
+    name: String,
+    entries: Vec<ZipEntry>,
+    fingerprint: String,
+}
+
+/// A directory to upload in volumes, held by this run.
+pub struct ZipVolumes {
+    slot: PathBuf,
+    volumes: Vec<Volume>,
+    /// Held for the run, as `PreparedZip`'s.
+    lock: std::fs::File,
+}
+
+/// The volumes of a directory already up (`VOLUMES_FILE`).
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Progress {
+    format: u32,
+    done: Vec<DoneVolume>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DoneVolume {
+    name: String,
+    fingerprint: String,
+    folder: u64,
+    ids: Vec<u64>,
+    size: u64,
+}
+
+impl Progress {
+    fn read(slot: &Path) -> Progress {
+        std::fs::read(slot.join(VOLUMES_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Progress>(&b).ok())
+            .filter(|p| p.format == FORMAT)
+            .unwrap_or(Progress {
+                format: FORMAT,
+                done: Vec::new(),
+            })
+    }
+
+    /// Written aside, then put in place: never half of it.
+    fn write(&self, slot: &Path) -> Result<(), O2Error> {
+        let aside = slot.join(format!("{VOLUMES_FILE}.new"));
+        let json = serde_json::to_vec_pretty(self).unwrap_or_default();
+        std::fs::write(&aside, json).map_err(O2Error::Io)?;
+        std::fs::rename(&aside, slot.join(VOLUMES_FILE)).map_err(O2Error::Io)
+    }
+
+    fn find(&self, volume: &Volume, folder: u64) -> Option<&DoneVolume> {
+        self.done.iter().find(|d| {
+            d.name == volume.name && d.fingerprint == volume.fingerprint && d.folder == folder
+        })
+    }
+}
+
+/// The most `e` can take in a zip: what deflate adds to a file that
+/// doesn't compress, and its two headers.
+fn most_in_zip(e: &ZipEntry) -> u64 {
+    e.size + e.size / 1000 + 2 * e.name.len() as u64 + 256
+}
+
+/// `entries`, in their order, in groups whose zip takes at most `max`. A
+/// file that alone may take more is a group of its own (its zip goes up in
+/// parts). The same files always make the same groups, and a change only
+/// touches those from it on.
+fn split_entries(entries: Vec<ZipEntry>, max: u64) -> Vec<Vec<ZipEntry>> {
+    let mut groups: Vec<Vec<ZipEntry>> = Vec::new();
+    let mut used = 0u64;
+    for e in entries {
+        let size = most_in_zip(&e);
+        match groups.last_mut() {
+            Some(group) if used + size <= max => {
+                used += size;
+                group.push(e);
+            }
+            _ => {
+                used = size;
+                groups.push(vec![e]);
+            }
+        }
+    }
+    groups
+}
+
+/// Get `local_dir` ready to upload. As one zip when it surely fits in a
+/// file O2 Cloud takes whole, or with `single`: made now, or the one kept
+/// from a failed upload of it if the directory hasn't changed since. Else
+/// in volumes, made as they go up.
+pub async fn prepare_zip(
+    local_dir: &Path,
+    single: bool,
+    opts: &UploadOptions,
+) -> Result<Prepared, O2Error> {
+    let limits = (!single).then_some((opts.whole_max, opts.part_size));
+    prepare_in(&store()?, local_dir, limits).await
+}
+
+/// `prepare_zip`, keeping the zip in `store`; `limits` are the largest
+/// zip that goes up as one, and the size of the volumes otherwise (`None`:
+/// always one).
+async fn prepare_in(
+    store: &Path,
+    local_dir: &Path,
+    limits: Option<(u64, u64)>,
+) -> Result<Prepared, O2Error> {
     let source = local_dir.canonicalize().map_err(O2Error::Io)?;
     // `file_name()` is `None` for a root.
     let dir_name = source
@@ -540,24 +669,50 @@ async fn prepare_zip_in(store: &Path, local_dir: &Path) -> Result<PreparedZip, O
     let entries = spawn_blocking_io(move || zip_entries_without(&src, Some(&skip))).await?;
     let fp = fingerprint(&source, &entries);
     let zip = slot.join(&name);
-    let kept: Option<Kept> = std::fs::read(slot.join(KEPT_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok());
-    match &kept {
-        Some(kept) if reusable(kept, &fp, &name, &zip) => {
+    let kept = read_kept(&slot);
+    // One kept whole goes on whole, however large (its parts may be up).
+    if let Some(kept) = kept.as_ref().filter(|k| reusable(k, &fp, &name, &zip)) {
+        say_reused(kept, local_dir);
+        return Ok(Prepared::One(PreparedZip {
+            slot,
+            zip,
+            size: kept.size,
+            built: false,
+            lock,
+        }));
+    }
+    if let Some((whole_max, volume_max)) = limits {
+        let most: u64 = entries.iter().map(most_in_zip).sum();
+        if entries.len() > 1 && most > whole_max {
+            let bytes: u64 = entries.iter().map(|e| e.size).sum();
+            let files = entries.len();
+            let groups = split_entries(entries, volume_max);
+            let digits = groups.len().to_string().len().max(3);
+            let volumes: Vec<Volume> = groups
+                .into_iter()
+                .enumerate()
+                .map(|(i, entries)| Volume {
+                    name: format!("{}.{:0digits$}.zip", dir_name, i + 1),
+                    fingerprint: fingerprint(&source, &entries),
+                    entries,
+                })
+                .collect();
             crate::info!(
-                "  Uploading the zip kept from an earlier run ({}), as {} hasn't changed since",
-                format_size(kept.size),
-                local_dir.display()
+                "→ {} ({}, {} files) goes up in {} zips, each made, uploaded and deleted \
+                 before the next",
+                local_dir.display(),
+                format_size(bytes),
+                files,
+                volumes.len()
             );
-            return Ok(PreparedZip {
+            return Ok(Prepared::Volumes(ZipVolumes {
                 slot,
-                zip,
-                size: kept.size,
-                built: false,
+                volumes,
                 lock,
-            });
+            }));
         }
+    }
+    match &kept {
         Some(kept) if kept.fingerprint != fp => crate::warn!(
             "  ⚠ {} has changed since the zip kept from an earlier run: zipping it again. \
              The parts of the old zip already up don't fit the new one (a conflict: \
@@ -574,7 +729,41 @@ async fn prepare_zip_in(store: &Path, local_dir: &Path) -> Result<PreparedZip, O
     // Nothing else of an earlier run stays: a half-written zip is never
     // taken for a whole one.
     clear_slot(&slot)?;
+    let size = build_kept(&slot, &source, local_dir, &name, entries, fp).await?;
+    Ok(Prepared::One(PreparedZip {
+        slot,
+        zip,
+        size,
+        built: true,
+        lock,
+    }))
+}
 
+fn read_kept(slot: &Path) -> Option<Kept> {
+    std::fs::read(slot.join(KEPT_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+fn say_reused(kept: &Kept, of: &Path) {
+    crate::info!(
+        "  Uploading the zip kept from an earlier run ({}), as {} hasn't changed since",
+        format_size(kept.size),
+        of.display()
+    );
+}
+
+/// Zip `entries` of `source` into `slot` as `name`, and write down what it
+/// is made of (`fp`). Returns its size.
+async fn build_kept(
+    slot: &Path,
+    source: &Path,
+    local_dir: &Path,
+    name: &str,
+    entries: Vec<ZipEntry>,
+    fp: String,
+) -> Result<u64, O2Error> {
+    let zip = slot.join(name);
     let bytes: u64 = entries.iter().map(|e| e.size).sum();
     crate::info!(
         "→ Zipping {} ({}, {} files)...",
@@ -606,7 +795,7 @@ async fn prepare_zip_in(store: &Path, local_dir: &Path) -> Result<PreparedZip, O
         format: FORMAT,
         fingerprint: fp,
         source: source.to_string_lossy().into_owned(),
-        name,
+        name: name.to_string(),
         size,
         mtime_ms: meta.modified().map(mtime_ms).unwrap_or(0),
     };
@@ -617,13 +806,191 @@ async fn prepare_zip_in(store: &Path, local_dir: &Path) -> Result<PreparedZip, O
         "phase",
         serde_json::json!({ "phase": "zipped", "local": zip.display().to_string(), "size": size }),
     );
-    Ok(PreparedZip {
+    Ok(size)
+}
+
+/// Upload a directory in volumes: each is made, uploaded and deleted
+/// before the next. It stops at the first that fails, whose zip is kept;
+/// the next run goes on from there, leaving out those already up (if they
+/// are still in that folder of the cloud). `session` checks the session,
+/// renewing it if it can be, before each upload: a run can last days.
+pub async fn upload_zip_volumes(
+    local_dir: &Path,
+    prepared: ZipVolumes,
+    folder_id: Option<u64>,
+    opts: &UploadOptions,
+    json: bool,
+    session: impl AsyncFn() -> Result<(O2Client, AuthConfig), O2Error>,
+) -> Result<(), O2Error> {
+    let ZipVolumes {
         slot,
-        zip,
-        size,
-        built: true,
+        volumes,
         lock,
-    })
+    } = prepared;
+    let source = local_dir.canonicalize().map_err(O2Error::Io)?;
+    let total = volumes.len();
+    let (client, auth) = session().await?;
+    let folder = match folder_id {
+        Some(id) => id,
+        None => root_folder_id(&client, &auth).await?,
+    };
+    let mut progress = Progress::read(&slot);
+    if !progress.done.is_empty() {
+        // Only what is still there: a volume deleted since goes up again.
+        let (media, _) = client.get_all_media_settled(&auth, SETTLE_WAIT).await?;
+        let there: std::collections::HashMap<u64, Option<u64>> =
+            media.iter().map(|m| (m.id, m.folderid)).collect();
+        progress.done.retain(|d| {
+            d.ids.iter().all(|id| {
+                there
+                    .get(id)
+                    .is_some_and(|f| f.is_none_or(|f| f == d.folder))
+            })
+        });
+    }
+    let cloud_dir = match json {
+        true => cloud_dir_of(&client, &auth, Some(folder)).await,
+        false => None,
+    };
+    let mut sums = serde_json::Map::new();
+    let mut zipped = 0u64;
+    let mut finished = 0usize;
+    let mut left: Option<(PathBuf, u64)> = None;
+    let mut result = Ok(());
+    for (i, volume) in volumes.into_iter().enumerate() {
+        let zip = slot.join(&volume.name);
+        if let Some(done) = progress.find(&volume, folder) {
+            crate::info!("= Zip {} of {} ({}) is up already", i + 1, total, done.name);
+            let entry = serde_json::json!({
+                "local": zip.display().to_string(), "name": done.name, "folderid": folder,
+                "size": done.size, "ids": done.ids, "action": "skipped",
+            });
+            crate::output::item(&upload_item(entry, None, cloud_dir.as_deref()));
+            add_sums(&mut sums, &serde_json::json!({ "skipped": 1 }));
+            zipped += done.size;
+            finished += 1;
+            continue;
+        }
+        crate::info!("→ Zip {} of {}: {}", i + 1, total, volume.name);
+        let (name, fp) = (volume.name.clone(), volume.fingerprint.clone());
+        let kept = read_kept(&slot).filter(|k| reusable(k, &fp, &name, &zip));
+        let made = match kept {
+            Some(kept) => {
+                say_reused(&kept, local_dir);
+                Ok(kept.size)
+            }
+            None => match clear_slot_but(&slot, &[LOCK_FILE, VOLUMES_FILE]) {
+                Ok(()) => {
+                    let entries = volume.entries;
+                    build_kept(&slot, &source, local_dir, &name, entries, fp.clone()).await
+                }
+                Err(e) => Err(e),
+            },
+        };
+        let size = match made {
+            Ok(size) => size,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        };
+        zipped += size;
+        let up = match session().await {
+            Ok((client, auth)) => {
+                let files = std::slice::from_ref(&zip);
+                upload_files_report(&client, &auth, files, Some(folder), opts, json).await
+            }
+            Err(e) => Err(e),
+        };
+        let up = match up {
+            Ok(up) => up,
+            Err(e) => {
+                left = Some((zip, size));
+                result = Err(e);
+                break;
+            }
+        };
+        add_sums(&mut sums, &up.summary);
+        if let Err(e) = up.result {
+            left = Some((zip, size));
+            result = Err(e);
+            break;
+        }
+        finished += 1;
+        // Written down only if the cloud has this very zip, not another
+        // left alone (`--on-conflict skip`).
+        let entry = up.entries.last();
+        let ids: Vec<u64> = entry
+            .filter(|e| e["action"] != "differs")
+            .and_then(|e| e["ids"].as_array())
+            .map(|ids| ids.iter().filter_map(|id| id.as_u64()).collect())
+            .unwrap_or_default();
+        progress
+            .done
+            .retain(|d| d.name != name || d.folder != folder);
+        if !ids.is_empty() {
+            progress.done.push(DoneVolume {
+                name,
+                fingerprint: fp,
+                folder,
+                ids,
+                size,
+            });
+        }
+        // Then its place is freed for the next.
+        let freed = progress
+            .write(&slot)
+            .and_then(|()| clear_slot_but(&slot, &[LOCK_FILE, VOLUMES_FILE]));
+        if let Err(e) = freed {
+            result = Err(e);
+            break;
+        }
+    }
+    let mut summary = serde_json::json!({
+        "files": 0, "uploaded": 0, "updated": 0, "skipped": 0, "conflict": 0, "failed": 0,
+        "bytes": 0,
+    });
+    if let Some(map) = summary.as_object_mut() {
+        map.extend(sums);
+        map.insert("files".into(), total.into());
+        map.insert("not_done".into(), (total - finished).into());
+        map.insert(
+            "zip".into(),
+            serde_json::json!({
+                "local": left.as_ref().map(|(zip, _)| zip.display().to_string()),
+                "size": zipped,
+                "kept": left.is_some(),
+                "volumes": total,
+            }),
+        );
+    }
+    crate::output::summary(summary);
+    match &result {
+        Ok(()) => {
+            crate::info!("✓ {} is up in {} zips", local_dir.display(), total);
+            if let Err(e) = remove_slot(&slot, lock) {
+                crate::warn!("  ⚠ {} couldn't be cleaned up ({})", slot.display(), e);
+            }
+        }
+        Err(_) => {
+            crate::warn!("  ⚠ {} of {} zips are up", finished, total);
+            match &left {
+                Some((zip, size)) => say_kept(zip, *size),
+                None => {
+                    crate::warn!("  Run the same `o2cloud upload-zip` again to carry on from there")
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Add the numbers of `more` to those of `sums`.
+fn add_sums(sums: &mut serde_json::Map<String, serde_json::Value>, more: &serde_json::Value) {
+    for (key, n) in more.as_object().into_iter().flatten() {
+        let before = sums.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+        sums.insert(key.clone(), (before + n.as_u64().unwrap_or(0)).into());
+    }
 }
 
 /// Upload a prepared zip. Done: it goes. Failed: it stays for the next
@@ -719,6 +1086,75 @@ fn discard_zip_in(store: &Path, local_dir: &Path) -> Result<Option<u64>, O2Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn prepare_zip_in(store: &Path, dir: &Path) -> Result<PreparedZip, O2Error> {
+        match prepare_in(store, dir, None).await? {
+            Prepared::One(zip) => Ok(zip),
+            Prepared::Volumes(_) => panic!("volumes without limits"),
+        }
+    }
+
+    #[test]
+    fn test_split_entries() {
+        let e = |name: &str, size: u64| ZipEntry {
+            path: PathBuf::from(name),
+            name: name.into(),
+            size,
+            mtime_ns: 0,
+            mode: 0,
+        };
+        let names = |groups: &[Vec<ZipEntry>]| -> Vec<Vec<String>> {
+            groups
+                .iter()
+                .map(|g| g.iter().map(|e| e.name.clone()).collect())
+                .collect()
+        };
+        let all = vec![
+            e("a", 400),
+            e("b", 400),
+            e("big", 9000),
+            e("c", 1),
+            e("d", 1),
+        ];
+        let groups = split_entries(all.clone(), 1400);
+        // In order; one too large alone; no file lost.
+        assert_eq!(
+            names(&groups),
+            vec![vec!["a", "b"], vec!["big"], vec!["c", "d"]]
+        );
+        // A change at the end leaves the first ones as they were.
+        let mut more = all;
+        more.push(e("e", 1300));
+        assert_eq!(names(&split_entries(more, 1400))[..3], names(&groups)[..]);
+        assert!(split_entries(Vec::new(), 10).is_empty());
+    }
+
+    #[test]
+    fn test_most_in_zip_is_never_too_little() {
+        // Files that don't compress, deflated, and many tiny ones with
+        // long names: the zip is no larger than what was reckoned.
+        let d = tmp("most");
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let noise: Vec<u8> = (0..3_000_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        std::fs::write(src.join("noise.bin"), &noise).unwrap();
+        for i in 0..200 {
+            std::fs::write(src.join(format!("{}{i}.txt", "n".repeat(150))), [i as u8]).unwrap();
+        }
+        let entries = zip_entries(&src).unwrap();
+        let most: u64 = entries.iter().map(most_in_zip).sum();
+        let size = build_zip(&src, &d.join("out.zip")).unwrap();
+        assert!(size > 3_000_000 && size <= most, "{size} > {most}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("o2cli_zipup_{}_{}", name, std::process::id()));

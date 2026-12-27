@@ -32,6 +32,44 @@ pub async fn upload_files(
     opts: &UploadOptions,
     json: bool,
 ) -> Result<(), O2Error> {
+    let done = upload_files_report(client, auth, files, folder_id, opts, json).await?;
+    crate::events::emit("summary", done.summary);
+    done.result
+}
+
+/// What `upload_files_report` did: an entry for each file, the fields of
+/// the summary, and how it ended.
+pub(super) struct UploadReport {
+    pub entries: Vec<serde_json::Value>,
+    pub summary: serde_json::Value,
+    pub result: Result<(), O2Error>,
+}
+
+/// The path in the cloud of `folder_id` (`None`: the root), for the
+/// items' `path`; `None` if the folder list can't be had.
+pub(super) async fn cloud_dir_of(
+    client: &O2Client,
+    auth: &AuthConfig,
+    folder_id: Option<u64>,
+) -> Option<String> {
+    let folders = client.get_all_folders(auth).await.ok()?;
+    let root = folders.iter().find(|f| f.name == "/").map(|f| f.id);
+    folder_id.or(root).map(|id| {
+        let names: HashMap<u64, String> = folders.iter().map(|f| (f.id, f.name.clone())).collect();
+        resolve_path(id, &names, &folders)
+    })
+}
+
+/// `upload_files`, leaving the summary to the caller (`upload-zip` in
+/// volumes calls it once for each).
+pub(super) async fn upload_files_report(
+    client: &O2Client,
+    auth: &AuthConfig,
+    files: &[PathBuf],
+    folder_id: Option<u64>,
+    opts: &UploadOptions,
+    json: bool,
+) -> Result<UploadReport, O2Error> {
     let bytes: u64 = files
         .iter()
         .filter_map(|f| std::fs::metadata(f).ok())
@@ -40,18 +78,10 @@ pub async fn upload_files(
     crate::output::start(Some(files.len() as u64), Some(bytes));
     // The folder's path, for the items' `path`.
     // A folder list that fails leaves `path` out; the upload goes on.
-    let folders = match json {
-        true => client.get_all_folders(auth).await.ok(),
+    let cloud_dir = match json {
+        true => cloud_dir_of(client, auth, folder_id).await,
         false => None,
     };
-    let cloud_dir = folders.and_then(|folders| {
-        let root = folders.iter().find(|f| f.name == "/").map(|f| f.id);
-        folder_id.or(root).map(|id| {
-            let names: HashMap<u64, String> =
-                folders.iter().map(|f| (f.id, f.name.clone())).collect();
-            resolve_path(id, &names, &folders)
-        })
-    });
     let emit_from = |entries: &[serde_json::Value], from: usize| {
         for e in &entries[from..] {
             crate::output::item(&upload_item(e.clone(), None, cloud_dir.as_deref()));
@@ -261,20 +291,17 @@ pub async fn upload_files(
         .filter(|e| e["action"] == "uploaded" || e["action"] == "updated")
         .filter_map(|e| e["size"].as_u64())
         .sum();
-    crate::events::emit(
-        "summary",
-        serde_json::json!({
-            "files": files.len(), "uploaded": count("uploaded"), "updated": count("updated"),
-            "skipped": count("skipped") + count("differs"), "conflict": conflicts,
-            // A conflict's entry says `failed` too: counted once, there.
-            "failed": entries
-                .iter()
-                .filter(|e| e["action"] == "failed" && e["error"]["code"] != "conflict")
-                .count(),
-            "bytes": bytes,
-        }),
-    );
-    match first_error {
+    let summary = serde_json::json!({
+        "files": files.len(), "uploaded": count("uploaded"), "updated": count("updated"),
+        "skipped": count("skipped") + count("differs"), "conflict": conflicts,
+        // A conflict's entry says `failed` too: counted once, there.
+        "failed": entries
+            .iter()
+            .filter(|e| e["action"] == "failed" && e["error"]["code"] != "conflict")
+            .count(),
+        "bytes": bytes,
+    });
+    let result = match first_error {
         None => Ok(()),
         Some(e) if single || matches!(e, O2Error::SessionExpired) => Err(e),
         Some(e) if failed == files.len() => Err(e),
@@ -287,7 +314,12 @@ pub async fn upload_files(
             "{} file(s) have another size than in the cloud and weren't uploaded",
             conflicts
         ))),
-    }
+    };
+    Ok(UploadReport {
+        entries,
+        summary,
+        result,
+    })
 }
 
 /// The entry of a file that wasn't uploaded, with why.

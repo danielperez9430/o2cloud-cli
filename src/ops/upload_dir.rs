@@ -338,6 +338,9 @@ pub async fn upload_dir(
         &twins,
     );
     if let Some(problem) = folder_room_problem(client, auth, &existing_folders, new_folders).await {
+        let problem = format!(
+            "{problem}. `o2cloud upload-zip` uploads the directory zipped, which takes no folders"
+        );
         if !opts.dry_run {
             return Err(O2Error::Invalid(problem));
         }

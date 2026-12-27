@@ -32,7 +32,7 @@ mod mirror;
 pub use mirror::DEFAULT_DELETE_MAX;
 pub mod trash;
 mod zipup;
-pub use zipup::{discard_zip, prepare_zip, upload_prepared_zip};
+pub use zipup::{discard_zip, prepare_zip, upload_prepared_zip, upload_zip_volumes, Prepared};
 mod list;
 pub use list::*;
 mod find;

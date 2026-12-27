@@ -2291,14 +2291,20 @@ pub(super) fn folder_limit_problem(live: usize, trashed: usize, new: usize) -> O
     } else {
         String::new()
     };
+    // Fewer at a time doesn't help: the limit is on all the account has.
+    let advice = if new > max {
+        "it doesn't fit even in an empty account"
+    } else {
+        "delete folders to make room"
+    };
     Some(format!(
         "this needs {} new folder(s), but the account has {} folder(s){} and {cloud} allows \
-         {} in all (FOL-1035): it would stop when it reached them. Take fewer folders at a \
-         time, or make room",
+         {} in the whole account, however many uploads make them (FOL-1035): {}",
         new,
         live,
         trash,
         max,
+        advice,
         cloud = crate::service::name()
     ))
 }
