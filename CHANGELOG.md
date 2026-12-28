@@ -2,6 +2,18 @@
 
 All notable changes to o2cloud-cli will be documented in this file.
 
+## [2.9.1] — 2026-12-28
+
+### Security
+- `zbus` 5.19.1, which fixes RUSTSEC-2026-0724: on Linux, another program
+  on the same D-Bus bus could cut o2cloud off from the keychain (the
+  Secret Service). The headless builds don't use it, nor do macOS and
+  Windows.
+
+### Changed
+- Updated dependencies: `tokio` 1.55.0, `thiserror` 2.0.24, `zip` 9.10.1
+  and `libc` 0.2.192.
+
 ## [2.9.0] — 2026-12-27
 
 ### Added
